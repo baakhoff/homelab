@@ -1,0 +1,18 @@
+# Forgejo's whole state on one volume, so the nightly snapshot is a single
+# consistent moment: the git repositories, the SQLite database (users, issues,
+# mirrors, keys), app.ini, and attachments.
+#
+# 20Gi: every baakhoff repository mirrored is well under a gigabyte today;
+# the rest is room. Expandable in place like every other PVC here.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: forgejo-data
+  namespace: forgejo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ceph-block
+  resources:
+    requests:
+      storage: 20Gi

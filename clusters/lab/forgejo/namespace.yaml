@@ -1,0 +1,11 @@
+# Pod Security restricted: Forgejo's rootless image runs as uid 1000 from
+# the first line and needs no capability at all. The nightly restic pod runs
+# here as that same uid (RESTIC_NONROOT_NAMESPACES in the backup CronJob),
+# since this profile refuses root pods.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: forgejo
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

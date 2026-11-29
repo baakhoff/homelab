@@ -1,0 +1,35 @@
+# The web and API, for ingress-nginx and for anything inside the cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: forgejo
+  namespace: forgejo
+spec:
+  selector:
+    app.kubernetes.io/name: forgejo
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# git over SSH, Forgejo's own SSH server on 2222. Not HTTP, so not through
+# ingress-nginx: type LoadBalancer, satisfied by k3s ServiceLB like the
+# Minecraft Service - a svclb pod on each node binds 2222 on the node's
+# address, and *.lab.baakhoff.com resolves to all three nodes, so
+#   git clone ssh://git@git.lab.baakhoff.com:2222/<owner>/<repo>.git
+# works from the house and the tailnet. 2222, not 22: 22 is each node's own
+# sshd. Nothing is forwarded from the internet.
+apiVersion: v1
+kind: Service
+metadata:
+  name: forgejo-ssh
+  namespace: forgejo
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: forgejo
+  ports:
+    - name: ssh
+      port: 2222
+      targetPort: ssh
+      protocol: TCP

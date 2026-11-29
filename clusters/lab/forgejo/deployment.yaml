@@ -1,0 +1,168 @@
+# Forgejo: the lab's own git server - a copy of every GitHub repository,
+# kept in step by pull mirrors, and room for repositories that live only
+# here. https://git.lab.baakhoff.com, behind the admin gate; git itself over
+# SSH on port 2222 (service.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forgejo
+  namespace: forgejo
+spec:
+  # One replica on a ReadWriteOnce volume with SQLite on it. Recreate, so
+  # the old pod has let go of the volume before the new one mounts it.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: forgejo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: forgejo
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # The rootless image's own user, `git`.
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: forgejo
+          # The rootless image: no root at any point, Forgejo's own SSH
+          # server instead of OpenSSH. Everything it keeps is under
+          # /var/lib/gitea, on the volume - app.ini included, which the
+          # image writes on first start and then updates from the
+          # FORGEJO__section__KEY variables below at every start.
+          image: codeberg.org/forgejo/forgejo:17.0.2-rootless
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            # --- Server -------------------------------------------------
+            - name: FORGEJO__server__DOMAIN
+              value: git.lab.baakhoff.com
+            - name: FORGEJO__server__ROOT_URL
+              value: https://git.lab.baakhoff.com/
+            - name: FORGEJO__server__HTTP_PORT
+              value: "3000"
+            # Forgejo's own SSH server, on 2222 inside and out, so the
+            # clone addresses it shows are the ones that work.
+            - name: FORGEJO__server__START_SSH_SERVER
+              value: "true"
+            - name: FORGEJO__server__SSH_DOMAIN
+              value: git.lab.baakhoff.com
+            - name: FORGEJO__server__SSH_PORT
+              value: "2222"
+            - name: FORGEJO__server__SSH_LISTEN_PORT
+              value: "2222"
+            - name: FORGEJO__database__DB_TYPE
+              value: sqlite3
+            # Skip the web installer: everything it would ask is set here.
+            - name: FORGEJO__security__INSTALL_LOCK
+              value: "true"
+            # --- Sign-in: Pocket ID only --------------------------------
+            # No password form and no sign-up form. An account is made at
+            # its first sign-in through Pocket ID, whose client admits only
+            # lab-admins (README, step 1); the sign-in source itself is
+            # added once by hand (README, step 4).
+            - name: FORGEJO__service__ENABLE_INTERNAL_SIGNIN
+              value: "false"
+            - name: FORGEJO__service__DISABLE_REGISTRATION
+              value: "false"
+            - name: FORGEJO__service__ALLOW_ONLY_EXTERNAL_REGISTRATION
+              value: "true"
+            - name: FORGEJO__service__SHOW_REGISTRATION_BUTTON
+              value: "false"
+            - name: FORGEJO__service__REQUIRE_SIGNIN_VIEW
+              value: "true"
+            - name: FORGEJO__service__DEFAULT_KEEP_EMAIL_PRIVATE
+              value: "true"
+            - name: FORGEJO__oauth2_client__ENABLE_AUTO_REGISTRATION
+              value: "true"
+            - name: FORGEJO__oauth2_client__USERNAME
+              value: preferred_username
+            - name: FORGEJO__oauth2_client__ACCOUNT_LINKING
+              value: auto
+            # --- Repositories and mirrors -------------------------------
+            - name: FORGEJO__repository__DEFAULT_PRIVATE
+              value: private
+            # A mirror pulls from GitHub every eight hours; "Synchronize
+            # now" on a repository's page does it at once.
+            - name: FORGEJO__mirror__DEFAULT_INTERVAL
+              value: 8h
+            # Imports and mirrors only from GitHub - not from inside the
+            # lab, and not from anywhere else until this says so.
+            - name: FORGEJO__migrations__ALLOWED_DOMAINS
+              value: github.com,*.github.com
+            # --- Off ----------------------------------------------------
+            # CI needs a runner, and there is none yet.
+            - name: FORGEJO__actions__ENABLED
+              value: "false"
+            # No mail server: nothing would arrive.
+            - name: FORGEJO__mailer__ENABLED
+              value: "false"
+            # The release check looks Forgejo's newest version up on the
+            # internet; Renovate already says when there is one.
+            - name: FORGEJO__cron_0x2E_update_checker__ENABLED
+              value: "false"
+          # OIDC_CLIENT_ID and OIDC_CLIENT_SECRET, read only by the one-time
+          # command in README step 4, and FORGEJO__security__SECRET_KEY,
+          # which encrypts what Forgejo keeps secret in its database - the
+          # mirrors' GitHub token among them. Forgejo makes its other keys
+          # itself, into app.ini on the volume. Until the Secret exists the
+          # pod waits in CreateContainerConfigError.
+          envFrom:
+            - secretRef:
+                name: forgejo
+          ports:
+            - name: http
+              containerPort: 3000
+            - name: ssh
+              containerPort: 2222
+          # The first start creates the database.
+          startupProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            periodSeconds: 30
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              # Headroom for a large first mirror, or a big repository's
+              # page: git itself runs inside this limit.
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/gitea
+            # GITEA_TEMP and TMPDIR point here; the root is read-only.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: forgejo-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi

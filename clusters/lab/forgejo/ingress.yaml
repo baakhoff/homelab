@@ -1,0 +1,36 @@
+# Behind the oauth2-proxy gate as well as Forgejo's own Pocket ID sign-in:
+# it holds a copy of every repository, the private ones included. In
+# practice it is one passkey. No tls: block - the controller serves the lab
+# wildcard as its default certificate, like every other Ingress here.
+#
+# The gate covers the whole host, so `git clone https://...` from outside
+# the cluster stops at it: git goes over SSH (service.yaml), and agents
+# inside the cluster call the Service.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: forgejo
+  namespace: forgejo
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: http://oauth2-proxy.oauth2-proxy.svc.cluster.local/oauth2/auth?allowed_groups=lab-admins
+    nginx.ingress.kubernetes.io/auth-signin: https://auth.lab.baakhoff.com/oauth2/start?rd=$scheme://$host$request_uri
+    # Release files and attachments uploaded through the browser.
+    nginx.ingress.kubernetes.io/proxy-body-size: "512m"
+    gethomepage.dev/enabled: "true"
+    gethomepage.dev/name: Forgejo
+    gethomepage.dev/group: Platform
+    gethomepage.dev/icon: forgejo.png
+    gethomepage.dev/description: Git - every repository, mirrored from GitHub
+    gethomepage.dev/href: https://git.lab.baakhoff.com
+spec:
+  rules:
+    - host: git.lab.baakhoff.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: forgejo
+                port:
+                  number: 80
