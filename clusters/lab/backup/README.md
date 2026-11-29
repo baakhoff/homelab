@@ -86,8 +86,9 @@ whose loss would hurt most are written first:
 | 24 | `cloudbeaver/data-cloudbeaver-postgres-0` | CloudBeaver's users and sessions; the shared connections are in git |
 | 25 | `cloudbeaver/cloudbeaver-workspace` | the SQL scripts and own connections saved in CloudBeaver |
 | 26 | `termix/termix-data` | the servers saved in Termix and their passwords and SSH keys, encrypted with the key in its Secret |
-| 27 | `data/data-clickhouse-0` | the warehouse's history |
-| 28-35 | the eight `agents/*` volumes | session transcripts and unpushed work |
+| 27 | `forgejo/forgejo-data` | the git server: the repositories that live only there, users and issues; the GitHub mirrors could be pulled again |
+| 28 | `data/data-clickhouse-0` | the warehouse's history |
+| 29-36 | the eight `agents/*` volumes | session transcripts and unpushed work |
 
 Firefly is second because the household's books are the next thing that
 cannot be rebuilt, and because an agent can now delete through the Firefly
@@ -106,6 +107,7 @@ enforces the `restricted` Pod Security profile, which refuses a root pod, so
 the driver runs restic there as uid 1000 under that profile
 (`RESTIC_NONROOT_NAMESPACES`) - enough to read every file, since the agents
 write everything as that uid. The agents quota keeps one pod's room for it.
+`forgejo` is the same: `restricted`, and every file is uid 1000's.
 
 The `data` namespace allows no internet by default, so the restic pod gets
 its way to the bucket from a policy of its own there

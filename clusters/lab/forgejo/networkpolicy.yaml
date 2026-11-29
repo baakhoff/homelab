@@ -1,0 +1,51 @@
+# Who may talk to Forgejo, and what it may talk to.
+#
+# In: ingress-nginx to the web port; the SSH port from anywhere, because
+# ServiceLB hands git's SSH connections over from the nodes (service.yaml),
+# and Forgejo checks the key itself. Nothing else in the cluster reaches the
+# web port yet; the tools that will (lab-mcp, the warehouse's ingest) each
+# get a door here when they arrive.
+#
+# k3s enforces NetworkPolicy - see the agents policy for the smoke test.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: forgejo-ingress
+  namespace: forgejo
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: forgejo
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 3000
+    - ports:
+        - protocol: TCP
+          port: 2222
+---
+# Out: open but for the NAS, for every pod here - Forgejo and the nightly
+# restic pod. Forgejo's own way out is GitHub, for the mirrors, and Pocket ID
+# by its public address for the sign-in. The NAS's NFS shares admit the node
+# addresses that pod traffic leaves under, so no pod here may reach it
+# (docs/network.md, "Pods and the LAN").
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: no-nas
+  namespace: forgejo
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {}
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 192.168.68.105/32

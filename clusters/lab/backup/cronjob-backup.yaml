@@ -119,6 +119,7 @@ spec:
                     cloudbeaver/data-cloudbeaver-postgres-0
                     cloudbeaver/cloudbeaver-workspace
                     termix/termix-data
+                    forgejo/forgejo-data
                     data/data-clickhouse-0
                     agents/homelab
                     agents/brand
@@ -140,10 +141,10 @@ spec:
                       optional: true
                 # Namespaces whose restic pod runs as this uid under the
                 # `restricted` Pod Security profile instead of as root - see
-                # the driver. agents enforces `restricted` and refuses root
-                # pods; every file on an agent volume is uid 1000's.
+                # the driver. agents and forgejo enforce `restricted` and
+                # refuse root pods; every file on their volumes is uid 1000's.
                 - name: RESTIC_NONROOT_NAMESPACES
-                  value: agents
+                  value: agents forgejo
                 - name: RESTIC_NONROOT_UID
                   value: "1000"
                 - name: SNAPSHOT_CLASS
