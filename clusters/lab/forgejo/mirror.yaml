@@ -63,7 +63,18 @@ data:
             page += 1
 
 
-    me = call("GET", f"{FORGEJO}/user", FJ_TOKEN, "token")["login"]
+    # A new pod's address reaches the cluster's NetworkPolicy rules a few
+    # seconds after it starts, and until then its connections are refused -
+    # which failed the first run. So the first call waits for that.
+    import time
+    for attempt in range(30):
+        try:
+            me = call("GET", f"{FORGEJO}/user", FJ_TOKEN, "token")["login"]
+            break
+        except urllib.error.URLError as e:
+            if isinstance(e, urllib.error.HTTPError) or attempt == 29:
+                raise
+            time.sleep(2)
     gh = github_repos()
     have = forgejo_repos(me)
     print(f"GitHub: {len(gh)} repositories; Forgejo ({me}): {len(have)}")
