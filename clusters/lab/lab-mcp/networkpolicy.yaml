@@ -207,6 +207,17 @@ spec:
       ports:
         - protocol: TCP
           port: 8123
+    # Forgejo, the git server.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: forgejo
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: forgejo
+      ports:
+        - protocol: TCP
+          port: 3000
     # Prometheus, read only.
     - to:
         - namespaceSelector:

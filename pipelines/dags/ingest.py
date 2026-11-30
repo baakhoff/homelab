@@ -390,6 +390,42 @@ def _manyfold_pages(session: requests.Session, url: str):
         yield from listed(key)
 
 
+def _forgejo_pages(session: requests.Session, url: str):
+    """Forgejo (Gitea's API): a bare list per page, `page` and `limit`, at
+    most 50 to a page. "repos" is every repository the token's account
+    has, the mirrors of GitHub among them. "commits" is not a list of its
+    own: it is every commit on each repository's default branch, read repo
+    by repo. A commit's "html_url" names its repository, and a fork shares
+    its commits with the original, so that is the commit's id here
+    (SOURCES' "ids"), not its sha. An empty repository - a mirror whose
+    first pull has not finished - answers 409, and has no commits yet.
+    """
+    base, key = url.rsplit("/", 1)
+    limit = 50
+
+    def listed(what: str, params: dict):
+        page = 1
+        while True:
+            r = session.get(f"{base}/{what}", params={**params, "page": page, "limit": limit}, timeout=TIMEOUT)
+            if r.status_code == 409:
+                return
+            batch = _json(r, None, f"{base}/{what}")
+            yield from batch
+            if len(batch) < limit:
+                return
+            page += 1
+
+    repos = listed("user/repos", {})
+    if key == "repos":
+        yield from repos
+        return
+    for repo in list(repos):
+        yield from listed(
+            f"repos/{repo['full_name']}/commits",
+            {"stat": "false", "verification": "false", "files": "false"},
+        )
+
+
 # Per source: where its API is, how it authenticates, how it pages, and the
 # endpoints to snapshot. A new endpoint is one entry; a new source is one
 # block here plus its word in SOURCES (clusters/lab/data/clickhouse-schema.yaml)
@@ -531,6 +567,19 @@ SOURCES = {
         "pages": _bmm_pages,
         "endpoints": ["profiles", "accounts", "posts", "audit", "tokens"],
         "schedule": "45 */6 * * *",
+    },
+    # Forgejo: every repository - the GitHub mirrors and the ones that live
+    # only there - and every commit on each one's default branch. A token
+    # of the owner's with repository read only -
+    # clusters/lab/forgejo/README.md, step 5. Once a day, after the night's
+    # mirror job.
+    "forgejo": {
+        "base": "http://forgejo.forgejo.svc.cluster.local/api/v1",
+        "auth": ("token", "FORGEJO_TOKEN"),
+        "pages": _forgejo_pages,
+        "endpoints": ["repos", "commits"],
+        "ids": {"commits": "html_url"},
+        "schedule": "15 5 * * *",
     },
 }
 
