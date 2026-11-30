@@ -16,8 +16,10 @@ At <https://git.lab.baakhoff.com>, and on Homepage under Platform.
 | `pvc.yaml` | the repositories, the SQLite database and `app.ini`, on a 20 GiB Ceph volume |
 | `service.yaml` | the web for ingress-nginx, and git's SSH on port 2222 on every node |
 | `ingress.yaml` | `git.lab.baakhoff.com`, behind the admin gate, with the Homepage tile |
-| `networkpolicy.yaml` | ingress-nginx in to the web, anyone in to SSH; out open but for the NAS |
+| `networkpolicy.yaml` | ingress-nginx in to the web, anyone in to SSH, the mirror job, lab-mcp and Airflow in to the API; out open but for the NAS |
 | `secret.sops.yaml` | the Pocket ID client and Forgejo's secret key - **created by hand, step 2** |
+| `mirror.yaml` | the nightly job that mirrors every GitHub repository not mirrored yet |
+| `mirror.sops.yaml` | its two tokens, GitHub's and Forgejo's - **created by hand, step 5** |
 
 ## Login
 
@@ -125,8 +127,91 @@ kubectl -n forgejo exec deploy/forgejo -- sh -c 'forgejo admin auth add-oauth \
 Then open <https://git.lab.baakhoff.com> and sign in with Pocket ID: the
 account it makes is an admin, named after your Pocket ID username.
 
-**5. The GitHub mirrors** come with the next change, which also gives
-lab-mcp and the warehouse their tokens.
+**5. The tokens** for the three things that use Forgejo's API, each its
+own, so each can be revoked alone. In Forgejo, Settings → Applications →
+Generate new token:
+
+| Name | Permissions | Goes to |
+|---|---|---|
+| `mirror` | repository: read and write; user: read | the mirror job |
+| `lab-mcp` | repository: read; issue: read and write; user: read | lab-mcp |
+| `airflow` | repository: read; user: read | the warehouse's ingest |
+
+And on GitHub, a fine-grained token (Settings → Developer settings →
+Fine-grained tokens): name `forgejo-mirror`, **All repositories**,
+Repository permissions → Contents: read-only. Forgejo keeps it with each
+mirror and pulls with it.
+
+Then, from the repo root on the branch, one token at a time, none of them
+reaching the screen. The mirror job's Secret:
+
+```bash
+read -rsp 'github token: ' GH; echo
+read -rsp 'forgejo mirror token: ' FJ; echo
+kubectl create secret generic forgejo-mirror --namespace forgejo \
+  --from-literal=GH_TOKEN="$GH" --from-literal=FORGEJO_TOKEN="$FJ" \
+  --dry-run=client -o yaml > clusters/lab/forgejo/mirror.sops.yaml
+unset GH FJ
+sops --encrypt --in-place clusters/lab/forgejo/mirror.sops.yaml
+```
+
+lab-mcp's and Airflow's, each into its existing Secret, whose values are
+base64:
+
+```bash
+read -rsp 'forgejo lab-mcp token: ' T; echo
+sops set clusters/lab/lab-mcp/secret.sops.yaml '["data"]["FORGEJO_TOKEN"]' "\"$(printf %s "$T" | base64 | tr -d '\n')\""
+read -rsp 'forgejo airflow token: ' T; echo
+sops set clusters/lab/airflow/sources.sops.yaml '["data"]["FORGEJO_TOKEN"]' "\"$(printf %s "$T" | base64 | tr -d '\n')\""
+unset T
+```
+
+On the Mac's zsh, each `read -rsp 'X: ' V` is `read -rs 'V?X: '`.
+
+**6. After that merge**, the mirrors need not wait for the night:
+
+```bash
+kubectl -n forgejo create job --from=cronjob/forgejo-mirror mirror-now
+kubectl -n forgejo logs -f job/mirror-now
+```
+
+Airflow reads its Secret when the scheduler starts, so restart it once
+for the new token: `kubectl -n airflow delete pod -l component=scheduler`.
+lab-mcp restarts by itself with the change.
+
+## The GitHub mirrors
+
+Every repository the GitHub account owns, private ones and forks included,
+is a pull mirror here with the same name and visibility. Forgejo pulls each
+one every 8 hours; a repository's page has "Synchronize now". The nightly
+job (`mirror.yaml`, 02:30) only adds what is new on GitHub. It never
+deletes: a repository renamed or deleted on GitHub keeps its mirror here,
+and the job's log names it.
+
+A mirror is the code, every branch and tag. Not GitHub's issues, pull
+requests or Actions.
+
+**When the GitHub token expires**, the pulls start failing (the
+repository's page says so). Make a new one, put it in `mirror.sops.yaml`,
+and give it to each mirror under Settings → Repository → Mirror settings,
+Authorization. Or delete the mirrors that GitHub still has and run the job:
+it makes them again with the new token.
+
+## What goes to the warehouse
+
+`ingest_forgejo` (Airflow, daily at 05:15) snapshots every repository and
+every commit on each one's default branch into `raw.forgejo`; dbt makes
+`ods.forgejo_repos` and `ods.forgejo_commits` of them. Commit authors by
+name and login, never by email address. Forgejo's own log lines reach
+`raw.logs` like every pod's.
+
+## In lab-mcp
+
+As `git`: the repositories, branches, commits, files and diffs, read only,
+and issues, read and write - for repositories that live here; a mirror's
+issues stay on GitHub. With the `lab-mcp` token above, which cannot push or
+delete. After a lab-mcp release that adds tools, restart the Hermes gateway
+on the MacBook: it caches the tool list.
 
 ## Things to know
 

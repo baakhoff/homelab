@@ -2,9 +2,11 @@
 #
 # In: ingress-nginx to the web port; the SSH port from anywhere, because
 # ServiceLB hands git's SSH connections over from the nodes (service.yaml),
-# and Forgejo checks the key itself. Nothing else in the cluster reaches the
-# web port yet; the tools that will (lab-mcp, the warehouse's ingest) each
-# get a door here when they arrive.
+# and Forgejo checks the key itself. And to the API on the web port, each
+# with a token of its own: the mirror job (mirror.yaml), lab-mcp, and
+# Airflow's scheduler for the ingest_forgejo DAG. The other halves of the
+# last two doors are the egress rules in clusters/lab/lab-mcp/ and
+# clusters/lab/airflow/.
 #
 # k3s enforces NetworkPolicy - see the agents policy for the smoke test.
 apiVersion: networking.k8s.io/v1
@@ -28,6 +30,33 @@ spec:
     - ports:
         - protocol: TCP
           port: 2222
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: forgejo-mirror
+      ports:
+        - protocol: TCP
+          port: 3000
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: lab-mcp
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lab-mcp
+      ports:
+        - protocol: TCP
+          port: 3000
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: airflow
+          podSelector:
+            matchLabels:
+              component: scheduler
+      ports:
+        - protocol: TCP
+          port: 3000
 ---
 # Out: open but for the NAS, for every pod here - Forgejo and the nightly
 # restic pod. Forgejo's own way out is GitHub, for the mirrors, and Pocket ID

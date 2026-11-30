@@ -39,6 +39,7 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | `models` | Manyfold | an API key (client id and secret) | read, unless the key has more scopes |
 | `location` | Dawarich | the account's API key | read and write |
 | `pdf` | Stirling-PDF | nothing: it has no login inside the cluster | every PDF operation |
+| `git` | Forgejo | an access token, with the scopes to give | read repositories; read and write issues |
 | `metrics` | Prometheus | nothing | read only: the server refuses anything but GET |
 | warehouse | ClickHouse | the `labmcp` user | `SELECT` on `ods`, `ads`, `dm` |
 | web | SearXNG, cobalt, the public internet | nothing | search, read a page, download a file or a video |
@@ -160,6 +161,7 @@ later.
 | Home Assistant | your profile → Security → Long-lived access tokens | `HOME_ASSISTANT_TOKEN` |
 | Manyfold | Settings → API keys → New, confidential, redirect URI `urn:ietf:wg:oauth:2.0:oob` | `MANYFOLD_CLIENT_ID`, `MANYFOLD_CLIENT_SECRET` |
 | Dawarich | Account → API key | `DAWARICH_API_KEY` |
+| Forgejo | Settings → Applications → Generate new token: repository read, issue read and write, user read | `FORGEJO_TOKEN` |
 
 A Manyfold key made with more than the `read` scope also needs
 `MANYFOLD_SCOPE` set to the scopes to ask for, separated by spaces.
@@ -242,7 +244,7 @@ it has an API worth giving an agent:
    container port.
 3. If the service's namespace has an ingress policy, a matching rule
    there. Today those are Outline, Vikunja, Karakeep, Immich, Manyfold,
-   Mealie, Dawarich, BMM (in its HelmRelease), SearXNG, `firefly-broker`
+   Mealie, Dawarich, BMM (in its HelmRelease), Forgejo, SearXNG, `firefly-broker`
    and ClickHouse.
 4. Its key in the Secret, a row in both tables above.
 

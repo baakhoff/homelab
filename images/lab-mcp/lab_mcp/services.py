@@ -122,6 +122,11 @@ SERVICES: dict[str, Service] = {
             openapi=_svc("stirling-pdf", "stirling-pdf", "/v1/api-docs"), spec_strip="/api/v1",
         ),
         Service(
+            "git", "Forgejo", "the lab's git server: every GitHub repository mirrored, and ones that live only there - code, commits, branches, issues",
+            _svc("forgejo", "forgejo", "/api/v1"), ("FORGEJO_TOKEN",), bearer("FORGEJO_TOKEN", "token"),
+            openapi=_svc("forgejo", "forgejo", "/swagger.v1.json"),
+        ),
+        Service(
             "metrics", "Prometheus", "the cluster's metrics and firing alerts (read only)",
             _svc("kube-prometheus-stack-prometheus", "monitoring", "/api/v1", ":9090"), read_only=True,
         ),
