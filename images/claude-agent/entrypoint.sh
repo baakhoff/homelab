@@ -151,7 +151,39 @@ fi
 
 # Server mode: no terminal UI, sessions are served to claude.ai/code and the
 # Claude app.
-exec claude remote-control \
-  --name "$PROJECT" \
-  "${spawn[@]}" \
-  --permission-mode "${PERMISSION_MODE:-acceptEdits}"
+rc=(--name "$PROJECT" "${spawn[@]}" --permission-mode "${PERMISSION_MODE:-acceptEdits}")
+
+# Reattach first. A pod is replaced more often than anyone asks for it - kured
+# drains a node for every kernel fix, and every agent pod on it goes - and a
+# fresh server is a new session in the app: the chat that was open shows "Your
+# computer is no longer connected", and getting back to it took New session
+# and /resume. `--continue` reattaches the session this server last recorded
+# for the directory instead, so the open chat simply carries on. It is the
+# one session, not all of them: another chat from the same pod still needs
+# /resume. And only one recorded in roughly the last four hours.
+#
+# When there is nothing to reattach, --continue exits at once with an error,
+# and the server then starts fresh as before. So it runs as a child rather
+# than with exec, and a quick exit means "start fresh"; once it has run for a
+# minute it was serving, and its exit is the container's - the next start
+# reattaches again. The trap passes Kubernetes' SIGTERM on, which bash as
+# PID 1 would otherwise ignore, and the pod would wait out its grace period.
+# A quick failure for another reason - DNS down while a node drains - fails
+# the fresh start the same way, the container restarts, and the session it
+# had is still there to reattach to.
+stopping=""
+claude remote-control --continue "${rc[@]}" &
+child=$!
+trap 'stopping=1; kill -TERM "$child" 2>/dev/null || true' TERM INT
+started=$SECONDS
+status=0
+wait "$child" || status=$?
+while kill -0 "$child" 2>/dev/null; do
+  wait "$child" || status=$?
+done
+trap - TERM INT
+if [ -n "$stopping" ] || (( SECONDS - started >= 60 )); then
+  exit "$status"
+fi
+echo "nothing to reattach (exit $status): starting a new session"
+exec claude remote-control "${rc[@]}"
