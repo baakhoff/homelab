@@ -246,6 +246,11 @@ cert-manager requests a fresh wildcard via DNS-01 automatically. Let's Encrypt
 rate-limits duplicate certificates to five per week for an identical name set,
 so repeated rebuilds hit that before anything else.
 
+Inside the cluster, k3s's CoreDNS starts with one pod. Scale it to two, or the
+first kured reboot takes the cluster's DNS down with it
+([`clusters/lab/coredns/`](../../clusters/lab/coredns/README.md)):
+`kubectl -n kube-system scale deploy coredns --replicas=2`.
+
 ---
 
 ## Scenario B — one node is gone
