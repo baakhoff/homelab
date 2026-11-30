@@ -1,7 +1,7 @@
 apiVersion: v1
 data:
     FORGEJO_TOKEN: ENC[AES256_GCM,data:ujqACXYvbHtYb+SYj5O183SBibqqqwvAAKVo07T4sESRGd68gZPATqBF6m9xFbBHfxNK7cwke2s=,iv:K5HHlnr/RPiwQm/0wFAZmZO1RMShNjFPjbu5sB+M5nI=,tag:yD9KcSAdNIYDtqSpOIz/0w==,type:str]
-    GH_TOKEN: ""
+    GH_TOKEN: ENC[AES256_GCM,data:MnNreryS/i9hb37ztBqlpiII4naAvMww+T1mhv3RSfwlcufeZ2dCUmj3UlHeyxhfj+Zgsi1sG1qErl8qVY74/Oyld/KFF879idZzLKV0u7jOH4UI/ElwR783B4PTMSBQpfONaNPedDTvhll/zJ+51Uzmg0wa69hf4SZcrg==,iv:BXSEUGdAYDAtg+Y1pk33EUTq3uz55+skGP45EzxSfUk=,tag:GKiV8IhElbcGErVcFVjczg==,type:str]
 kind: Secret
 metadata:
     name: forgejo-mirror
@@ -27,6 +27,6 @@ sops:
             -----END AGE ENCRYPTED FILE-----
           recipient: age1cs7j6rqdtw698l29az54ltjepnflpa5apg3zwx45ehdtwtfe89kqvj5mee
     encrypted_regex: ^(data|stringData)$
-    lastmodified: "2026-11-30T10:50:51Z"
-    mac: ENC[AES256_GCM,data:vPejlBf+DwitLEAsdOELKf8oSCHCyIuRwYR+4t6X85cfSw02gO2PHhnC7BQwK/bOoEuCpObzTvcKpUnbIR3UU9oaLILV1nj9r93FObYlEnt/gu6VtOfSh3uZTAw3Sk3c+Y5fUkmVTyeaXBFfcUkCaSZ1zPYtyM8J+tMz0uFaEN0=,iv:089tiprMybdB19LP/86ghMvZGPoOcveq+gmKDo/n3fM=,tag:a+BFOnRSS1Euak64Jm08Ew==,type:str]
+    lastmodified: "2026-11-30T10:52:37Z"
+    mac: ENC[AES256_GCM,data:QxZMRfYHcF3DRKbSJF8GMwDkN/HWzqAy21vaVLncP2nB7Qpp2u/QXjIUN7XERQMePGNfBeDvMLipYgDS1dg7QK2bLePKefpN75E9OiPzKRn/vg0s5TkArWylQnHSEj2ZCVIN2OPnXMKSQfyenikFJtAhgO8DYr+92zIjAJ8Usvw=,iv:2LuNaVfyf5ntCyAVZa2dVn4ym62ygF9xBt4/7mEuDmM=,tag:caNtElZkAe7BKn5na2eAcg==,type:str]
     version: 3.13.3
