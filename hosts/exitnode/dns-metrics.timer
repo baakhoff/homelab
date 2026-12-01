@@ -1,0 +1,11 @@
+# Every minute, so a DNS outage shows within two.
+[Unit]
+Description=Pi-hole and upstream DNS checks, for node-exporter, every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
