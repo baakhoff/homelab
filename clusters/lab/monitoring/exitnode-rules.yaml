@@ -7,6 +7,9 @@
 # lives in it: a client asking the same name every few seconds filled it in
 # a day, and from then on every service's log went nowhere.
 #
+# And its DNS: Pi-hole answers the house and the tailnet, and nothing else
+# would notice it failing. hosts/exitnode/dns-metrics checks every minute.
+#
 # Two places: / (the SD card) and /var/log. Two thresholds, by how fast
 # each can fill: /var/log can go from half to full within a day, so its
 # warning comes early.
@@ -53,3 +56,54 @@ spec:
               sudo du -xh {{ $labels.mountpoint }} | sort -h | tail and empty
               it with sudo truncate -s 0 rather than deleting it, so the
               service writing it keeps going.
+
+        # --- DNS -------------------------------------------------------
+        - alert: ExitnodeDnsDown
+          expr: pihole_dns_up{job="exitnode"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "exitnode: Pi-hole is not answering DNS"
+            description: >-
+              Every device at home and on the tailnet loses names. On the Pi:
+              systemctl status pihole-FTL, then sudo tail -50
+              /var/log/pihole/FTL.log. sudo systemctl restart pihole-FTL brings
+              it back if it is stuck.
+
+        - alert: ExitnodeDnsUpstreamFailing
+          expr: pihole_dns_upstream_up{job="exitnode"} == 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "exitnode: neither Cloudflare nor Quad9 is answering Pi-hole"
+            description: >-
+              Cached names still work; new ones fail. Usually the internet
+              connection itself: on the Pi, ping -c5 1.1.1.2 and ping -c5
+              9.9.9.9. dig @1.1.1.2 example.com and dig @9.9.9.9 example.com
+              say which provider, if only one is down.
+
+        - alert: ExitnodeDnsQueueFull
+          expr: increase(pihole_dns_queue_full_total{job="exitnode"}[10m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "exitnode: Pi-hole refused DNS queries - too many waiting on the upstream"
+            description: >-
+              More queries were waiting on Cloudflare and Quad9 than
+              dns-forward-max allows (1000), and the rest were refused. A slow
+              upstream, or a burst: sudo grep -B2 -A2 "Maximum number"
+              /var/log/pihole/FTL.log for when, and the query log for which
+              client (docs/runbooks/pi-exitnode.md, section 5).
+
+        - alert: ExitnodeDnsCheckStale
+          expr: time() - node_textfile_mtime_seconds{job="exitnode", file=~".*dns.prom"} > 600
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "exitnode: the DNS check has not run for {{ $value | humanizeDuration }}"
+            description: >-
+              The DNS alerts above see nothing while it does not run. On the
+              Pi: systemctl status dns-metrics.timer dns-metrics.service.

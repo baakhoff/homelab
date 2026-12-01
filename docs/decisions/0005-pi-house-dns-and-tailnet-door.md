@@ -44,6 +44,11 @@ with three roles:
 Pi-hole was picked over AdGuard Home; the two are equivalent for these
 purposes and the choice was taste.
 
+**Update, 2026-12-01:** the upstream is now Cloudflare's malware-filtering
+resolver first and Quad9 as the backup, in strict order, so one provider's
+outage does not take the house's DNS down. Why, and the settings:
+[the Pi runbook](../runbooks/pi-exitnode.md#5-pi-hole).
+
 The Pi is the **only** resolver the router hands out. Router-as-secondary was
 rejected: clients round-robin across resolvers, so half the queries would skip
 blocking, and a DNS outage would become intermittent instead of obvious.

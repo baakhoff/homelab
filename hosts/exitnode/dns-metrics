@@ -1,0 +1,56 @@
+#!/bin/sh
+# dns-metrics: whether Pi-hole answers, whether its upstream does, and how
+# often dnsmasq ran out of room for queries waiting on the upstream - as
+# Prometheus metrics for node-exporter's textfile collector. Run every
+# minute by dns-metrics.timer. Read-only; the alerts that read it are in
+# clusters/lab/monitoring/exitnode-rules.yaml.
+#
+# Written after DNS failed for a quarter of a minute on 2026-12-01 at 06:01,
+# in kured's reboot window: more than 150 queries were waiting on the
+# upstream at once - dnsmasq's default limit - and the rest were refused.
+# Nothing noticed; a person did, hours later.
+set -eu
+
+dir=/var/lib/prometheus/node-exporter
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.dns.prom.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+
+# The status of one lookup through Pi-hole, or "none" when nothing came
+# back within three seconds.
+status() {
+	dig +tries=1 +time=3 @127.0.0.1 "$1" A 2>/dev/null |
+		sed -n 's/.*status: \([A-Z]*\),.*/\1/p' | head -n1
+}
+
+# Pi-hole itself: a name it almost always has cached, so this does not
+# depend on the upstream.
+up=0
+[ "$(status example.com)" = NOERROR ] && up=1
+
+# The upstream: a name nobody has asked before, which Pi-hole cannot have
+# cached, so the answer has to come from Cloudflare or Quad9. It does not
+# exist, so a working upstream says NXDOMAIN; SERVFAIL, REFUSED or nothing
+# means it did not answer.
+upstream=0
+case "$(status "probe-$(date +%s).example.com")" in
+NXDOMAIN | NOERROR) upstream=1 ;;
+esac
+
+# Each time dnsmasq turned a query away for want of room. FTL.log starts
+# over each night, which Prometheus reads as a counter reset.
+full=$(grep -c "Maximum number of concurrent DNS queries reached" /var/log/pihole/FTL.log 2>/dev/null || true)
+
+cat > "$tmp" <<METRICS
+# HELP pihole_dns_up Whether Pi-hole answered a lookup of a cached name.
+# TYPE pihole_dns_up gauge
+pihole_dns_up $up
+# HELP pihole_dns_upstream_up Whether a lookup that had to go to the upstream was answered.
+# TYPE pihole_dns_upstream_up gauge
+pihole_dns_upstream_up $upstream
+# HELP pihole_dns_queue_full_total Times dnsmasq refused queries because too many were waiting on the upstream.
+# TYPE pihole_dns_queue_full_total counter
+pihole_dns_queue_full_total ${full:-0}
+METRICS
+chmod 0644 "$tmp"
+mv "$tmp" "$dir/dns.prom"

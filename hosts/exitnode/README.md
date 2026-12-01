@@ -12,6 +12,7 @@ the [Pi runbook](../../docs/runbooks/pi-exitnode.md).
 | `wake-nodes` | `/usr/local/bin/` | sends Wake-on-LAN magic packets to the lab's machines |
 | `wake-nodes.conf.example` | — | template for `/etc/wake-nodes.conf`, which is **not** tracked |
 | `apt-metrics`, `apt-metrics.service`, `apt-metrics.timer` | `/usr/local/sbin/`, `/etc/systemd/system/` | hourly, counts the security updates apt has and the Pi has not installed, and whether it waits for a reboot, for node-exporter; [the alerts](../../clusters/lab/monitoring/host-security-rules.yaml). Byte-identical to the nodes' copies |
+| `dns-metrics`, `dns-metrics.service`, `dns-metrics.timer` | `/usr/local/sbin/`, `/etc/systemd/system/` | every minute, whether Pi-hole answers, whether its upstream does, and how often dnsmasq turned queries away for want of room, for node-exporter; [the alerts](../../clusters/lab/monitoring/exitnode-rules.yaml) |
 | `51unattended-upgrades-raspi` | `/etc/apt/apt.conf.d/` | unattended-upgrades also installs from Raspberry Pi's repository - the kernel and firmware, whose fixes are not marked as security |
 | `prometheus-node-exporter.conf` | `/etc/systemd/system/prometheus-node-exporter.service.d/lab.conf` | node-exporter answers the three cluster nodes, where Prometheus's scrape comes from, and nobody else |
 | `oled/` | the Pi and the Pico | the rack's OLED status screens — [its own README](oled/README.md) |
@@ -58,6 +59,22 @@ sudo systemctl enable --now apt-metrics.timer
 sudo systemctl start apt-metrics.service
 curl -s localhost:9100/metrics | grep -E '^(apt_|node_reboot|pihole_)'
 ```
+
+The DNS checks, after Pi-hole (`docs/runbooks/pi-exitnode.md`, section 5).
+They need `dig`, from `dnsutils`:
+
+```
+sudo apt install -y dnsutils
+sudo install -m 0755 dns-metrics /usr/local/sbin/dns-metrics
+sudo install -m 0644 dns-metrics.service dns-metrics.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now dns-metrics.timer
+sudo systemctl start dns-metrics.service
+curl -s localhost:9100/metrics | grep -E '^pihole_dns'
+```
+
+The `curl` shows three numbers: `pihole_dns_up 1`, `pihole_dns_upstream_up 1`,
+and how many times today dnsmasq ran out of room.
 
 `dpkg-reconfigure` asks one question: yes. It turns on the daily fetch of
 the package lists as well as the upgrade. `--no-install-recommends` leaves
