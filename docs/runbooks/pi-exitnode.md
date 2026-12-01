@@ -116,8 +116,15 @@ maintainer's repository (azlux), where the suite name is the Debian codename:
 echo "deb [signed-by=/usr/share/keyrings/azlux-archive-keyring.gpg] http://packages.azlux.fr/debian/ trixie main" | sudo tee /etc/apt/sources.list.d/azlux.list
 sudo wget -O /usr/share/keyrings/azlux-archive-keyring.gpg https://azlux.fr/repo.gpg
 sudo apt update && sudo apt install log2ram
+sudo sed -i 's/^SIZE=.*/SIZE=256M/' /etc/log2ram.conf
 sudo reboot
 ```
+
+256 MiB, not the package's 128: Pi-hole's query log lives here too, and on
+a busy day it took `/var/log` to 77% of 128 MiB before the nightly rotation
+(2026-12-01), close to the 80% disk alert. The Pi has 1 GiB of RAM. To
+change it later, the same `sed`, then `sudo systemctl restart log2ram`,
+which writes the logs to the card and mounts the new size.
 
 After the reboot:
 
@@ -126,7 +133,7 @@ systemctl status log2ram
 df -h /var/log
 ```
 
-Expected: `active`, and `/var/log` on a 128 MB tmpfs.
+Expected: `active`, and `/var/log` on a 256 MB tmpfs.
 
 ## 5. Pi-hole
 
