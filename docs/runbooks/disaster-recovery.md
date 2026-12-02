@@ -337,9 +337,8 @@ otherwise fine — every device, at once.
 1. **Give the house its names back first.** Router → DHCP → DNS: set the
    field back to automatic. Clients pick it up at the next lease renewal;
    toggling Wi-Fi forces one. Two minutes, no lab needed.
-2. **Tailnet devices** using the global nameserver override lose DNS wherever
-   they are. Tailscale console → DNS → switch **Override DNS servers** off
-   until the Pi is back.
+2. **Tailnet devices** fall back to Cloudflare, the second global nameserver,
+   so they keep resolving, without blocking. Nothing to do.
 3. **Rebuild** from a blank card with the [Pi runbook](pi-exitnode.md).
    Nothing is restored; the router's DHCP reservation keeps the address, and
    the allowlist is recreated from the query log as things break.
