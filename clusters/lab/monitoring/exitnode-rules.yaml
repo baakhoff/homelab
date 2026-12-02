@@ -3,9 +3,10 @@
 # (exitnode-scrape.yaml), so without these nothing watches it.
 #
 # Written after /var/log sat full for nineteen days unnoticed. On the Pi it
-# is log2ram, 128 MiB in RAM synced to the SD card, and Pi-hole's query log
-# lives in it: a client asking the same name every few seconds filled it in
-# a day, and from then on every service's log went nowhere.
+# is log2ram, in RAM synced to the SD card - 128 MiB then, 256 since
+# 2026-12-01 - and Pi-hole's query log lives in it: a client asking the
+# same name every few seconds filled it in a day, and from then on every
+# service's log went nowhere.
 #
 # And its DNS: Pi-hole answers the house and the tailnet, and nothing else
 # would notice it failing. hosts/exitnode/dns-metrics checks every minute.
