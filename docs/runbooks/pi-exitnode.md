@@ -282,8 +282,14 @@ In the Tailscale admin console:
    with **Use with exit node** on. Without it, a device that selects the Pi as
    its exit node hands DNS to the Pi's own resolver — the router — and loses
    blocking exactly when it routes through home.
-4. DNS → **Override DNS servers** on, so every tailnet device uses this
-   nameserver instead of whatever network it is sitting on.
+4. DNS → Add nameserver → **Cloudflare** (`1.1.1.1`), below the Pi. The
+   backup: Tailscale gives the first nameserver a head start and takes the
+   first answer, so the Pi answers while it can be reached and blocking holds.
+   When a device's path to the Pi is down - a laptop waking from sleep on
+   another network while Tailscale reconnects - Cloudflare answers instead of
+   nothing. Added 2026-12-02, after exactly that blanked a MacBook's DNS.
+5. DNS → **Override DNS servers** on, so every tailnet device uses these
+   nameservers instead of whatever network it is sitting on.
 
 Then take the servers out of that dependency. On `node02`, `node03` and
 `node04`:
