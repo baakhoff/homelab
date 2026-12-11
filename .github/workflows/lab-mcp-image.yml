@@ -31,8 +31,8 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             images/lab-mcp
 
-      # Test the interpreter and packages that ship. Test-only packages
-      # go into the disposable container, not the image sent to GHCR.
+      # An image that fails its tests must never get the tag the Deployment pins.
+      # Test-only packages go into the disposable container, not the image sent to GHCR.
       - name: Run the tests in the image
         run: |
           docker run --rm \
@@ -47,7 +47,7 @@ jobs:
       - name: Save the tested image
         if: github.event_name != 'pull_request'
         run: docker save --output "$RUNNER_TEMP/lab-mcp.tar" lab-mcp:tested
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         if: github.event_name != 'pull_request'
         with:
           name: lab-mcp-image
@@ -72,7 +72,7 @@ jobs:
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: lab-mcp-image
           path: ${{ runner.temp }}
