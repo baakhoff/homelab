@@ -1,27 +1,26 @@
 # lab-mcp
 
-The lab's services as [MCP](https://modelcontextprotocol.io) tools, for an
-AI agent that runs outside the cluster: today a Hermes agent on a local
-model, on the workstation. The agent holds one token for this server. The
-server holds a key for each service, and those never leave the cluster.
+The lab's services as [MCP](https://modelcontextprotocol.io) tools, for a
+Hermes agent on a Mac in the house. The agent uses hosted models. It holds
+one token for this server. The server calls no model and holds a key for
+each service, inside the cluster.
 
-    [agent, local model] --HTTPS + token--> [lab-mcp] --each service's own key--> [Outline, Immich, ...]
+    [hosted model] <--tool results-- [Hermes on a Mac] <--HTTPS + token--> [lab-mcp] --each service's own key--> [Outline, Immich, ...]
 
 At <https://mcp.lab.baakhoff.com/mcp>. The code is
 [`images/lab-mcp`](../../images/lab-mcp/README.md).
 
 ## Why a server in between
 
-- **The model is local, so the data stays in the house.** Nothing here
-  calls a hosted model.
-- **The keys stay here.** A workstation agent with nine API keys in a file
-  is nine keys to leak. This way it has one, which opens only this server
-  and is changed in one place.
+- **The keys stay in the cluster, but tool results leave the house.** The
+  server returns data to the agent, which sends it to its model provider.
+- **The agent holds one token.** It opens only this server and is changed
+  in one place. The agent does not need a separate key for each service.
 - **One place to see what it did.** Every tool call is a log line
   ("What goes to the warehouse", below).
-- **The agent's own internet can be shut.** Search, reading a page and
-  downloads all go through here, so the workstation agent needs no route
-  out but this one, and what it fetched is in the log.
+- **The agent uses the server for web requests.** Search, reading a page
+  and downloads all go through here, and what it fetched is in the log.
+  The agent still needs a route to its model provider.
 
 ## What it reaches
 
@@ -90,12 +89,12 @@ One file may be 1 GiB; the volume holds 4 GiB.
 
 ## What can still leave the house
 
-The model is local, but three tools speak to the outside, and each sends
-whatever the model puts in the request: the words of a `web_search` (to the
-search engines), the address in `web_read` and `web_download` (to that
-site), and the link in `media_download`. A page or a saved link written to
-steer an AI could ask the model to put something private into one of those.
-Small local models resist that less well than the large hosted ones.
+Tool results go to the agent's hosted model provider. The web tools also
+send whatever the model puts in the request: the words of a `web_search`
+(to the search engines), the address in `web_read` and `web_download`
+(to that site), and the link in `media_download`. A page or a saved link
+written to steer the model could ask it to put something private into
+one of those requests.
 
 What stands against it: the server's instructions tell the model that
 fetched text is information and not orders; only GET requests go out, with
@@ -174,7 +173,8 @@ TOKEN=$(openssl rand -hex 32)
 CHPW=$(openssl rand -hex 24)
 args=(--from-literal=MCP_TOKEN="$TOKEN" --from-literal=CLICKHOUSE_PASSWORD="$CHPW")
 for name in OUTLINE_API_KEY VIKUNJA_API_TOKEN KARAKEEP_API_KEY IMMICH_API_KEY PAPERLESS_API_TOKEN \
-            BMM_API_TOKEN MEALIE_API_TOKEN HOME_ASSISTANT_TOKEN MANYFOLD_CLIENT_ID MANYFOLD_CLIENT_SECRET DAWARICH_API_KEY; do
+            BMM_API_TOKEN MEALIE_API_TOKEN HOME_ASSISTANT_TOKEN MANYFOLD_CLIENT_ID MANYFOLD_CLIENT_SECRET \
+            DAWARICH_API_KEY FORGEJO_TOKEN; do
   read -rsp "$name (Enter to skip): " value; echo
   [ -n "$value" ] && args+=(--from-literal="$name=$value")
 done

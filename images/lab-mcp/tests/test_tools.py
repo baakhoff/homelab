@@ -1,6 +1,6 @@
 """The tools against a pretend lab: every upstream is an httpx mock.
 
-Run from images/lab-mcp:  PYTHONPATH=. uv run --with-requirements requirements.txt --with pytest --with reportlab pytest -q
+Run from images/lab-mcp:  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider
 """
 
 import asyncio
