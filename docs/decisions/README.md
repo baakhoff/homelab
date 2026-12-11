@@ -30,3 +30,4 @@ What follows — good and bad.
 - [0006 — Claude Code instances run in the cluster as Remote Control server pods](0006-claude-code-remote-control-pods.md)
 - [0007 — epicurus is rebuilt on Kubernetes, not moved](0007-epicurus-rebuilt-on-kubernetes.md)
 - [0008 — TrueNAS Community Edition on the NAS, not Ubuntu with ZFS by hand](0008-truenas-for-the-nas.md)
+- [0009 — Reboots wait for the backup, through an alert kured already reads](0009-reboots-wait-for-the-backup.md)

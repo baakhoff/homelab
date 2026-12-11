@@ -249,6 +249,13 @@ spec:
             - receiver: "null"
               matchers:
                 - alertname = "InfoInhibitor"
+            # The backup's hold on kured (clusters/lab/backup/alerts.yaml).
+            # It fires every night for as long as the backup runs, and kured
+            # reads it from Prometheus, not from here; a message about it
+            # would be a nightly message about nothing.
+            - receiver: "null"
+              matchers:
+                - alertname = "BackupRunning"
             # CVEs in running images (trivy-rules.yaml), a reboot a host is
             # waiting for and a Pi-hole release (host-security-rules.yaml):
             # once when found, then weekly. The fix is an upstream rebuild, a

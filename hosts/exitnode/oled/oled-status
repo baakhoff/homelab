@@ -222,7 +222,12 @@ def open_prs(repo):
 # and the short strings that should put screen 1 into alarm. Pages raise when
 # Prometheus is unreachable; screen 1 reports that once, for all of them.
 
-QUIET_ALERTS = "Watchdog|InfoInhibitor"
+# Firing alerts that are not problems, so screen 1 does not count them.
+# Watchdog fires all the time by design, and InfoInhibitor only feeds an
+# inhibit rule. BackupRunning fires every night while the backup runs: it is
+# what holds kured's reboots meanwhile (clusters/lab/backup/alerts.yaml), not
+# something wrong.
+QUIET_ALERTS = "Watchdog|InfoInhibitor|BackupRunning"
 
 
 def short_node(name):
