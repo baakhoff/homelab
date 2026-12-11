@@ -21,10 +21,10 @@ This page is about the code.
 
 - **Named tools** (`notes_search`, `task_save`, `photos_search`, ...) for
   what gets asked daily: small inputs and short plain-text answers.
-- **`api_call`**, which reaches any endpoint of any listed service, signed
-  in. `api_find` tells the model what there is: with no keyword it returns
-  the service's guide, with one it searches the service's own OpenAPI
-  document where the service publishes one.
+- **`api_call`**, which reaches any endpoint of a listed service using the
+  allowed methods. For `metrics` (Prometheus) and `alerts` (Alertmanager),
+  that means GET only, with no key. `api_find` returns the service's guide
+  or searches it by keyword, along with its OpenAPI document if configured.
 
 So a new feature of a service is usable the day it ships, through
 `api_call`, and gets a named tool only when it is used often enough to
@@ -33,10 +33,11 @@ deserve one.
 ## Adding a service
 
 1. An entry in `SERVICES` in `lab_mcp/services.py`.
-2. A guide, `lab_mcp/guides/<name>.md`. Keep it to what was checked against
-   the running service.
-3. Its key in the Secret, and a NetworkPolicy door on both sides
-   (the cluster README has the steps).
+2. A guide, `lab_mcp/guides/<name>.md`. Check it against the running
+   service, or its versioned API description if it is not reachable yet.
+3. Its key in the Secret if it needs one, and an egress rule in
+   NetworkPolicy. Add a matching ingress rule if the service's namespace
+   restricts ingress (the cluster README has the steps).
 4. A named tool or two in `tools.py`, with a case in `tests/test_tools.py`,
    if it will be used daily.
 5. Bump `VERSION` and the tag in `clusters/lab/lab-mcp/deployment.yaml`, in
