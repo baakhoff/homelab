@@ -40,10 +40,21 @@ def lab(request: httpx.Request) -> httpx.Response:
     body = json.loads(request.content) if request.headers.get("content-type", "").startswith("application/json") else None
     if host == "outline":
         assert request.headers["authorization"] == "Bearer k"
-        if path == "/api/documents.search":
-            return httpx.Response(200, json={"data": [{"context": "the <b>boiler</b> manual", "document": {"id": "d1", "title": "Boiler", "updatedAt": "2026-11-01T10:00:00Z"}}]})
-        if path == "/api/documents.info":
-            return httpx.Response(200, json={"data": {"id": body["id"], "title": "Boiler", "text": "Pressure 1.5 bar."}})
+        doc = {"id": "d1", "title": "Boiler", "updatedAt": "2026-11-01T10:00:00Z", "url": "/doc/boiler-Ab12Cd34"}
+        other_docs = [
+            {"id": "d2", "title": "Unlinked", "updatedAt": doc["updatedAt"]},
+            {"id": "d3", "title": "Absolute", "updatedAt": doc["updatedAt"], "url": "https://wiki.example/doc/absolute"},
+        ]
+        if path == "/api/documents.search" and request.method == "POST":
+            assert body is not None
+            hits = [{"context": "the <b>boiler</b> manual", "document": doc}]
+            if body["query"] == "link cases":
+                hits += [{"document": other} for other in other_docs]
+            return httpx.Response(200, json={"data": hits})
+        if path == "/api/documents.info" and request.method == "POST":
+            assert body is not None
+            found = next(item for item in [doc, *other_docs] if item["id"] == body["id"])
+            return httpx.Response(200, json={"data": {**found, "text": "Pressure 1.5 bar."}})
         if path == "/api/collections.list":
             return httpx.Response(200, json={"data": [{"id": "c1", "name": "House"}]})
         if path == "/api/documents.create":
@@ -233,6 +244,35 @@ def test_notes():
     assert "Updated" in run(tools.notes_write(id="d1", text="more", append=True))
     with pytest.raises(core.ToolError, match="Collections: 'House'"):
         run(tools.notes_write(title="Pump"))
+
+
+@pytest.mark.parametrize("base", ["", "https://notes.example/"])
+def test_notes_search_links(base, monkeypatch):
+    if base:
+        monkeypatch.setenv("NOTES_PUBLIC_URL", base)
+    else:
+        monkeypatch.delenv("NOTES_PUBLIC_URL", raising=False)
+    assert run(tools.notes_search("link cases")).splitlines()[::2] == [
+        f"Boiler  [id d1]  updated 2026-11-01  {base.rstrip('/')}/doc/boiler-Ab12Cd34",
+        "Unlinked  [id d2]  updated 2026-11-01",
+        "Absolute  [id d3]  updated 2026-11-01  https://wiki.example/doc/absolute",
+    ]
+    assert [request.url.path for request in SEEN] == ["/api/documents.search"]
+
+
+@pytest.mark.parametrize(("doc_id", "base", "start", "expected"), [
+    ("d1", "https://notes.example", 10, "Link: https://notes.example/doc/boiler-Ab12Cd34\nPressure 1.5 bar."),
+    ("d1", "", 0, "Link: /doc/boiler-Ab12Cd34\n# Boiler\n\nPressure 1.5 bar."),
+    ("d2", "https://notes.example", 0, "# Unlinked\n\nPressure 1.5 bar."),
+    ("d3", "https://notes.example", 0, "Link: https://wiki.example/doc/absolute\n# Absolute\n\nPressure 1.5 bar."),
+])
+def test_notes_read_links_outside_text_window(doc_id, base, start, expected, monkeypatch):
+    if base:
+        monkeypatch.setenv("NOTES_PUBLIC_URL", base)
+    else:
+        monkeypatch.delenv("NOTES_PUBLIC_URL", raising=False)
+    assert run(tools.notes_read(doc_id, start=start)) == expected
+    assert [request.url.path for request in SEEN] == ["/api/documents.info"]
 
 
 def test_tasks():

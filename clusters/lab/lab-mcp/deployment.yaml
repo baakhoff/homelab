@@ -43,6 +43,9 @@ spec:
           env:
             - name: PUBLIC_URL
               value: https://mcp.lab.baakhoff.com
+            # Turn Outline's document paths into links the agent can open.
+            - name: NOTES_PUBLIC_URL
+              value: https://notes.lab.baakhoff.com
             - name: WORK_DIR
               value: /work
             # Scratch files are deleted this long after they were written.

@@ -15,6 +15,7 @@ import mimetypes
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from . import core, services
 from .core import ToolError, clip
@@ -377,6 +378,14 @@ async def media_download(url: str, audio_only: bool = False, save_as: str = "") 
 # --- notes (Outline) ------------------------------------------------------------
 
 
+def _notes_link(doc: dict[str, Any]) -> str:
+    path = doc.get("url") or ""
+    public_url = env("NOTES_PUBLIC_URL")
+    if path and public_url and not urlsplit(path).scheme:
+        return urljoin(public_url.rstrip("/") + "/", path)
+    return path
+
+
 @tool
 async def notes_search(query: str, limit: int = 8) -> str:
     """Search the household wiki (Outline) and get matching documents with their ids."""
@@ -384,7 +393,10 @@ async def notes_search(query: str, limit: int = 8) -> str:
     lines = []
     for hit in data.get("data", []):
         doc = hit.get("document", {})
-        lines.append(f"{doc.get('title')}  [id {doc.get('id')}]  updated {str(doc.get('updatedAt'))[:10]}\n   {_one_line(_strip_tags(hit.get('context', '')), 300)}")
+        link = _notes_link(doc)
+        lines.append(f"{doc.get('title')}  [id {doc.get('id')}]  updated {str(doc.get('updatedAt'))[:10]}"
+                     + (f"  {link}" if link else "")
+                     + f"\n   {_one_line(_strip_tags(hit.get('context', '')), 300)}")
     return "\n".join(lines) if lines else "No documents match."
 
 
@@ -392,7 +404,9 @@ async def notes_search(query: str, limit: int = 8) -> str:
 async def notes_read(id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
     """Read one wiki document as Markdown, by the id from notes_search."""
     doc = (await ask("notes", "POST", "/documents.info", json_body={"id": id}))["data"]
-    return clip(f"# {doc.get('title')}\n\n{doc.get('text', '')}", max_chars, start)
+    link = _notes_link(doc)
+    text = clip(f"# {doc.get('title')}\n\n{doc.get('text', '')}", max_chars, start)
+    return f"Link: {link}\n{text}" if link else text
 
 
 @tool
