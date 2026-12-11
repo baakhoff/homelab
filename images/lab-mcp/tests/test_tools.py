@@ -450,6 +450,21 @@ def test_web_read_fallback_keeps_text_with_skipped_blocks(opening, closing, pref
     assert run(tools.web_read("https://news.example/article")) == prefix + article.strip()
 
 
+def test_web_read_flags_indented_menu(monkeypatch):
+    import trafilatura
+
+    monkeypatch.setattr(trafilatura, "extract", lambda *args, **kwargs: None)
+    links = "\n" + " " * 30
+    links = links.join(f"<a href='/page-{i}'>Page {i}</a>" for i in range(12))
+    page = f"<html><body><div>{links}</div></body></html>"
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, html=page))))
+    text = run(tools.web_read("https://news.example/menu"))
+    warning, _, body = text.partition("\n")
+    assert warning == LITTLE_TEXT
+    assert len(body) > 200
+    assert " ".join(body.split()) == " ".join(f"Page {i}" for i in range(12))
+
+
 def test_web_read_flags_fallback_and_shows_its_preview(monkeypatch):
     import trafilatura
 

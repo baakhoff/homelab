@@ -374,7 +374,8 @@ async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0
         fallback.close()
         body = fallback.body_text(text)
         page = clip(heading + body, max_chars, start)
-        if len(body) >= 200 and body != title:
+        readable = " ".join(body.split())
+        if len(readable) >= 200 and readable != " ".join(title.split()):
             return page
 
         warning = ("[Little or no readable text came back from this page. It may need JavaScript or a login, "
