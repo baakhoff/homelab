@@ -281,10 +281,10 @@ async def web_search(query: str, limit: int = 8, language: str = "", category: s
     for item in results:
         try:
             url = core.httpx.URL(item.get("url"))
-        except (TypeError, core.httpx.InvalidURL):
+            if url.scheme in ("http", "https") and url.host:
+                usable.append(item)
+        except (TypeError, ValueError, core.httpx.InvalidURL):
             continue
-        if url.scheme in ("http", "https") and url.host:
-            usable.append(item)
     for index, item in enumerate(usable[: max(1, min(int(limit), 30))], 1):
         lines.append(f"{index}. {_one_line(item.get('title'), 160)}\n   {item.get('url')}\n   {_one_line(item.get('content'), 300)}")
     omitted = len(results) - len(usable)

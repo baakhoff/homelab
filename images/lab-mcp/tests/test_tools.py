@@ -198,6 +198,11 @@ def lab(request: httpx.Request) -> httpx.Response:
                 {"title": "Missing URL"}, {"title": "FTP", "url": "ftp://usable.example/b"},
                 {"title": "Another", "url": "http://usable.example/c"},
             ]})
+        if request.url.params["q"] == "malformed link":
+            return httpx.Response(200, json={"results": [
+                {"title": "Bad IDN", "url": "http://xn--/x"},
+                {"title": "Usable", "url": "https://usable.example/a", "content": "A result"},
+            ]})
         if request.url.params["q"] == "hostless links":
             return httpx.Response(200, json={"results": [bad_link, {"url": "https:///missing"}]})
         return httpx.Response(200, json={"results": [{"title": "Kubernetes", "url": "https://kubernetes.io/", "content": "Production-grade"}]})
@@ -405,6 +410,13 @@ def test_web_search_filters_before_limit():
         "[3 results without a usable link left out]"
     )
     assert "\n2. Another\n   http://usable.example/c\n" in run(tools.web_search("mixed links"))
+
+
+def test_web_search_ignores_malformed_idn():
+    assert run(tools.web_search("malformed link")) == (
+        "1. Usable\n   https://usable.example/a\n   A result\n"
+        "[1 results without a usable link left out]"
+    )
 
 
 def test_web_search_no_usable_links():
