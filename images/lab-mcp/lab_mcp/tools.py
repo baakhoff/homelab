@@ -848,7 +848,8 @@ async def link_save(url: str, note: str = "", title: str = "", list: str = "") -
     """Save a link to the read-later app (Karakeep), optionally with a note.
 
     `title` sets the bookmark's title; `list` files the link by manual list name or id.
-    Re-saving an existing URL can change its title, note or archive state.
+    Saving a URL that is already saved moves it to the top of the list, takes it out of the archive
+    and replaces its title or note when you give one; the answer says when that happened.
     """
     target = await _bookmark_list(list) if list else None
     body: dict[str, Any] = {"type": "link", "url": url}
@@ -861,19 +862,29 @@ async def link_save(url: str, note: str = "", title: str = "", list: str = "") -
     if not isinstance(id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", id):
         raise ToolError("Karakeep did not return a bookmark id that can be used")
     saved = f"Saved [id {id}]"
+    resaved = ""
+    if mark.get("alreadyExists") is True:
+        resaved = ("Karakeep already had this link: it moved it to the top of the list "
+                   "and took it out of the archive if it was there")
+        fields = [field for field in ("title", "note") if field in body]
+        if fields:
+            resaved += ", and replaced its " + " and ".join(fields)
+        resaved += "."
+    suffix = f". {resaved}" if resaved else ""
     if target is None:
-        return saved
+        return saved + suffix
     list_id, name = target
     path = f"/lists/{list_id}/bookmarks/{id}"
     try:
         reply = await services.call(services.get("links"), "PUT", path)
         if reply.ok:
-            return f"{saved} in list {name!r}"
+            return f"{saved} in list {name!r}{suffix}"
         failure = f"HTTP {reply.status} {_one_line(reply.text)}".rstrip()
     except ToolError as exc:
         failure = _one_line(exc)
     return (f"{saved}, but adding it to list {name!r} failed ({failure}). "
-            f'The link is saved: repeat only the list step with api_call("links", "PUT", "{path}").')
+            f'The link is saved: repeat only the list step with api_call("links", "PUT", "{path}").'
+            + (f" {resaved}" if resaved else ""))
 
 
 # --- photos (Immich) --------------------------------------------------------------

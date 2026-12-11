@@ -730,7 +730,37 @@ def test_link_save_title(upstream):
     assert len(SEEN) == 1
 
 
-def _link_save_routes(upstream, *, bookmark=None, put_status=204):
+@pytest.mark.parametrize(("flag", "title", "note", "suffix"), [
+    ({"alreadyExists": True}, "", "", ""),
+    ({"alreadyExists": True}, "Bread", "", ", and replaced its title"),
+    ({"alreadyExists": True}, "", "later", ", and replaced its note"),
+    ({"alreadyExists": True}, "Bread", "later", ", and replaced its title and note"),
+    ({}, "Bread", "later", None),
+    ({"alreadyExists": False}, "Bread", "later", None),
+    ({"alreadyExists": "true"}, "Bread", "later", None),
+    ({"alreadyExists": 1}, "Bread", "later", None),
+])
+def test_link_save_reports_existing_bookmark(upstream, flag, title, note, suffix):
+    def reply(request):
+        assert (request.method, request.url.path) == ("POST", "/api/v1/bookmarks")
+        expected = {"type": "link", "url": "https://example.test/b"}
+        if title:
+            expected["title"] = title
+        if note:
+            expected["note"] = note
+        assert json.loads(request.content) == expected
+        return httpx.Response(200 if suffix is not None else 201, json={"id": "b2", **flag})
+
+    upstream(reply)
+    expected = "Saved [id b2]"
+    if suffix is not None:
+        expected += (". Karakeep already had this link: it moved it to the top of the list "
+                     f"and took it out of the archive if it was there{suffix}.")
+    assert run(tools.link_save("https://example.test/b", note=note, title=title)) == expected
+    assert len(SEEN) == 1
+
+
+def _link_save_routes(upstream, *, bookmark=None, put_status=204, post_status=201):
     def reply(request):
         if (request.method, request.url.path) == ("GET", "/api/v1/lists"):
             return httpx.Response(200, json={"lists": [
@@ -741,7 +771,7 @@ def _link_save_routes(upstream, *, bookmark=None, put_status=204):
             ]})
         if (request.method, request.url.path) == ("POST", "/api/v1/bookmarks"):
             assert json.loads(request.content) == {"type": "link", "url": "https://example.test/b", "note": "later", "title": "Bread"}
-            return httpx.Response(201, json={"id": "b2"} if bookmark is None else bookmark)
+            return httpx.Response(post_status, json={"id": "b2"} if bookmark is None else bookmark)
         assert (request.method, request.url.path) == ("PUT", "/api/v1/lists/l1/bookmarks/b2")
         assert not request.content
         return httpx.Response(204) if put_status == 204 else httpx.Response(put_status, text="List unavailable")
@@ -784,6 +814,20 @@ def test_link_save_reports_failed_list_step(upstream):
     assert run(tools.link_save("https://example.test/b", "later", title="Bread", list="Recipes")) == (
         "Saved [id b2], but adding it to list 'Recipes' failed (HTTP 500 List unavailable). "
         'The link is saved: repeat only the list step with api_call("links", "PUT", "/lists/l1/bookmarks/b2").'
+    )
+    assert [r.method for r in SEEN] == ["GET", "POST", "PUT"]
+
+
+@pytest.mark.parametrize(("put_status", "result"), [
+    (204, "Saved [id b2] in list 'Recipes'."),
+    (500, "Saved [id b2], but adding it to list 'Recipes' failed (HTTP 500 List unavailable). "
+          'The link is saved: repeat only the list step with api_call("links", "PUT", "/lists/l1/bookmarks/b2").'),
+])
+def test_link_save_reports_existing_bookmark_with_list(upstream, put_status, result):
+    _link_save_routes(upstream, bookmark={"id": "b2", "alreadyExists": True}, post_status=200, put_status=put_status)
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list="Recipes")) == (
+        result + " Karakeep already had this link: it moved it to the top of the list and took it out of the archive "
+        "if it was there, and replaced its title and note."
     )
     assert [r.method for r in SEEN] == ["GET", "POST", "PUT"]
 
