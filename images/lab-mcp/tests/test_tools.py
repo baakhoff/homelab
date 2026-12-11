@@ -326,6 +326,45 @@ def test_notes_read_links_outside_text_window(doc_id, base, start, expected, mon
     assert [request.url.path for request in SEEN] == ["/api/documents.info"]
 
 
+@pytest.mark.parametrize("action", ["create", "replace", "append"])
+def test_notes_write_text_file(pretend_lab, upstream, action):
+    text = "  Café\r\n茶\n"
+    (pretend_lab / "draft.md").write_bytes(b"\xef\xbb\xbf" + text.encode())
+    if action == "create":
+        assert run(tools.notes_write(title="Pump", collection="House", text_file="draft.md")) == "Created 'Pump' [id d2] in 'House'"
+        expected = [
+            ("/api/collections.list", {"limit": 100}),
+            ("/api/documents.create", {"title": "Pump", "collectionId": "c1", "publish": True, "text": text}),
+        ]
+    else:
+        def reply(request):
+            assert (request.method, request.url.path) == ("POST", "/api/documents.update")
+            return httpx.Response(200, json={"data": {"id": "d1", "title": "Boiler"}})
+
+        upstream(reply)
+        append = action == "append"
+        assert run(tools.notes_write(id="d1", append=append, text_file="draft.md")) == "Updated 'Boiler' [id d1]"
+        expected = [("/api/documents.update", {"id": "d1", "text": text, "append": append})]
+    assert [(r.url.path, json.loads(r.content)) for r in SEEN] == expected
+
+
+@pytest.mark.parametrize(("raw", "text", "message"), [
+    (b"replacement", "inline", "give text or text_file, not both"),
+    (None, "", "no file named 'draft.md'"),
+    (b"x" * (core.MAX_TEXT_BYTES + 1), "", "larger than 5 MiB"),
+    (b"x" * 4096 + b"\x00", "", "NUL byte"),
+    (b"\xff", "", "valid UTF-8"),
+    (b"", "", "empty or only whitespace"),
+    (b"  \r\n\t", "", "empty or only whitespace"),
+])
+def test_notes_write_rejects_invalid_text_file(pretend_lab, raw, text, message):
+    if raw is not None:
+        (pretend_lab / "draft.md").write_bytes(raw)
+    with pytest.raises(core.ToolError, match=message):
+        run(tools.notes_write(id="d1", text=text, text_file="draft.md"))
+    assert SEEN == []
+
+
 def test_tasks():
     assert run(tools.tasks_list()) == "#7 [open] Buy salt (Inbox, project 1)"
     assert "Created #8 [open] Fix tap due 2026-12-01 12:00 (project 2) in 'House'" == run(tools.task_save(title="Fix tap", project="house", due="2026-12-01"))

@@ -480,9 +480,38 @@ async def notes_read(id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 
     return f"Link: {link}\n{text}" if link else text
 
 
+def _notes_text_file(name: str) -> str:
+    try:
+        path = core.work_path(name, must_exist=True)
+        with path.open("rb") as src:
+            raw = src.read(core.MAX_TEXT_BYTES + 1)
+    except OSError:
+        raise ToolError("could not read the workspace text file") from None
+    if len(raw) > core.MAX_TEXT_BYTES:
+        raise ToolError(f"the workspace text file is larger than {core.MAX_TEXT_BYTES >> 20} MiB")
+    if b"\x00" in raw:
+        raise ToolError("the workspace text file contains a NUL byte")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ToolError("the workspace text file is not valid UTF-8") from None
+    if not text.strip():
+        raise ToolError("the workspace text file is empty or only whitespace")
+    return text
+
+
 @tool
-async def notes_write(title: str = "", text: str = "", id: str = "", collection: str = "", append: bool = False) -> str:
-    """Create a wiki document, or change one. With `id`: update that document (append=True adds `text` at the end instead of replacing). Without `id`: create a new one in `collection` (a collection's name or id; lists them if left empty)."""
+async def notes_write(
+    title: str = "", text: str = "", id: str = "", collection: str = "", append: bool = False, text_file: str = "",
+) -> str:
+    """Create a wiki document, or change one. With `id`: update that document (append=True adds `text` at the end instead of replacing). Without `id`: create a new one in `collection` (a collection's name or id; lists them if left empty).
+
+    Use `text_file` instead of `text` to read UTF-8 text from a workspace file.
+    """
+    if text_file:
+        if text:
+            raise ToolError("give text or text_file, not both")
+        text = _notes_text_file(text_file)
     if id:
         body: dict[str, Any] = {"id": id}
         if title:
