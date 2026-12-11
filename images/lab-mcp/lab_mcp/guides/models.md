@@ -1,16 +1,47 @@
 # models: Manyfold, the 3D model library
 
-REST with JSON-LD answers. Lists page with ?page=. The site's own /api page
-is the full reference. The server signs in with the scope in MANYFOLD_SCOPE
-("read" unless changed), so writing needs a key made with more scopes.
+Prefer the typed tools; api_call on this service is for reads they do not
+cover.
 
-## Endpoints
-- GET /models?page=1                 add ?creator=ID, ?collection=ID or ?tag=name to narrow
-- GET /models/{id}                   one model, with its files
-- GET /models/{id}/model_files/{file_id}        one file's details; its download address is in the answer
+- models_search(query, tags, collection, page): by words in the name, tags
+  (all must match) and a collection's name or id. One page per call; the
+  answer gives the call for the next page.
+- models_get(model_id): a model's link, tags, collections, Sculta revisions
+  (newest first) and files with their real file names, sizes and ids, 50
+  files per page.
+- models_get(model_id, file=<file id or file name>): copies that file into
+  the workspace for download, with its sha256. A Sculta source
+  (.sculta.txt) is also shown in full, exactly as stored.
+- models_save(name, code, model_id=""): saves Sculta source (mm) as one
+  revision: <name>.<revision>.sculta.txt, .3mf and .png, under names no
+  other save uses. Without model_id it makes a new model; with model_id it
+  adds the files to exactly that model and replaces nothing. It reports a
+  save only when every file read back from Manyfold matches; otherwise it
+  says which files are pending or differ, and how to check. Never repeat a
+  save that was reported UNKNOWN or pending before checking with
+  models_search and models_get. It is off unless the server has
+  MANYFOLD_SAVE_ENABLED=true.
+
+To edit a saved design: models_get(model_id) for the newest revision's
+source file id, models_get(model_id, file=<that id>) for the source, then
+models_save(name, code=<the whole edited source>, model_id=<same id>).
+
+## api_call (GET only)
+
+The service is read only: api_call refuses POST, PUT, PATCH and DELETE.
+It signs in with the `read` scope. MANYFOLD_SCOPE, set in older setups,
+can only narrow that to `public`; write, upload and delete in it are
+ignored. Only models_save asks for `write upload`, with a token of its
+own. Answers are JSON-LD; lists page with ?page= and say the last page in
+view.last.
+
+- GET /models?page=1                 add q=words, tag[]=name, collection=ID or creator=ID to narrow
+- GET /models/{id}                   one model; its files are in hasPart
+- GET /models/{id}/model_files/{file_id}        one file's details; contentUrl ends in its file name
 - GET /creators      GET /creators/{id}
 - GET /collections   GET /collections/{id}
-- PATCH /models/{id} {...}           with a write scope
-- DELETE /models/{id}                with a delete scope
+
+A file's `name` is a display name (my-part.stl shows as "My Part"); the
+file name is the end of its contentUrl.
 
 The warehouse also has every model and file: see warehouse_tables("manyfold").
