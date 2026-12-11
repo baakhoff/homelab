@@ -2,6 +2,7 @@
 
 GET only. Answers are {"status": "success", "data": ...}.
 Paths are relative to `/api/v1`.
+Use `alerts` (Alertmanager) for alert grouping and silences.
 
 ## Endpoints
 - GET /alerts                              alerts that are pending or firing now

@@ -1133,6 +1133,15 @@ def test_alertmanager_is_listed_as_read_only_once():
     assert line.count(" (read only)") == 1
 
 
+def test_alertmanager_guide_is_available_and_searchable():
+    guide = run(tools.api_find("alerts"))
+    assert guide.startswith("# alerts: Alertmanager")
+    assert "GET /silences" in guide
+    hits = run(tools.api_find("alerts", "silence"))
+    assert "From the guide:" in hits and "GET /silences" in hits
+    assert SEEN == []
+
+
 @pytest.mark.parametrize(("service", "root", "endpoint"), [
     ("metrics", "/api/v1", "/query"), ("notes", "/api", "/documents.info"),
     ("alerts", "/api/v2", "/alerts"),
