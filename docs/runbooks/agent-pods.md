@@ -244,7 +244,8 @@ it does so silently.
 
 The image tag is the Claude Code version and is mutable, so a change to the
 image that is not a CLI release rebuilds the same tag. `imagePullPolicy: Always`
-means a new pod pulls it; the running one has to be replaced for that to happen.
+means a container pulls the tag each time it starts; one that is already
+running keeps the image it started with, so the pod has to be replaced.
 
 Replace it by deleting the pod, not with `rollout restart`:
 
@@ -280,20 +281,19 @@ container.
 The server takes new chats when it is up again: the entrypoint starts a plain
 `claude remote-control`, a multi-session server (`Capacity: n/32` in the log).
 
-The chat that was open may come back by itself. When the entrypoint last
-started the server this way, on 2026-11-29 and 2026-11-30, nine of eleven
-starts had one session attached (`Capacity: 1/32` in the log). In the eight
-whose first lines were logged, that came within about two seconds of
-`Connected`. On slot-3 it was the same session before and after its pod was
-replaced. The two starts on slot-2 attached none. So it is likely and not
-promised; which chats come back, and for how long after the server stopped,
-was not tested.
+The chat that was open may come back by itself, and it may not. When the
+entrypoint last started the server this way, on 2026-11-29 and 2026-11-30,
+eight of eleven starts logged `Attached` 1.2 to 2.2 seconds after
+`Capacity: 0/32`. One other log begins at `Capacity: 1/32`, and the two starts
+on slot-2 attached nothing at the start. On slot-3 the attached session was
+the same one before and after its pod was replaced. That is all that was seen:
+which chats come back, and for how long after the server stopped, was not
+tested.
 
 A chat that does not come back (the app says the computer is no longer
-connected) is not lost: its transcript is on the volume. Earlier versions of
-this page gave New session, then `/resume`, as the way back to it; the Claude
-Code documentation lists `/resume` among the commands that work only in a
-terminal. Neither was tried for this change. The command or tool call that was
+connected) keeps its transcript on the volume. Reopening it from the app was
+not verified: `/resume`, which this page used to give, is a terminal-only
+command in the Claude Code documentation. The command or tool call that was
 running when the pod went is not resumed; ask the session to check where it
 stopped.
 
@@ -324,10 +324,14 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
   Deployment stuck in `Terminating` counts against it. `describe rs` for the
   slot shows an `exceeded quota` event. Delete the stuck pod.
 - **`Single session · exits when complete`, and no `Capacity` line.** The
-  server serves one chat and the app refuses a new one. `Connected` alone does
-  not show that a slot takes new chats; the `Capacity` line does. The container
-  started from an image whose entrypoint still tried `--continue` first.
-  Delete the pod: the new one pulls the current image.
+  server serves one chat and the app refuses a new one in that slot;
+  `Connected` alone does not show that a slot takes new chats. This came from
+  an entrypoint that tried `claude remote-control --continue` first, and
+  deleting the pod reproduces it for as long as the pod's image has that
+  entrypoint. If the pod runs an image from before the fix, replace it as in
+  [Restart a pod](#restart-a-pod): that ends what the one chat is running, so
+  let it finish first. If it runs the current image, the cause is something
+  else: look before restarting.
 - **`Connected · <name>` and `Last State: Terminated, Reason: OOMKilled`.** The
   server is fine now, but the container was killed for memory and the restart
   count says how often. The kernel kills the whole container, so one build
@@ -342,7 +346,7 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
   permission prompt that only the app can answer. Open the session and scroll
   to the bottom.
 
-Only when none of those fits, replace the pod as in [Restart a
+Otherwise replace the pod only when none of those fits, as in [Restart a
 pod](#restart-a-pod). It kills every open session in the slot.
 
 ## Smoke test, once after the first deploy
