@@ -365,6 +365,122 @@ def test_notes_write_rejects_invalid_text_file(pretend_lab, raw, text, message):
     assert SEEN == []
 
 
+def _passage_routes(upstream, snapshot, *, status=200, answer=None):
+    def reply(request):
+        assert request.method == "POST"
+        if request.url.path == "/api/documents.info":
+            assert json.loads(request.content) == {"id": "d1"}
+            if isinstance(snapshot, bytes):
+                return httpx.Response(200, content=snapshot, headers={"content-type": "application/json"})
+            return httpx.Response(200, json=snapshot)
+        assert request.url.path == "/api/documents.update"
+        return httpx.Response(status, json={"data": {"id": "d1", "title": "Boiler"}} if answer is None else answer)
+
+    upstream(reply)
+
+
+@pytest.mark.parametrize(("prefix", "tail", "from_file"), [
+    ("# Café\n\n", "\n\n" + "芬 café\n" * 3000, True),
+    ("", "\n\nThe end.\n", False),
+    ("A heading\n\n", "", False),
+])
+def test_notes_write_passage_preserves_other_markdown(pretend_lab, upstream, prefix, tail, from_file):
+    before = prefix + "Old café" + tail
+    replacement = "New crème"
+    after = prefix + replacement + tail
+    _passage_routes(upstream, {"data": {"text": before, "revision": 17}})
+    kwargs = {"text": replacement}
+    if from_file:
+        (pretend_lab / "draft.md").write_bytes(replacement.encode())
+        kwargs = {"text_file": "draft.md"}
+    assert run(tools.notes_write(id="d1", find="Old café", **kwargs)) == (
+        f"Updated 'Boiler' [id d1]: replaced one passage ({len(before)} -> {len(after)} characters)"
+    )
+    assert [(r.url.path, json.loads(r.content)) for r in SEEN] == [
+        ("/api/documents.info", {"id": "d1"}),
+        ("/api/documents.update", {"id": "d1", "text": after, "lastRevision": 17, "editMode": "replace"}),
+    ]
+
+
+@pytest.mark.parametrize(("before", "find", "message"), [
+    ("THE marker", "the marker", "passage was not found; nothing changed.*stored Markdown.*read the page again"),
+    ("marker then marker", "marker", "passage occurs 2 times; nothing changed.*surrounding text"),
+    ("aaaa", "aa", "passage occurs 3 times; nothing changed.*surrounding text"),
+])
+def test_notes_write_passage_refuses_nonunique_find(upstream, before, find, message):
+    _passage_routes(upstream, {"data": {"text": before, "revision": 0}})
+    with pytest.raises(core.ToolError, match=message) as error:
+        run(tools.notes_write(id="d1", find=find, text="replacement"))
+    assert repr(find) not in str(error.value) and before not in str(error.value)
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
+@pytest.mark.parametrize("snapshot", [
+    {"data": {"text": "page content"}},
+    {"data": {"text": "page content", "revision": "7"}},
+    {"data": {"text": "page content", "revision": True}},
+    {"data": {"text": "page content", "revision": -1}},
+    {"data": {"revision": 7}},
+    {"data": {"text": [], "revision": 7}},
+    {"data": []},
+    b"{malformed page content",
+    b'{"data":{"text":"page content\xff","revision":7}}',
+])
+def test_notes_write_passage_refuses_invalid_snapshot(upstream, snapshot):
+    _passage_routes(upstream, snapshot)
+    with pytest.raises(core.ToolError, match="could not read.*nothing was written") as error:
+        run(tools.notes_write(id="d1", find="page content", text="replacement"))
+    assert "page content" not in str(error.value)
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
+def test_notes_write_passage_rejects_oversized_snapshot(upstream, monkeypatch):
+    monkeypatch.setattr(core, "MAX_TEXT_BYTES", 128)
+    _passage_routes(upstream, {"data": {"text": "page content " * 128, "revision": 7}})
+    with pytest.raises(core.ToolError, match="could not read.*nothing was written"):
+        run(tools.notes_write(id="d1", find="page content", text="replacement"))
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
+@pytest.mark.parametrize(("status", "answer", "message"), [
+    (409, {"error": "document_conflict", "message": "page content"}, "changed by someone.*nothing was written.*read the page again"),
+    (409, {"error": "another_conflict", "message": "page content"}, "HTTP 409.*nothing was written"),
+    (422, {"message": "page content"}, "HTTP 422.*nothing was written"),
+])
+def test_notes_write_passage_does_not_retry_refusal(upstream, status, answer, message):
+    _passage_routes(upstream, {"data": {"text": "page content", "revision": 7}}, status=status, answer=answer)
+    with pytest.raises(core.ToolError, match=message) as error:
+        run(tools.notes_write(id="d1", find="page content", text="replacement"))
+    assert "page content" not in str(error.value)
+    assert [r.url.path for r in SEEN] == ["/api/documents.info", "/api/documents.update"]
+    assert json.loads(SEEN[-1].content)["lastRevision"] == 7
+
+
+@pytest.mark.parametrize(("kwargs", "message"), [
+    ({"text": "replacement"}, "find needs a document id"),
+    ({"id": "d1", "text": "replacement", "append": True}, "find cannot be combined with append, title or collection"),
+    ({"id": "d1", "text": "replacement", "title": "Boiler"}, "find cannot be combined with append, title or collection"),
+    ({"id": "d1", "text": "replacement", "collection": "House"}, "find cannot be combined with append, title or collection"),
+    ({"id": "d1", "text": ""}, "delete a passage.*neighbouring line.*find.*repeat it in text"),
+    ({"id": "d1", "text": "  "}, "delete a passage.*neighbouring line.*find.*repeat it in text"),
+])
+def test_notes_write_passage_refuses_invalid_arguments(kwargs, message):
+    with pytest.raises(core.ToolError, match=message):
+        run(tools.notes_write(find="marker", **kwargs))
+    assert not SEEN
+
+
+def test_notes_write_passage_logs_only_find_length(capsys):
+    from lab_mcp.app import _logged
+
+    with pytest.raises(core.ToolError):
+        run(_logged(tools.notes_write)(find="private passage", text="new text"))
+    output = capsys.readouterr().out
+    assert "private passage" not in output and "new text" not in output
+    assert json.loads(output)["args"] == {"find": "<15 chars>", "text": "<8 chars>"}
+    assert not SEEN
+
+
 def test_tasks():
     assert run(tools.tasks_list()) == "#7 [open] Buy salt (Inbox, project 1)"
     assert "Created #8 [open] Fix tap due 2026-12-01 12:00 (project 2) in 'House'" == run(tools.task_save(title="Fix tap", project="house", due="2026-12-01"))

@@ -500,18 +500,87 @@ def _notes_text_file(name: str) -> str:
     return text
 
 
+async def _replace_note_passage(id: str, find: str, text: str) -> str:
+    try:
+        svc = services.get("notes")
+        reply = await services.call(svc, "POST", "/documents.info", json_body={"id": id})
+        raw = reply.text or ""
+        # The HTTP reader can stop at its size limit or replace undecodable bytes.
+        if not reply.ok or "\ufffd" in raw or len(raw.encode()) > core.MAX_TEXT_BYTES:
+            raise ToolError("unusable document response")
+        snapshot = reply.json()
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError("could not read a complete, valid page from Outline; nothing was written") from None
+    doc = snapshot.get("data") if isinstance(snapshot, dict) else None
+    before = doc.get("text") if isinstance(doc, dict) else None
+    revision = doc.get("revision") if isinstance(doc, dict) else None
+    if not isinstance(before, str) or type(revision) is not int or revision < 0:
+        raise ToolError("could not read the page text and revision from Outline; nothing was written")
+
+    start = before.find(find)
+    if start == -1:
+        raise ToolError("the passage was not found; nothing changed. The stored Markdown can differ from what you "
+                        "typed (escaped characters, list markers or line breaks); read the page again and copy the passage from it.")
+    count, position = 1, before.find(find, start + 1)
+    while position != -1:
+        count += 1
+        position = before.find(find, position + 1)  # include overlapping matches
+    if count > 1:
+        raise ToolError(f"the passage occurs {count} times; nothing changed. Include more surrounding text until it occurs once.")
+    after = before[:start] + text + before[start + len(find):]
+    try:
+        reply = await services.call(svc, "POST", "/documents.update", json_body={
+            "id": id, "text": after, "lastRevision": revision, "editMode": "replace",
+        })
+    except UnicodeEncodeError:
+        raise ToolError("could not encode the edited page as UTF-8; nothing was written") from None
+    except ToolError:
+        raise ToolError("Outline did not confirm the passage edit; read the page again before repeating it") from None
+    if reply.status == 409:
+        try:
+            error = reply.json()
+        except (ToolError, ValueError, RecursionError):
+            error = None
+        if isinstance(error, dict) and error.get("error") == "document_conflict":
+            raise ToolError("the page was changed by someone while it was being edited; nothing was written. "
+                            "Please read the page again and repeat the edit.")
+    if not reply.ok:
+        raise ToolError(f"Outline refused the passage edit (HTTP {reply.status}); nothing was written")
+    try:
+        answer = reply.json()
+        doc = answer["data"]
+        title, doc_id = doc["title"], doc["id"]
+        if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id:
+            raise ValueError("missing title or id")
+    except (ToolError, ValueError, KeyError, TypeError, RecursionError):
+        raise ToolError("Outline did not confirm the edited document; read the page again before repeating the edit") from None
+    return f"Updated {title!r} [id {doc_id}]: replaced one passage ({len(before)} -> {len(after)} characters)"
+
+
 @tool
 async def notes_write(
-    title: str = "", text: str = "", id: str = "", collection: str = "", append: bool = False, text_file: str = "",
+    title: str = "", text: str = "", id: str = "", collection: str = "", append: bool = False,
+    text_file: str = "", find: str = "",
 ) -> str:
-    """Create a wiki document, or change one. With `id`: update that document (append=True adds `text` at the end instead of replacing). Without `id`: create a new one in `collection` (a collection's name or id; lists them if left empty).
+    """Create a wiki document with `title` and a `collection` name or id (omit it to list collections).
 
+    With `id`, update the title or replace the text you supply.
+    Set `append=True` to add text to the end of that document instead.
+    Set `find` with `id` to replace one exact, unique passage with the supplied text.
     Use `text_file` instead of `text` to read UTF-8 text from a workspace file.
     """
     if text_file:
         if text:
             raise ToolError("give text or text_file, not both")
         text = _notes_text_file(text_file)
+    if find:
+        if not id:
+            raise ToolError("find needs a document id")
+        if append or title or collection:
+            raise ToolError("find cannot be combined with append, title or collection")
+        if not text.strip():
+            raise ToolError("find needs replacement text; to delete a passage, put a neighbouring line into find and repeat it in text")
+        return await _replace_note_passage(id, find, text)
     if id:
         body: dict[str, Any] = {"id": id}
         if title:
