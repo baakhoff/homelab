@@ -577,8 +577,14 @@ async def notes_write(
     """Create a wiki document with `title` and a `collection` name or id (omit it to list collections).
 
     With `id`, update the title or replace the text you supply.
-    Set `append=True` to add text to the end of that document instead.
-    Set `find` with `id` to replace one exact, unique passage with the supplied text.
+    Set `append=True` to add text to the end of that document instead; it keeps the rest of the page.
+    Set `find` with `id` to replace one exact passage with the supplied text, put in exactly as given
+    (a file's last newline included).
+    `find` refuses when the passage is missing or occurs more than once, and when someone saves the
+    page between the tool's read and write.
+    Recent text typed in the browser editor may not be saved yet, so that check cannot see unsaved edits.
+    Replacing text, with or without `find`, makes Outline rebuild the whole page from Markdown:
+    comment anchors, highlight colours, merged table cells and column widths anywhere on the page are lost.
     Use `text_file` instead of `text` to read UTF-8 text from a workspace file.
     """
     if find == "":

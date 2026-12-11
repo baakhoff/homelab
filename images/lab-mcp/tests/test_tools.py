@@ -396,6 +396,7 @@ def test_notes_write_find_through_mcp(upstream):
     async def check():
         published, = await server.list_tools()
         assert published.name == "notes_write"
+        assert "rebuild the whole page" in (published.description or "")
         schema = published.input_schema
         assert "find" not in schema.get("required", [])
         find = schema["properties"]["find"]
