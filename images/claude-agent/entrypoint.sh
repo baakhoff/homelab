@@ -154,18 +154,19 @@ fi
 #
 # A plain start, never `--continue`. A server started with `--continue` brings
 # back one session and serves only that one: its log reads "Single session ·
-# exits when complete" and has no "Capacity" line, the app shows the folder as
-# full, and no new chat can be started in the pod. Deleting the pod does not
-# help while that session can still be brought back, because the next start
-# reattaches it. This script did that from 2026-11-30 to 2026-12-11, and slot-3
-# took no new chat for a day and a half after its pod was replaced.
+# exits when complete" and has no "Capacity" line. The entrypoint before this
+# one tried `--continue` first, to bring the open chat back after a pod was
+# replaced. slot-3 came back from a replacement that way on 2026-12-10: the
+# app showed its folder as full and no new chat could be started there, and
+# deleting the pod the next day brought it back the same way.
 #
-# A plain start serves up to 32 sessions, and it attaches again the session
-# the server before it started with: the log shows "Attached" and "Capacity:
-# 1/32" a second or two after "Connected". A chat that does not come back by
-# itself is still on the volume: New session in the app, then /resume.
+# A plain start is a multi-session server, 32 at a time by default (the log's
+# "Capacity: n/32"). Whether the chat that was open comes back by itself is
+# not promised: docs/runbooks/agent-pods.md says what was seen.
 #
-# exec, so the server is PID 1 and gets Kubernetes' SIGTERM itself.
+# exec, so the server is the container's main process: it gets Kubernetes'
+# SIGTERM itself and its exit status is the container's. It is not PID 1; the
+# Deployments share the process namespace, so that is the pause container.
 exec claude remote-control \
   --name "$PROJECT" \
   "${spawn[@]}" \

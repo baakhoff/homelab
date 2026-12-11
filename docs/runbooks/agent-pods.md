@@ -277,27 +277,37 @@ work. What does not survive is anything running at that moment — an in-flight
 session is killed, along with any background process started by hand inside the
 container.
 
-The server takes new chats again as soon as it is up, and the session it
-started with before comes back by itself. The entrypoint starts a plain
-`claude remote-control`, which attaches that session again: the log shows
-`Attached` and `Capacity: 1/32` a second or two after `Connected`. A chat that
-does not come back (the app says the computer is no longer connected) is still
-on the volume: New session, then `/resume`. The command or tool call that was
+The server takes new chats when it is up again: the entrypoint starts a plain
+`claude remote-control`, a multi-session server (`Capacity: n/32` in the log).
+
+The chat that was open may come back by itself. When the entrypoint last
+started the server this way, on 2026-11-29 and 2026-11-30, eight of ten starts
+attached one session within about two seconds of `Connected` (the log shows
+`Capacity: 1/32` and `Attached`), and on slot-3 it was the same session before
+and after its pod was replaced. The two starts on slot-2 attached none. So it
+is likely and not promised; which chats come back, and for how long after the
+server stopped, was not tested.
+
+A chat that does not come back (the app says the computer is no longer
+connected) is not lost: its transcript is on the volume. Earlier versions of
+this page gave New session, then `/resume`, as the way back to it; the Claude
+Code documentation lists `/resume` among the commands that work only in a
+terminal. Neither was tried for this change. The command or tool call that was
 running when the pod went is not resumed; ask the session to check where it
 stopped.
 
-The entrypoint does not use `claude remote-control --continue`. It did from
-2026-11-30 to 2026-12-11, to bring the open chat back without `/resume`. A
-server started that way serves that one session and nothing else: its log
-reads `Single session · exits when complete` and has no `Capacity` line, the
-app shows the folder as `Full`, and a new chat cannot be started. Deleting the
-pod did not help, because the next start reattached the same session. slot-3
-took no new chat for a day and a half in that state.
+The entrypoint does not use `claude remote-control --continue`. The one before
+it tried that first, to bring the open chat back. A server started that way
+serves that one session and nothing else: its log reads
+`Single session · exits when complete` and has no `Capacity` line. slot-3 came
+back from a pod replacement like that on 2026-12-10: the app showed its folder
+as `Full`, a new chat could not be started there, and deleting the pod the
+next day brought it back the same way.
 
 ## A slot does not answer in the app
 
-The server log says which of four states the pod is in, and they need
-different fixes, so read it before restarting anything:
+The server log says which state the pod is in, and the states need different
+fixes, so read it before restarting anything:
 
 ```bash
 kubectl -n agents logs deploy/slot-4 --tail=20
@@ -312,6 +322,11 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
 - **No pod, or `Pending`.** The quota has no headroom, and a pod from another
   Deployment stuck in `Terminating` counts against it. `describe rs` for the
   slot shows an `exceeded quota` event. Delete the stuck pod.
+- **`Single session · exits when complete`, and no `Capacity` line.** The
+  server serves one chat and the app refuses a new one. `Connected` alone does
+  not show that a slot takes new chats; the `Capacity` line does. The container
+  started from an image whose entrypoint still tried `--continue` first.
+  Delete the pod: the new one pulls the current image.
 - **`Connected · <name>` and `Last State: Terminated, Reason: OOMKilled`.** The
   server is fine now, but the container was killed for memory and the restart
   count says how often. The kernel kills the whole container, so one build
