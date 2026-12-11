@@ -12,9 +12,13 @@ clusters/lab/manyfold/README.md#sculta-revisions.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import re
+import secrets
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -30,6 +34,10 @@ FILES_PER_PAGE = 50  # file details fetched per models_get call
 MAX_COLLECTION_PAGES = 20  # pages of collections walked to find one by name
 MAX_INLINE_SOURCE = 100_000  # characters of Sculta source shown in the answer
 _PARALLEL = 8
+SAVE_WAIT_SECONDS = 120.0  # how long models_save waits for Manyfold's import jobs
+SAVE_POLL_SECONDS = 2.0
+UPLOAD_CHUNK = 16 << 20
+SAVE_SCOPE = "write upload"  # the save path's own token; never cached, never used for reads
 
 # Manyfold's public ids (PublicIDable): 12 characters from this alphabet.
 _PUBLIC_ID = re.compile(r"[bcdfghjklmnpqrstvwxz0-9]{12}")
@@ -38,6 +46,9 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # A Sculta revision saved by models_save: <stem>.<rev>.<part>
 REVISION = re.compile(r"^(?P<stem>[^/]+)\.(?P<rev>r\d{8}T\d{6}Z-[0-9a-f]{8})\.(?P<part>sculta\.txt|3mf|png)$")
 _PARTS = {"sculta.txt": "source", "3mf": "mesh", "png": "preview"}
+_UPLOAD_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
+_MESH_START = b"PK\x03\x04"  # a 3MF file is a zip
+_PNG_START = b"\x89PNG\r\n\x1a\n"
 
 
 class _NoAnswer(Exception):
@@ -301,8 +312,8 @@ def _revisions(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-async def _download(model_id: str, filename: str) -> tuple[Path, bytes | None]:
-    """The file's bytes into the workspace; for Sculta source also returned in memory."""
+async def _download(model_id: str, filename: str) -> tuple[Path, str, bytes | None]:
+    """The file's bytes into the workspace, their sha256, and for Sculta source the bytes too."""
     headers = {**await services._manyfold_headers(), "Accept": "*/*"}
     limit = core.MAX_FILE_BYTES
     core.sweep()
@@ -310,6 +321,7 @@ async def _download(model_id: str, filename: str) -> tuple[Path, bytes | None]:
     part = final.with_name(final.name + ".part")
     keep_text = filename.endswith(".sculta.txt")
     text = bytearray()
+    digest = hashlib.sha256()
     try:
         async with core.client().stream(
             "GET", _origin() + _raw_path(model_id, filename), headers=headers,
@@ -331,6 +343,7 @@ async def _download(model_id: str, filename: str) -> tuple[Path, bytes | None]:
                     if size > limit:
                         raise ToolError(f"the file is larger than the {limit >> 20} MB limit")
                     out.write(chunk)
+                    digest.update(chunk)
                     if keep_text and size <= core.MAX_TEXT_BYTES:
                         text += chunk
             part.replace(final)
@@ -340,7 +353,8 @@ async def _download(model_id: str, filename: str) -> tuple[Path, bytes | None]:
         raise ToolError(f"the download from Manyfold failed: {type(exc).__name__}")
     finally:
         part.unlink(missing_ok=True)
-    return final, (bytes(text) if keep_text and final.stat().st_size <= core.MAX_TEXT_BYTES else None)
+    source = bytes(text) if keep_text and final.stat().st_size <= core.MAX_TEXT_BYTES else None
+    return final, digest.hexdigest(), source
 
 
 async def _get_file(model_id: str, file: str) -> str:
@@ -353,23 +367,23 @@ async def _get_file(model_id: str, file: str) -> str:
                 raise ToolError("Manyfold's answer for that file has no usable file name")
     if not filename:
         filename = _check_filename(file)
-    saved, source = await _download(model_id, filename)
-    lines = [f"{filename} from model {model_id}: {core.describe(saved)}"]
+    saved, digest, source = await _download(model_id, filename)
+    lines = [f"{filename} from model {model_id}, sha256 {digest}: {core.describe(saved)}"]
     if source is not None:
-        digest = hashlib.sha256(source).hexdigest()
         try:
             code = source.decode("utf-8")
         except UnicodeDecodeError:
             code = None
         match = REVISION.match(filename)
         stem = match["stem"] if match else Path(filename).name.split(".")[0]
-        lines.append(f"Sculta source, {len(source)} bytes, sha256 {digest}.")
+        lines.append(f"Sculta source, {len(source)} bytes.")
         if code is None:
             lines.append("It is not valid UTF-8, so it is not shown; use the workspace copy.")
         elif len(code) > MAX_INLINE_SOURCE:
             lines.append(f"It is longer than {MAX_INLINE_SOURCE} characters, so it is not shown; use the workspace copy.")
         else:
-            lines += ["----- source begins on the next line -----", code, "----- source ended on the line above -----"]
+            ending = "" if code.endswith("\n") else "\n[the source does not end with a newline]\n"
+            lines.append(f"----- source begins on the next line -----\n{code}{ending}----- source ended -----")
         lines.append(
             f'To save an edited version as a new revision: models_save(name="{stem}", code=<the whole edited source>, '
             f'model_id="{model_id}")'
@@ -432,4 +446,327 @@ async def models_get(model_id: str, file: str = "", page: int = 1) -> str:
     return "\n".join(lines)
 
 
-MODEL_TOOLS = [models_search, models_get]
+# --- saving a Sculta revision ---------------------------------------------------
+
+
+@dataclass
+class _Part:
+    role: str
+    filename: str
+    data: bytes
+    state: str = "pending"
+    note: str = ""
+    file_id: str = ""
+
+    @property
+    def sha(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+
+class _Refused(Exception):
+    """Manyfold clearly said no; nothing was added to any model."""
+
+
+def _save_enabled() -> bool:
+    return services.env("MANYFOLD_SAVE_ENABLED").lower() == "true"
+
+
+def _revision_tag() -> str:
+    """Unique per save: UTC time to the second, then 32 random bits."""
+    return f"r{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(4)}"
+
+
+def _stem(name: str) -> str:
+    stem = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60].strip("-")
+    return stem or "design"
+
+
+def _write_headers(token: str, **extra: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}", **extra}
+
+
+def _check_outputs(built: Any) -> tuple[bytes, bytes]:
+    if not (isinstance(built, tuple) and len(built) == 2 and all(isinstance(item, bytes) for item in built)):
+        raise ToolError("Sculta returned something other than a 3MF and a PNG, so nothing was saved")
+    mesh, preview = built
+    if not mesh.startswith(_MESH_START):
+        raise ToolError("Sculta's 3MF is empty or not a 3MF file, so nothing was saved")
+    if not preview.startswith(_PNG_START):
+        raise ToolError("Sculta's preview is empty or not a PNG, so nothing was saved")
+    if max(len(mesh), len(preview)) > core.MAX_FILE_BYTES:
+        raise ToolError(f"Sculta's output is larger than the {core.MAX_FILE_BYTES >> 20} MB limit, so nothing was saved")
+    return mesh, preview
+
+
+async def _check_target(model_id: str, parts: list[_Part]) -> str:
+    """The model exists and none of the new names is taken (a taken name would be replaced)."""
+    status, model = await _read(f"/models/{model_id}", what="the model")
+    if status == 404:
+        raise ToolError(f"no model with id {model_id!r} (or this API app cannot see it); nothing was saved")
+    if status != 200 or not isinstance(model, dict):
+        raise ToolError(f"Manyfold answered the model with HTTP {status}; nothing was saved")
+    headers = {**await services._manyfold_headers(), "Accept": "*/*"}
+    for part in parts:
+        try:
+            status, _, _ = await _request("HEAD", _raw_path(model_id, part.filename), headers, limit=0)
+        except _NoAnswer as exc:
+            raise ToolError(f"could not check whether {part.filename} is free ({exc}); nothing was written")
+        if status == 200:
+            raise ToolError(
+                f"model {model_id} already has a file named {part.filename!r}; nothing was written. "
+                "Save again: each save picks a new revision name."
+            )
+        if status != 404:
+            raise ToolError(f"could not check whether {part.filename} is free (HTTP {status}); nothing was written")
+    return str(model.get("name") or "")
+
+
+async def _upload(token: str, part: _Part) -> str:
+    """One file through Manyfold's tus endpoint; returns the upload's id URL on the fixed origin."""
+    metadata = "filename " + base64.b64encode(part.filename.encode()).decode()
+    headers = _write_headers(token, **{"Tus-Resumable": "1.0.0", "Upload-Length": str(len(part.data)), "Upload-Metadata": metadata})
+    try:
+        status, answer, _ = await _request("POST", "/upload", headers, limit=4096)
+    except _NoAnswer as exc:
+        raise _Refused(f"starting the upload of {part.filename} got no answer ({exc})")
+    if status != 201:
+        raise _Refused(f"Manyfold refused to start the upload of {part.filename} (HTTP {status})")
+    path = urlsplit(answer.get("location", "")).path.rstrip("/")
+    upload_id = path.rsplit("/", 1)[-1]
+    if not path.endswith(f"/upload/{upload_id}") or not _UPLOAD_ID.fullmatch(upload_id):
+        raise _Refused(f"Manyfold's answer to the upload of {part.filename} had no usable upload address")
+    offset = 0
+    while offset < len(part.data):
+        chunk = part.data[offset : offset + UPLOAD_CHUNK]
+        headers = _write_headers(token, **{
+            "Tus-Resumable": "1.0.0", "Content-Type": "application/offset+octet-stream", "Upload-Offset": str(offset),
+        })
+        try:
+            status, answer, _ = await _request("PATCH", f"/upload/{upload_id}", headers, content=chunk, limit=4096, timeout=300)
+        except _NoAnswer as exc:
+            raise _Refused(f"the upload of {part.filename} got no answer ({exc})")
+        if status != 204:
+            raise _Refused(f"the upload of {part.filename} failed (HTTP {status})")
+        if answer.get("upload-offset") != str(offset + len(chunk)):
+            raise _Refused(f"Manyfold confirmed a different amount of {part.filename} than was sent")
+        offset += len(chunk)
+    return f"{_origin()}/upload/{upload_id}"
+
+
+def _errors_of(body: bytes) -> str:
+    """Manyfold's validation errors ({"field": ["message"]}), shortened; nothing else of the answer."""
+    try:
+        found = json.loads(body)
+    except ValueError:
+        return ""
+    if not isinstance(found, dict):
+        return ""
+    shown = [f"{key} {' '.join(str(m) for m in value)}" for key, value in found.items() if isinstance(value, list)]
+    return ("; ".join(shown))[:200]
+
+
+async def _verify(model_id: str, parts: list[_Part]) -> None:
+    """Read each file back until all match, one differs, or the wait is over."""
+    deadline = time.monotonic() + SAVE_WAIT_SECONDS
+    while True:
+        for part in parts:
+            if part.state != "pending":
+                continue
+            try:
+                headers = {**await services._manyfold_headers(), "Accept": "*/*"}
+                status, _, data = await _request("GET", _raw_path(model_id, part.filename), headers, limit=len(part.data))
+            except ToolError as exc:
+                part.note = f"could not read it back: {exc}"
+                continue
+            except _NoAnswer as exc:
+                part.note = f"reading it back got no answer ({exc})"
+                continue
+            if status == 200 and data == part.data:
+                part.state, part.note = "verified", ""
+            elif status == 200:
+                part.state = "MISMATCH"
+                more = "more than " if len(data) > len(part.data) else ""
+                part.note = (
+                    f"Manyfold has different bytes ({more}{len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}; "
+                    f"sent {len(part.data)} bytes, sha256 {part.sha})"
+                )
+            elif status == 404:
+                part.note = ""
+            else:
+                part.note = f"reading it back answered HTTP {status}"
+        if all(part.state != "pending" for part in parts) or time.monotonic() >= deadline:
+            return
+        await asyncio.sleep(SAVE_POLL_SECONDS)
+
+
+async def _model_facts(model_id: str, parts: list[_Part], rev: str) -> tuple[str, str]:
+    """The model's link and name, and the new files' ids (found by the revision tag in their display names)."""
+    try:
+        status, model = await _read(f"/models/{model_id}", what="the model")
+    except ToolError:
+        return "", ""
+    if status != 200 or not isinstance(model, dict):
+        return "", ""
+    key = re.sub(r"[^a-z0-9]", "", rev.lower())
+    candidates = [
+        entry for entry in model.get("hasPart") or []
+        if isinstance(entry, dict) and key in re.sub(r"[^a-z0-9]", "", str(entry.get("name") or "").lower())
+    ][:12]
+    try:
+        rows = await _file_details(model_id, candidates)
+    except ToolError:
+        rows = []
+    found = {row["filename"]: row["id"] for row in rows if row["filename"] and row["id"]}
+    for part in parts:
+        part.file_id = found.get(part.filename, "")
+    return str(model.get("@id") or ""), str(model.get("name") or "")
+
+
+def _part_line(part: _Part) -> str:
+    where = f"  [file {part.file_id}]" if part.file_id else ""
+    if part.state == "verified":
+        return f"- {part.role} {part.filename}: verified, {_size(len(part.data))}, sha256 {part.sha}{where}"
+    if part.state == "MISMATCH":
+        return f"- {part.role} {part.filename}: MISMATCH: {part.note}{where}"
+    waited = f"not in the model after {SAVE_WAIT_SECONDS:g} s"
+    return f"- {part.role} {part.filename}: pending: {part.note or waited}; expected sha256 {part.sha}"
+
+
+async def models_save(name: str, code: str, model_id: str = "", tags: list[str] | str | None = None) -> str:
+    """Save Sculta source (self-contained, mm) into the 3D model library (Manyfold) as one revision: the exact source (.sculta.txt), a 3MF and a PNG preview, under new unique names. Without model_id it makes a new model called `name`; with model_id (from models_search or models_get) it adds the revision to that exact model and never replaces its files. Each file is read back and compared before the save counts as done. Off unless the server has MANYFOLD_SAVE_ENABLED=true."""
+    if not _save_enabled():
+        raise ToolError(
+            "saving to Manyfold is switched off on this server: it needs MANYFOLD_SAVE_ENABLED=true and an API app "
+            f"allowed read, write and upload; see {SETUP}. Nothing was saved."
+        )
+    name = str(name or "").strip()
+    if not name or len(name) > 200 or any(ord(ch) < 32 for ch in name):
+        raise ToolError("name must be one line of 1 to 200 characters")
+    if not isinstance(code, str) or not code.strip():
+        raise ToolError("code must be the whole Sculta source to save")
+    try:
+        source = code.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ToolError("code is not valid text (it cannot be written as UTF-8)")
+    if len(source) > core.MAX_TEXT_BYTES:
+        raise ToolError(f"code is larger than {core.MAX_TEXT_BYTES >> 20} MB")
+    model_id = _check_id(model_id) if str(model_id or "").strip() else ""
+    tag_list = _tag_list(tags)
+    if model_id and tag_list:
+        raise ToolError("tags can only be given for a new model (without model_id); nothing was saved")
+    try:
+        from .sculta import revision_outputs
+    except ImportError:
+        raise ToolError("Sculta is not part of this lab-mcp build, so the 3MF and preview cannot be made. Nothing was saved.")
+    try:
+        built = await revision_outputs(code)
+    except ToolError as exc:
+        raise ToolError(f"Sculta could not build this source, so nothing was saved: {exc}")
+    except Exception as exc:
+        raise ToolError(f"Sculta failed ({type(exc).__name__}), so nothing was saved")
+    mesh, preview = _check_outputs(built)
+
+    rev = _revision_tag()
+    stem = _stem(name)
+    parts = [
+        _Part("source", f"{stem}.{rev}.sculta.txt", source),
+        _Part("mesh", f"{stem}.{rev}.3mf", mesh),
+        _Part("preview", f"{stem}.{rev}.png", preview),
+    ]
+    await services._manyfold_headers()  # reading back must work before anything is written
+    if model_id:
+        await _check_target(model_id, parts)
+    try:
+        token, _ = await services.manyfold_token(SAVE_SCOPE)
+    except ToolError as exc:
+        raise ToolError(f"{exc} Nothing was saved.")
+
+    try:
+        uploads = [await _upload(token, part) for part in parts]
+    except _Refused as exc:
+        raise ToolError(
+            f"NOT SAVED: {exc}. Nothing was added to Manyfold: uploads are not part of any model until they are "
+            f"attached. The API app's owner needs the contributor role and the app needs the upload scope; see {SETUP}."
+        )
+    files = [{"id": url, "name": part.filename} for url, part in zip(uploads, parts)]
+    json_headers = _write_headers(token, Accept=API, **{"Content-Type": API})
+    attach_note = ""
+    if model_id:
+        try:
+            status, _, body = await _request(
+                "POST", f"/models/{model_id}/model_files", json_headers,
+                content=json.dumps({"files": files}).encode(), limit=65536,
+            )
+        except _NoAnswer as exc:
+            status, body = 0, b""
+            attach_note = f"Manyfold gave no answer when the files were attached ({exc}); reading back settled it."
+        if 400 <= status < 500:
+            errors = _errors_of(body)
+            raise ToolError(
+                f"NOT SAVED: Manyfold refused to add the files to model {model_id} (HTTP {status}"
+                f"{': ' + errors if errors else ''}). Nothing was added. The API app's owner needs permission to "
+                f"edit that model and the app needs the write scope; see {SETUP}."
+            )
+        if status and status not in (201, 202):
+            attach_note = f"Manyfold answered HTTP {status} when the files were attached; reading back settled it."
+        new = False
+    else:
+        body_json = {"name": name, "files": files, **({"keywords": tag_list} if tag_list else {})}
+        unclear = ""
+        try:
+            status, answer, body = await _request("POST", "/models", json_headers, content=json.dumps(body_json).encode(), limit=65536)
+        except _NoAnswer as exc:
+            status, answer, body = 0, httpx.Headers(), b""
+            unclear = f"gave no answer ({exc})"
+        if 400 <= status < 500:
+            errors = _errors_of(body)
+            raise ToolError(
+                f"NOT SAVED: Manyfold refused to create the model (HTTP {status}{': ' + errors if errors else ''}). "
+                f"Nothing was added. The API app's owner needs the contributor role and the app needs the write scope; see {SETUP}."
+            )
+        location = urlsplit(answer.get("location", "")).path.rstrip("/")
+        model_id = _id_from(location, "/models/") if status == 201 and location.count("/") == 2 else ""
+        if not model_id:
+            unclear = unclear or (f"answered HTTP {status}" if status != 201 else "did not say which model it made")
+            raise ToolError(
+                f"UNKNOWN: Manyfold {unclear} when asked to create the model {name!r}, so it is not known whether it "
+                f"exists. It was not retried, to avoid a second copy. Its files would be named {stem}.{rev}.sculta.txt, "
+                f".3mf and .png. Look with models_search(query={name!r}) and models_get; if it is not there after a few "
+                "minutes, save again."
+            )
+        new = True
+
+    await _verify(model_id, parts)
+    link, model_name = await _model_facts(model_id, parts, rev)
+    shown = f"{(model_name or name)!r} [id {model_id}]"
+    where = "as a new model" if new else "added to the existing model"
+    verified = sum(part.state == "verified" for part in parts)
+    if verified < len(parts):
+        lines = [
+            f"NOT SAVED: revision {rev} was sent to {'a new' if new else 'the existing'} model {shown}, "
+            f"but only {verified} of {len(parts)} files were verified by reading them back:",
+            *(_part_line(part) for part in parts),
+            "Nothing was deleted or overwritten. Manyfold adds uploaded files in background jobs, so a pending file "
+            f'may still arrive: check with models_get(model_id="{model_id}") and models_get(model_id="{model_id}", '
+            "file=<name>), which shows each file's sha256. To try again, call models_save with "
+            f'model_id="{model_id}": it adds a new revision under new names and leaves these files alone.',
+        ]
+        if attach_note:
+            lines.insert(1, attach_note)
+        raise ToolError("\n".join(lines))
+    source_ref = parts[0].file_id or parts[0].filename
+    lines = [f"Saved revision {rev} {where} {shown}."]
+    if link:
+        lines.append(f"Link: {link}")
+    if attach_note:
+        lines.append(attach_note)
+    lines.append("Each file was read back from Manyfold and matches what was sent:")
+    lines += [_part_line(part) for part in parts]
+    lines.append(
+        f'To edit: models_get(model_id="{model_id}", file="{source_ref}") gives the exact source; '
+        f'models_save(name={name!r}, code=<the whole edited source>, model_id="{model_id}") adds the next revision.'
+    )
+    return "\n".join(lines)
+
+
+MODEL_TOOLS = [models_search, models_get, models_save]

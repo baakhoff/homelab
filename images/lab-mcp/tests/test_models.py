@@ -18,8 +18,10 @@ import json
 import math
 import re
 import secrets
+import sys
 import threading
 import time
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -366,11 +368,40 @@ def manyfold(tmp_path, monkeypatch):
     monkeypatch.delenv("MANYFOLD_SCOPE", raising=False)
     monkeypatch.setattr(services, "_manyfold", None)
     monkeypatch.setattr(core, "WORK", tmp_path)
+    monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 3.0, raising=False)
+    monkeypatch.setattr(models, "SAVE_POLL_SECONDS", 0.05, raising=False)
     HOSTS.clear()
     yield fake
     server.shutdown()
     server.server_close()
     assert set(HOSTS) <= {"127.0.0.1"}
+
+
+@pytest.fixture
+def sculta(monkeypatch):
+    """Stands in for lab_mcp.sculta.revision_outputs, which the tools lane provides."""
+    fake = types.ModuleType("lab_mcp.sculta")
+    fake.calls = []
+    fake.fail = False
+    fake.result = None
+
+    async def revision_outputs(code: str) -> tuple[bytes, bytes]:
+        fake.calls.append(code)
+        if fake.fail:
+            raise core.ToolError("line 2: not a shape")
+        if fake.result is not None:
+            return fake.result
+        digest = hashlib.sha256(code.encode()).digest()
+        return MESH + digest, PNG + digest
+
+    fake.revision_outputs = revision_outputs
+    monkeypatch.setitem(sys.modules, "lab_mcp.sculta", fake)
+    return fake
+
+
+@pytest.fixture
+def saving(monkeypatch):
+    monkeypatch.setenv("MANYFOLD_SAVE_ENABLED", "true")
 
 
 def run(make):
@@ -392,11 +423,16 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def outputs(code: str = SOURCE) -> tuple[bytes, bytes]:
+    digest = hashlib.sha256(code.encode()).digest()
+    return MESH + digest, PNG + digest
+
+
 # --- the module ----------------------------------------------------------------
 
 
-def test_the_tools_are_exported_for_registration():
-    assert [fn.__name__ for fn in models.MODEL_TOOLS] == ["models_search", "models_get"]
+def test_the_three_tools_are_exported_for_registration():
+    assert [fn.__name__ for fn in models.MODEL_TOOLS] == ["models_search", "models_get", "models_save"]
     assert all(asyncio.iscoroutinefunction(fn) and fn.__doc__ for fn in models.MODEL_TOOLS)
 
 
@@ -532,12 +568,19 @@ def test_get_gives_the_exact_source_and_a_workspace_copy(manyfold, tmp_path):
     mid = manyfold.add_model("Bracket", files=[(f"bracket.{NEWER}.sculta.txt", SOURCE.encode())])
     fid = manyfold.file_id(mid, f"bracket.{NEWER}.sculta.txt")
     text = run(lambda: models.models_get(mid, file=fid))
-    assert SOURCE in text and sha(SOURCE.encode()) in text
+    assert f"----- source begins on the next line -----\n{SOURCE}----- source ended -----" in text
+    assert sha(SOURCE.encode()) in text
     assert f'models_save(name=' in text and f'model_id="{mid}"' in text
     saved, = tmp_path.iterdir()
     assert saved.read_bytes() == SOURCE.encode()
     raw, = manyfold.requests("GET", f"/models/{mid}/raw/")
     assert raw["path"] == f"/models/{mid}/raw/bracket.{NEWER}.sculta.txt"
+
+
+def test_get_marks_a_source_without_a_final_newline(manyfold):
+    mid = manyfold.add_model("Plate", files=[(f"plate.{NEWER}.sculta.txt", b"cube(1)")])
+    text = run(lambda: models.models_get(mid, file=f"plate.{NEWER}.sculta.txt"))
+    assert "-----\ncube(1)\n[the source does not end with a newline]\n----- source ended -----" in text
 
 
 def test_get_fetches_a_file_by_name_with_spaces_and_hash_safely(manyfold, tmp_path):
@@ -548,6 +591,7 @@ def test_get_fetches_a_file_by_name_with_spaces_and_hash_safely(manyfold, tmp_pa
     saved, = tmp_path.iterdir()
     assert saved.read_bytes() == b"solid synthetic\n"
     assert "/files/" in text and saved.name in text
+    assert sha(b"solid synthetic\n") in text
 
 
 def test_get_refuses_a_file_over_the_limit_and_keeps_no_part(manyfold, tmp_path, monkeypatch):
@@ -579,3 +623,247 @@ def test_file_names_cannot_leave_the_model(manyfold, bad):
     with pytest.raises(core.ToolError, match="file"):
         run(lambda: models.models_get(mid, file=bad))
     assert manyfold.log == []
+
+
+# --- models_save: before anything is written -------------------------------------------
+
+
+def test_save_is_off_unless_switched_on_and_then_sends_nothing(manyfold, sculta, monkeypatch):
+    for value in (None, "", "1", "yes", "false"):
+        if value is None:
+            monkeypatch.delenv("MANYFOLD_SAVE_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("MANYFOLD_SAVE_ENABLED", value)
+        with pytest.raises(core.ToolError, match="MANYFOLD_SAVE_ENABLED") as caught:
+            run(lambda: models.models_save(name="Bracket", code=SOURCE))
+        assert "README.md#sculta-revisions" in str(caught.value)
+    assert manyfold.log == [] and manyfold.token_requests == [] and sculta.calls == []
+
+
+def test_invalid_source_or_outputs_write_nothing(manyfold, sculta, saving):
+    sculta.fail = True
+    with pytest.raises(core.ToolError, match="not a shape"):
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    sculta.fail = False
+    for result in [(b"", PNG), (MESH, b"GIF89a"), ("text", PNG)]:
+        sculta.result = result
+        with pytest.raises(core.ToolError, match="nothing was saved"):
+            run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    for name, code in [("", SOURCE), ("Bracket", "   "), ("x" * 201, SOURCE)]:
+        with pytest.raises(core.ToolError):
+            run(lambda: models.models_save(name=name, code=code))
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_save_without_sculta_in_the_build_writes_nothing(manyfold, saving, monkeypatch):
+    monkeypatch.setitem(sys.modules, "lab_mcp.sculta", None)
+    with pytest.raises(core.ToolError, match="Sculta is not part of this"):
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_a_save_that_cannot_read_back_writes_nothing(manyfold, sculta, saving):
+    manyfold.app_scopes = {"write", "upload"}
+    with pytest.raises(core.ToolError, match="'read'"):
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    assert manyfold.token_requests == ["read"] and manyfold.log == []
+
+
+def test_tags_only_go_on_a_new_model(manyfold, sculta, saving):
+    mid = manyfold.add_model("Bracket")
+    with pytest.raises(core.ToolError, match="tags"):
+        run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid, tags=["sculta"]))
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_missing_write_scope_stops_before_any_upload_and_never_widens(manyfold, sculta, saving):
+    manyfold.app_scopes = {"read"}
+    with pytest.raises(core.ToolError) as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    message = str(caught.value)
+    assert "invalid_scope" in message and "'write upload'" in message
+    assert "README.md#sculta-revisions" in message and "TOKEN-DETAIL" not in message
+    assert manyfold.token_requests == ["read", "write upload"]
+    assert manyfold.log == [] and manyfold.models == {}
+
+
+def test_a_taken_name_stops_before_any_write(manyfold, sculta, saving, monkeypatch):
+    mid = manyfold.add_model("Bracket", files=[(f"bracket.{NEWER}.png", PNG)])
+    monkeypatch.setattr(models, "_revision_tag", lambda: NEWER)
+    with pytest.raises(core.ToolError, match="already has a file named") as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid))
+    assert "nothing was written" in str(caught.value)
+    assert manyfold.names(mid) == [f"bracket.{NEWER}.png"]
+    assert manyfold.models[mid]["files"][manyfold.file_id(mid, f"bracket.{NEWER}.png")]["data"] == PNG
+    assert manyfold.requests(prefix="/upload") == [] and manyfold.requests("POST") == []
+    assert manyfold.token_requests == ["read"]
+
+
+def test_save_to_a_model_that_is_not_there_writes_nothing(manyfold, sculta, saving):
+    with pytest.raises(core.ToolError, match="no model"):
+        run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id="bcdfghjklmnp"))
+    assert manyfold.requests(prefix="/upload") == [] and "write upload" not in manyfold.token_requests
+
+
+# --- models_save: writing and reading back ----------------------------------------------
+
+
+def test_save_makes_a_new_model_with_tus_uploads_and_verifies_every_file(manyfold, sculta, saving):
+    manyfold.delay = 0.2
+    out = run(lambda: models.models_save(name="Wall bracket", code=SOURCE, tags=["sculta"]))
+    mid, = manyfold.models
+    model = manyfold.models[mid]
+    rev = REV.search(manyfold.names(mid)[0]).group()
+    source, mesh, preview = (f"wall-bracket.{rev}.{end}" for end in ("sculta.txt", "3mf", "png"))
+    stored = {f["filename"]: f["data"] for f in model["files"].values()}
+    assert stored == {source: SOURCE.encode(), mesh: outputs()[0], preview: outputs()[1]}
+    assert model["name"] == "Wall bracket" and model["tags"] == ["sculta"]
+    assert sculta.calls == [SOURCE]
+
+    uploads = manyfold.requests(prefix="/upload")
+    assert [e["method"] for e in uploads] == ["POST", "PATCH"] * 3
+    assert all(e["scopes"] == {"write", "upload"} and e["headers"]["tus-resumable"] == "1.0.0" for e in uploads)
+    assert [int(e["headers"]["upload-length"]) for e in uploads[::2]] == [len(stored[n]) for n in (source, mesh, preview)]
+    assert all(e["headers"]["content-type"] == "application/offset+octet-stream" and e["headers"]["upload-offset"] == "0" for e in uploads[1::2])
+    uids = [e["path"].removeprefix("/upload/") for e in uploads[1::2]]
+    create, = manyfold.requests("POST", "/models")
+    assert create["path"] == "/models" and create["scopes"] == {"write", "upload"}
+    assert create["headers"]["content-type"].startswith(API) and create["headers"]["accept"].startswith(API)
+    body = json.loads(create["body"])
+    assert body == {
+        "name": "Wall bracket", "keywords": ["sculta"],
+        "files": [{"id": f"{manyfold.url}/upload/{uid}", "name": name} for uid, name in zip(uids, (source, mesh, preview))],
+    }
+    reads = [e for e in manyfold.log if e["method"] in ("GET", "HEAD")]
+    assert reads and all(e["scopes"] == {"read"} for e in reads)
+    assert sorted(manyfold.token_requests) == ["read", "write upload"]
+
+    assert f"[id {mid}]" in out and rev in out and "new model" in out
+    for name, data in stored.items():
+        assert name in out and sha(data) in out
+        assert f"[file {manyfold.file_id(mid, name)}]" in out
+    assert f"{EXTERNAL}/models/{mid}" in out
+    assert SOURCE not in out
+
+
+def test_save_appends_a_revision_and_leaves_the_model_s_files_alone(manyfold, sculta, saving):
+    mid = manyfold.add_model("Bracket", files=[("bracket.stl", b"solid old\n"), (f"bracket.{OLD}.sculta.txt", b"old")])
+    before = {fid: (f["filename"], f["data"]) for fid, f in manyfold.models[mid]["files"].items()}
+    out = run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid))
+    files = manyfold.models[mid]["files"]
+    assert len(files) == 5 and len(manyfold.models) == 1
+    assert {fid: (files[fid]["filename"], files[fid]["data"]) for fid in before} == before
+    posts = manyfold.requests("POST")
+    assert [e["path"] for e in posts if not e["path"].startswith("/upload")] == [f"/models/{mid}/model_files"]
+    assert set(json.loads(posts[-1]["body"])) == {"files"}
+    first_upload = manyfold.log.index(manyfold.requests(prefix="/upload")[0])
+    checks = [i for i, e in enumerate(manyfold.log) if e["method"] == "HEAD"]
+    assert len(checks) == 3 and max(checks) < first_upload
+    assert "added to the existing model" in out and f"[id {mid}]" in out
+
+
+def test_repeated_and_concurrent_saves_add_separate_revisions(manyfold, sculta, saving):
+    mid = manyfold.add_model("Bracket")
+    first, second = run(lambda: asyncio.gather(
+        models.models_save(name="Bracket", code=SOURCE, model_id=mid),
+        models.models_save(name="Bracket", code=SOURCE, model_id=mid),
+    ))
+    third = run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid))
+    names = manyfold.names(mid)
+    assert len(names) == 9 == len(set(names))
+    assert len({REV.search(n).group() for n in names}) == 3
+    assert all(out.startswith("Saved revision") for out in (first, second, third))
+    assert manyfold.token_requests.count("write upload") == 3
+    assert len(manyfold.models) == 1
+
+
+def test_a_late_import_is_waited_for(manyfold, sculta, saving):
+    manyfold.delay = 0.5
+    assert run(lambda: models.models_save(name="Bracket", code=SOURCE)).startswith("Saved revision")
+
+
+def test_an_import_that_does_not_finish_is_pending_not_saved(manyfold, sculta, saving, monkeypatch):
+    monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 0.4)
+    manyfold.never = {".png"}
+    with pytest.raises(core.ToolError) as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    message = str(caught.value)
+    mid, = manyfold.models
+    rev = REV.search(manyfold.names(mid)[0]).group()
+    assert message.startswith("NOT SAVED") and f"[id {mid}]" in message and rev in message
+    assert re.search(rf"preview bracket\.{rev}\.png: pending", message)
+    assert re.search(rf"source bracket\.{rev}\.sculta\.txt: verified", message)
+    assert re.search(rf"mesh bracket\.{rev}\.3mf: verified", message)
+    assert f'model_id="{mid}"' in message and "models_get" in message
+    assert len(manyfold.requests("POST", "/models")) == 1 and len(manyfold.models) == 1
+    assert SOURCE not in message
+
+
+def test_changed_bytes_are_a_mismatch_not_a_save(manyfold, sculta, saving):
+    manyfold.corrupt = {".3mf"}
+    with pytest.raises(core.ToolError) as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    message = str(caught.value)
+    assert message.startswith("NOT SAVED")
+    assert re.search(r"mesh \S+\.3mf: MISMATCH", message)
+    assert len(manyfold.requests("POST", "/models")) == 1
+
+
+def test_a_failed_upload_adds_nothing(manyfold, sculta, saving):
+    manyfold.patch_status = 500
+    with pytest.raises(core.ToolError, match="Nothing was added") as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    assert str(caught.value).startswith("NOT SAVED")
+    assert manyfold.models == {} and manyfold.requests("POST", "/models") == []
+    assert len(manyfold.requests("PATCH")) == 1
+    assert SOURCE not in str(caught.value)
+
+
+def test_a_refused_attach_adds_nothing_and_is_not_retried(manyfold, sculta, saving):
+    mid = manyfold.add_model("Bracket")
+    manyfold.attach_status = 403
+    with pytest.raises(core.ToolError, match="Nothing was added") as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid))
+    assert "HTTP 403" in str(caught.value)
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+    assert manyfold.names(mid) == []
+
+
+def test_a_refused_new_model_adds_nothing(manyfold, sculta, saving):
+    manyfold.create_status = 422
+    with pytest.raises(core.ToolError, match="Nothing was added"):
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    assert manyfold.models == {} and len(manyfold.requests("POST", "/models")) == 1
+
+
+def test_an_unclear_answer_for_a_new_model_is_unknown_and_not_retried(manyfold, sculta, saving):
+    manyfold.create_status = 500
+    with pytest.raises(core.ToolError) as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    message = str(caught.value)
+    assert message.startswith("UNKNOWN") and "HTTP 500" in message
+    assert REV.search(message) and "models_search" in message
+    assert len(manyfold.requests("POST", "/models")) == 1 and len(manyfold.models) == 1
+    assert [e for e in manyfold.log if e["method"] in ("GET", "HEAD")] == []
+
+
+def test_an_unclear_answer_for_an_explicit_model_is_settled_by_reading_back(manyfold, sculta, saving):
+    mid = manyfold.add_model("Bracket")
+    manyfold.attach_status = 500
+    manyfold.delay = 0.1
+    out = run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid))
+    assert out.startswith("Saved revision") and "HTTP 500" in out
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+    assert len(manyfold.names(mid)) == 3
+
+
+def test_the_write_token_is_fresh_for_each_save_and_never_reused_for_reads(manyfold, sculta, saving):
+    run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    run(lambda: models.models_search())
+    run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    assert manyfold.token_requests.count("write upload") == 2
+    assert manyfold.token_requests.count("read") == 1
+    write_used = [e for e in manyfold.log if e["scopes"] == {"write", "upload"}]
+    assert {e["method"] for e in write_used} == {"POST", "PATCH"}
+    assert all(e["path"] == "/models" or e["path"].startswith("/upload") for e in write_used)
+    assert not any(e["method"] in ("PUT", "DELETE") for e in manyfold.log)
