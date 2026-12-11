@@ -1142,6 +1142,15 @@ def test_alertmanager_guide_is_available_and_searchable():
     assert SEEN == []
 
 
+def test_alertmanager_guide_explains_how_to_find_the_silence_for_an_alert():
+    hits = run(tools.api_find("alerts", "silencedBy"))
+    assert any(
+        "status.silencedBy" in line and "GET /alerts" in line and "GET /silence/{id}" in line
+        for line in hits.splitlines()
+    )
+    assert SEEN == []
+
+
 @pytest.mark.parametrize(("service", "root", "endpoint"), [
     ("metrics", "/api/v1", "/query"), ("notes", "/api", "/documents.info"),
     ("alerts", "/api/v2", "/alerts"),

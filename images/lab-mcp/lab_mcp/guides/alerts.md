@@ -7,9 +7,11 @@ GET only. Paths are relative to `/api/v2`.
   Example: `api_call("alerts", "GET", "/alerts", query={"filter": ['alertname="ExampleQueueSlow"', 'severity="warning"']})`.
 - GET /alerts/groups: JSON list of routing groups with their receivers and alerts. Filters: `active`, `silenced`, `inhibited`, `muted`, `filter`, `receiver` and `receiver_matchers`. `muted=false` excludes groups whose alerts are all muted.
   Example: `api_call("alerts", "GET", "/alerts/groups", query={"receiver": "^example-team$"})`.
-- GET /silences: JSON list of silences. Filter by matchers or use `active`, `expired` and `pending` to exclude states (all default to true). `status.state` is `expired`, `active` or `pending`.
+- GET /silences: JSON list of silences. `filter` finds only silences containing each requested matcher with the same label, operator and value. An empty list does not mean the alert is not silenced. Use `active`, `expired` and `pending` to exclude states (all default to true). `status.state` is `expired`, `active` or `pending`.
   Example: `api_call("alerts", "GET", "/silences", query={"filter": ['alertname="ExampleQueueSlow"']})`.
 - GET /silence/{id}: one silence by its UUID.
+
+To check whether an alert is silenced, read `status.silencedBy` on the alert from `GET /alerts`, then use `GET /silence/{id}` for each ID.
 
 In `query`, give `filter` as a list. Each matcher is sent as its own `filter` parameter.
 
