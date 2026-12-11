@@ -163,6 +163,14 @@ def lab(request: httpx.Request) -> httpx.Response:
     if host == "kube-prometheus-stack-prometheus" and path in ("/api/v1/alerts", "/api/v1/query"):
         key = "alerts" if path.endswith("/alerts") else "result"
         return httpx.Response(200, json={"status": "success", "data": {key: []}})
+    if host == "kube-prometheus-stack-alertmanager" and request.method == "GET":
+        assert "authorization" not in request.headers
+        if path == "/api/v2/alerts":
+            return httpx.Response(200, json=[{"labels": {"alertname": "ExampleQueueSlow"}}])
+        if path == "/api/v2/alerts/groups":
+            return httpx.Response(200, json=[{"receiver": {"name": "example-team"}}])
+        if path == "/api/v2/silences":
+            return httpx.Response(200, json=[{"status": {"state": "active"}}])
     if host == "clickhouse":
         assert request.headers["x-clickhouse-user"] == "labmcp"
         sql = request.content.decode()
@@ -1089,8 +1097,63 @@ def test_api_call_and_find():
             run(tools.api_call(*bad))
 
 
+@pytest.mark.parametrize(("path", "answer"), [
+    ("/alerts", '[{"labels":{"alertname":"ExampleQueueSlow"}}]'),
+    ("/alerts/groups", '[{"receiver":{"name":"example-team"}}]'),
+    ("/silences", '[{"status":{"state":"active"}}]'),
+])
+def test_alertmanager_reads(path, answer):
+    assert run(tools.api_call("alerts", "GET", path)) == f"HTTP 200\n{answer}"
+    request, = SEEN
+    assert request.url.host == "kube-prometheus-stack-alertmanager.monitoring.svc.cluster.local"
+    assert request.url.port == 9093
+    assert request.url.path == "/api/v2" + path
+
+
+@pytest.mark.parametrize(("method", "path"), [
+    ("POST", "/silences"), ("POST", "/alerts"),
+    ("DELETE", "/silence/11111111-2222-3333-4444-555555555555"),
+])
+def test_alertmanager_rejects_writes_without_a_request(method, path):
+    with pytest.raises(core.ToolError, match="alerts is read only: GET requests only"):
+        run(tools.api_call("alerts", method, path))
+    assert SEEN == []
+
+
+def test_alertmanager_repeats_filter_parameters():
+    matchers = ['alertname="ExampleQueueSlow"', 'severity="warning"']
+    assert run(tools.api_call("alerts", "GET", "/alerts", query={"filter": matchers})).startswith("HTTP 200\n")
+    request, = SEEN
+    assert request.url.params.multi_items() == [("filter", matcher) for matcher in matchers]
+
+
+def test_alertmanager_is_listed_as_read_only_once():
+    line, = [line for line in run(tools.lab_services()).splitlines() if line.startswith("- alerts: Alertmanager, ")]
+    assert line.endswith(" (read only)")
+    assert line.count(" (read only)") == 1
+
+
+def test_alertmanager_guide_is_available_and_searchable():
+    guide = run(tools.api_find("alerts"))
+    assert guide.startswith("# alerts: Alertmanager")
+    assert "GET /silences" in guide
+    hits = run(tools.api_find("alerts", "silence"))
+    assert "From the guide:" in hits and "GET /silences" in hits
+    assert SEEN == []
+
+
+def test_alertmanager_guide_explains_how_to_find_the_silence_for_an_alert():
+    hits = run(tools.api_find("alerts", "silencedBy"))
+    assert any(
+        "status.silencedBy" in line and "GET /alerts" in line and "GET /silence/{id}" in line
+        for line in hits.splitlines()
+    )
+    assert SEEN == []
+
+
 @pytest.mark.parametrize(("service", "root", "endpoint"), [
     ("metrics", "/api/v1", "/query"), ("notes", "/api", "/documents.info"),
+    ("alerts", "/api/v2", "/alerts"),
 ])
 def test_api_call_doubled_root_is_explained_without_retry(service, root, endpoint):
     status, hint, body = run(tools.api_call(service, "GET", root + endpoint)).splitlines()

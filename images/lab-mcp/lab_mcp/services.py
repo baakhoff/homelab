@@ -3,9 +3,9 @@
 One entry per service: where it is, how a request is signed, and where its
 API is described. A service whose key is not set is simply not offered.
 
-ADDING A SERVICE: add an entry here, a guide in guides/<name>.md, its key to
-the Secret, and a NetworkPolicy door on both sides
-(clusters/lab/lab-mcp/README.md has the list).
+ADDING A SERVICE: add an entry here, a guide in guides/<name>.md, and its
+key to the Secret if needed. Add an egress rule, and an ingress rule if
+its namespace restricts ingress (see clusters/lab/lab-mcp/README.md).
 """
 
 from __future__ import annotations
@@ -129,6 +129,10 @@ SERVICES: dict[str, Service] = {
         Service(
             "metrics", "Prometheus", "the cluster's metrics and firing alerts (read only)",
             _svc("kube-prometheus-stack-prometheus", "monitoring", "/api/v1", ":9090"), read_only=True,
+        ),
+        Service(
+            "alerts", "Alertmanager", "alert groups, receivers and silences",
+            _svc("kube-prometheus-stack-alertmanager", "monitoring", "/api/v2", ":9093"), read_only=True,
         ),
     ]
 }

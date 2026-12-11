@@ -2,10 +2,10 @@
 
 The lab's services as [MCP](https://modelcontextprotocol.io) tools, for a
 Hermes agent on a Mac in the house. The agent uses hosted models. It holds
-one token for this server. The server calls no model and holds a key for
-each service, inside the cluster.
+one token for this server. The server calls no model and keeps service
+keys inside the cluster, for the services that need them.
 
-    [hosted model] <--tool results-- [Hermes on a Mac] <--HTTPS + token--> [lab-mcp] --each service's own key--> [Outline, Immich, ...]
+    [hosted model] <--tool results-- [Hermes on a Mac] <--HTTPS + token--> [lab-mcp] --service key if needed--> [Outline, Immich, ...]
 
 At <https://mcp.lab.baakhoff.com/mcp>. The code is
 [`images/lab-mcp`](../../images/lab-mcp/README.md).
@@ -39,13 +39,20 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | `location` | Dawarich | the account's API key | read and write |
 | `pdf` | Stirling-PDF | nothing: it has no login inside the cluster | every PDF operation |
 | `git` | Forgejo | an access token, with the scopes to give | read repositories; read and write issues |
-| `metrics` | Prometheus | nothing | read only: the server refuses anything but GET |
+| `metrics` | Prometheus | nothing | read only: metrics and pending or firing alerts |
+| `alerts` | Alertmanager | nothing | read only: alert groups, receivers and silences |
 | warehouse | ClickHouse | the `labmcp` user | `SELECT` on `ods`, `ads`, `dm` |
 | web | SearXNG, cobalt, the public internet | nothing | search, read a page, download a file or a video |
 
-A service whose key is not in the Secret is listed to the agent as "not set
-up yet" and its tools answer with that. So the keys can be added one at a
-time.
+Through `api_call`, both monitoring services are GET-only. For `alerts`,
+GET reaches all of `/api/v2`, including `/status`, which returns
+Alertmanager's configuration, cluster peers, version and uptime. The
+egress policy allows the pod to reach Prometheus on TCP 9090 and
+Alertmanager on TCP 9093 in `monitoring`.
+
+A service whose required key is not in the Secret is listed to the agent
+as "not set up yet" and its tools answer with that. So the keys can be
+added one at a time.
 
 There are about 40 tools. Named ones cover the daily things (`notes_search`,
 `task_save`, `photos_search`, `documents_search`, `home_call`,
@@ -247,7 +254,8 @@ it has an API worth giving an agent:
    there. Today those are Outline, Vikunja, Karakeep, Immich, Manyfold,
    Mealie, Dawarich, BMM (in its HelmRelease), Forgejo, SearXNG, `firefly-broker`
    and ClickHouse.
-4. Its key in the Secret, a row in both tables above.
+4. A row in the services table above. If it needs a key, also add it to
+   the Secret and the keys table.
 
 ## When something fails
 
