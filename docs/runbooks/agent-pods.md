@@ -277,15 +277,22 @@ work. What does not survive is anything running at that moment — an in-flight
 session is killed, along with any background process started by hand inside the
 container.
 
-The chat itself comes back. The entrypoint starts the server with
-`claude remote-control --continue` first, which reattaches the session it last
-recorded for the directory, so the chat open in the app carries on once the pod
-is up, with no New session and no `/resume`. Only that one session, and only if
-it was used in roughly the last four hours; a pod with nothing to reattach
-starts a new session as before (its log says `nothing to reattach`). Any other
-chat from the same pod is still on the volume: New session, then `/resume`.
-The command or tool call that was running when the pod went is not resumed;
-ask the session to check where it stopped.
+The server takes new chats again as soon as it is up, and the session it
+started with before comes back by itself. The entrypoint starts a plain
+`claude remote-control`, which attaches that session again: the log shows
+`Attached` and `Capacity: 1/32` a second or two after `Connected`. A chat that
+does not come back (the app says the computer is no longer connected) is still
+on the volume: New session, then `/resume`. The command or tool call that was
+running when the pod went is not resumed; ask the session to check where it
+stopped.
+
+The entrypoint does not use `claude remote-control --continue`. It did from
+2026-11-30 to 2026-12-11, to bring the open chat back without `/resume`. A
+server started that way serves that one session and nothing else: its log
+reads `Single session · exits when complete` and has no `Capacity` line, the
+app shows the folder as `Full`, and a new chat cannot be started. Deleting the
+pod did not help, because the next start reattached the same session. slot-3
+took no new chat for a day and a half in that state.
 
 ## A slot does not answer in the app
 
