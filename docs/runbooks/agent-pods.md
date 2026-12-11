@@ -281,12 +281,13 @@ The server takes new chats when it is up again: the entrypoint starts a plain
 `claude remote-control`, a multi-session server (`Capacity: n/32` in the log).
 
 The chat that was open may come back by itself. When the entrypoint last
-started the server this way, on 2026-11-29 and 2026-11-30, eight of ten starts
-attached one session within about two seconds of `Connected` (the log shows
-`Capacity: 1/32` and `Attached`), and on slot-3 it was the same session before
-and after its pod was replaced. The two starts on slot-2 attached none. So it
-is likely and not promised; which chats come back, and for how long after the
-server stopped, was not tested.
+started the server this way, on 2026-11-29 and 2026-11-30, nine of eleven
+starts had one session attached (`Capacity: 1/32` in the log). In the eight
+whose first lines were logged, that came within about two seconds of
+`Connected`. On slot-3 it was the same session before and after its pod was
+replaced. The two starts on slot-2 attached none. So it is likely and not
+promised; which chats come back, and for how long after the server stopped,
+was not tested.
 
 A chat that does not come back (the app says the computer is no longer
 connected) is not lost: its transcript is on the volume. Earlier versions of
