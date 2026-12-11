@@ -1386,8 +1386,10 @@ async def pdf_ocr(file: str, languages: str = "eng+rus", save_as: str = "") -> s
     return f"Saved {core.describe(reply.saved)}"
 
 
-# --- 3D models (Sculta) -----------------------------------------------------------
+# --- 3D models: the model library (Manyfold), then Sculta -------------------------
 
+from .models import MODEL_TOOLS  # noqa: E402
 from .sculta import SCULTA_TOOLS  # noqa: E402
 
+TOOLS.extend(MODEL_TOOLS)
 TOOLS.extend(SCULTA_TOOLS)
