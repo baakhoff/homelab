@@ -25,11 +25,13 @@ why: `helmrelease.yaml`.
 - **A drain that takes over 30 minutes is given up**, the node uncordoned,
   and tried again the next hour. Usually Ceph was not healthy, which its own
   disruption budgets enforce.
-- **To hold reboots for a while** - a long job running, guests over:
-  `kubectl -n kured annotate ds kured weave.works/kured-node-lock='{"nodeID":"manual"}'`,
-  and the same with `weave.works/kured-node-lock-` to release it. Before a
-  backup run started by hand, use the form in `clusters/lab/backup/README.md`
-  instead, which cannot overwrite a lock kured takes in the same moment.
+- **To hold reboots for a while** - a long job running, guests over: take
+  kured's lock with the command in `clusters/lab/backup/README.md` ("Reboots
+  wait for it"), which cannot overwrite a lock kured takes in the same
+  moment. To release it:
+  `kubectl -n kured annotate ds kured weave.works/kured-node-lock-`.
+  Release only a lock you took: that command removes kured's own lock just
+  the same.
 - **Not the Pi.** It is outside the cluster; `HostRebootRequired` tells you
   when it needs `sudo reboot`.
 - **Nothing to back up**, no login: it has no state and no web page.
