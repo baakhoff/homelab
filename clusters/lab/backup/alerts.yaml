@@ -1,0 +1,43 @@
+# Holds kured's reboots while a backup runs. Nobody is told about this
+# alert: the route in clusters/lab/monitoring/helmrelease.yaml sends it
+# nowhere, and kured is the only thing that reads it.
+#
+# kured already waits while any alert outside its short ignore list is
+# firing (clusters/lab/kured/helmrelease.yaml), so an alert that fires for
+# exactly as long as a backup Job is active holds every node. A drain then
+# cannot evict the driver or a restic pod halfway through a run, which is
+# how the run of 2026-12-10 failed: kured drained node02 at 03:02 UTC and
+# took the driver with it.
+#
+# Every node, not only the ones the backup's pods are on. The driver, the
+# restic pod and the Ceph pods that take the snapshot and the clone can each
+# be on a different node, and a reboot of any of them can disturb a run.
+#
+# It reads the Job, not the clock, so it needs no change when the schedule
+# moves or Copenhagen goes to summer time. Every Job in this namespace
+# counts: the nightly run, one started by hand, and the weekly prune.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: backup-running
+  namespace: backup
+spec:
+  groups:
+    - name: backup-running
+      rules:
+        # No `for`: it fires on the first evaluation after the Job starts.
+        # max by keeps one alert per Job with only the labels that say
+        # which, whichever kube-state-metrics pod reported it.
+        - alert: BackupRunning
+          expr: max by (namespace, job_name) (kube_job_status_active{namespace="backup"}) > 0
+          labels:
+            # none, like Watchdog. Not info: an info alert on its own makes
+            # InfoInhibitor fire in its namespace, every night.
+            severity: none
+          annotations:
+            summary: "{{ $labels.job_name }} is running; kured holds reboots until it ends"
+            description: >-
+              Not a problem. This alert holds kured's reboots while a backup
+              Job runs and is sent nowhere; it ends with the Job. The
+              nightly run cannot hold them for longer than its
+              activeDeadlineSeconds (cronjob-backup.yaml).

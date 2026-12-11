@@ -54,6 +54,33 @@ namespace, because a `VolumeSnapshot` must share a namespace with its PVC, a
 clone must share one with its snapshot, and a pod can only mount a PVC in its
 own namespace. Only the orchestration is central.
 
+## Reboots wait for it
+
+kured reboots nodes between 03:00 and 06:00 UTC and drains each one first
+(`clusters/lab/kured/`). The backup starts at 02:00 Copenhagen time - 01:00
+UTC in winter, 00:00 in summer - and has taken up to three and a half hours.
+A drain during a run evicts the driver or a restic pod on that node, and the
+run fails: on 2026-12-10 kured drained node02 at 03:02 UTC, took the driver
+with it, and that night's backup failed.
+
+So while any Job in this namespace is active, the alert `BackupRunning`
+(`alerts.yaml`) fires, and kured, which waits while any alert outside its
+ignore list is firing, holds every node. It checks before it cordons, so a
+held node is not drained. The alert goes to Alertmanager's `null` receiver
+and sends no message. It reads the Job, not the clock, so summer time and a
+new schedule change nothing here.
+
+Two limits. A run that hangs would hold reboots with it, so the nightly Job
+has a deadline of twenty hours (`activeDeadlineSeconds` in
+`cronjob-backup.yaml`): it fails before the next night's run is due, and
+`KubeJobFailed` says so. A failed run holds reboots in turn, through that
+alert, until its Job is deleted - by hand once its log is read, or after
+three days. And the hold reads the Job's state from kube-state-metrics:
+while that is down, the alert cannot fire and holds nothing.
+
+[ADR 0009](../../../docs/decisions/0009-reboots-wait-for-the-backup.md) has
+the alternatives.
+
 ## What is backed up
 
 In this order - the driver works through them one at a time, so the volumes

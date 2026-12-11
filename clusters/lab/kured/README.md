@@ -16,6 +16,11 @@ why: `helmrelease.yaml`.
 - **Another firing alert holds every reboot.** That is on purpose; if a
   reboot waits three days, `HostRebootRequired` says so. What kured saw:
   `kubectl -n kured logs ds/kured --tail=50`.
+- **Not while a backup runs.** The backup has an alert of its own,
+  `BackupRunning`, that fires while a backup Job is active and is sent
+  nowhere; kured sees it like any other alert and waits, and its log names
+  it: `Reboot blocked: 1 active alerts: [BackupRunning]`. Why:
+  `clusters/lab/backup/README.md`.
 - **A drain that takes over 30 minutes is given up**, the node uncordoned,
   and tried again the next hour. Usually Ceph was not healthy, which its own
   disruption budgets enforce.
