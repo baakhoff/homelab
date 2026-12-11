@@ -207,10 +207,10 @@ about the work, with no code, no names and no file names:
          "volume": 8000.0, "surface_area": 2800.0, "output_bytes": 1093}, "chars": 311}
 ```
 
-A failed call has `failure_kind` in `run` (`invalid_input`, `script_error`,
-`unit_changed`, `ambiguous_part`, `not_printable`, `too_large`, `timeout`,
-`busy`, `unreachable`, `worker_error`, `bad_answer`, `exists`) in place of
-the error text. `ods.sculta_runs` keeps these lines as one typed row per
+A failed call has `failure_kind` in `run` (`invalid_input`, `rejected`,
+`script_error`, `unit_changed`, `ambiguous_part`, `not_printable`,
+`too_large`, `timeout`, `busy`, `unreachable`, `worker_error`, `bad_answer`,
+`exists`) in place of the error text. `ods.sculta_runs` keeps these lines as one typed row per
 call, for good (`pipelines/README.md`).
 
 ```sql
