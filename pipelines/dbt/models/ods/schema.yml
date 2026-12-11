@@ -360,3 +360,31 @@ models:
     columns:
       - name: device_id
         tests: [not_null, unique]
+  - name: sculta_runs
+    description: >-
+      One row per call to a Sculta tool in lab-mcp, and per models_save, from lab-mcp's log lines.
+      Facts about the run only: no code, no part, model or file names, no error text.
+    columns:
+      - name: run_id
+        description: Drawn by lab-mcp for each call; a line that arrived twice is kept once.
+        tests: [not_null, unique]
+      - name: ts
+        tests: [not_null]
+      - name: tool
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [sculta_eval, sculta_inspect, sculta_preview, sculta_export, sculta_process, sculta_spec, models_save]
+      - name: unit
+        description: The unit sizes, volume and area are in. NULL for sculta_spec and for a call that failed before its unit was read.
+        tests:
+          - accepted_values:
+              arguments:
+                values: [mm, cm, m, um, in, ft]
+      - name: failure_kind
+        description: The kind of failure lab-mcp named. NULL for a call that succeeded or failed in a way it did not expect.
+        tests:
+          - accepted_values:
+              arguments:
+                values: [invalid_input, rejected, script_error, unit_changed, ambiguous_part, not_printable, too_large, timeout, busy, unreachable, worker_error, bad_answer, exists]

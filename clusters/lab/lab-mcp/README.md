@@ -42,6 +42,7 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | `metrics` | Prometheus | nothing | read only: metrics and pending or firing alerts |
 | `alerts` | Alertmanager | nothing | read only: alert groups, receivers and silences |
 | warehouse | ClickHouse | the `labmcp` user | `SELECT` on `ods`, `ads`, `dm` |
+| 3D models | Sculta's worker | nothing: it has no login and keeps nothing | the six `sculta_*` tools only, not `api_call` |
 | web | SearXNG, cobalt, the public internet | nothing | search, read a page, download a file or a video |
 
 Through `api_call`, both monitoring services are GET-only. For `alerts`,
@@ -54,10 +55,10 @@ A service whose required key is not in the Secret is listed to the agent
 as "not set up yet" and its tools answer with that. So the keys can be
 added one at a time.
 
-There are about 40 tools. Named ones cover the daily things (`notes_search`,
+There are about 50 tools. Named ones cover the daily things (`notes_search`,
 `task_save`, `photos_search`, `documents_search`, `home_call`,
 `money_transactions`, `warehouse_query`, `web_search`, `web_read`,
-`pdf_merge`, ...). `api_call` reaches any other endpoint of a listed
+`pdf_merge`, `sculta_export`, ...). `api_call` reaches any other endpoint of a listed
 service, and `api_find` tells the model which endpoints there are.
 
 For building a set of pictures, `photos_people` lists the people Immich
@@ -80,6 +81,58 @@ curl -H "Authorization: Bearer $LAB_MCP_TOKEN" -O https://mcp.lab.baakhoff.com/f
 
 Files are deleted after 48 hours, and all of them when the pod restarts.
 One file may be 1 GiB; the volume holds 4 GiB.
+
+### Sculta
+
+Six tools make and check 3D models with Sculta 0.4.6, whose worker runs in
+the `sculta` namespace (`http://sculta.sculta.svc.cluster.local`, or
+`SCULTA_URL`). The worker is stateless: it reads no disk and fetches
+nothing, so everything it works on goes in the request and what it makes
+comes back in the answer. lab-mcp reaches it only through these tools,
+like cobalt, never through `api_call`.
+
+| Tool | Takes | Gives |
+|---|---|---|
+| `sculta_spec` | `topic` (`deform`, `curves`, `uv`, `normals`, `remesh`, `scene`, or none), `start`, `max_chars` | the modeling language, with the lab's notes first, in windows |
+| `sculta_eval` | `code`, `unit` | each part's size, volume, area and topology; saves nothing |
+| `sculta_inspect` | `code`, or `file` (a `.glb`, `.obj` or `.stl` in the workspace), `unit` | the same facts for each part, or for the file as it is |
+| `sculta_preview` | `code`, `unit`, `part`, `size` (128 to 2048) | a PNG with front, right, top and iso views, in the workspace |
+| `sculta_export` | `code`, `format` (`3mf`, `stl`, `step`, `glb`, `obj`, `svg`), `unit`, `part`, `save_as` | the file, in the workspace |
+| `sculta_process` | `file` (`.glb`, `.obj`, `.stl`), `output_format` (those, or `png`), `unit`, `scale`, `center`, `decimate` (0.05 to 1), `target_faces`, `size`, `save_as` | the converted or cleaned file, in the workspace |
+
+- **Millimetres.** Every tool sends `unit=mm` unless `unit` names
+  another (`cm`, `m`, `um`, `in`, `ft`), and reports sizes in that unit. A
+  script that switches the unit itself with `units(...)` is refused, so
+  metres are never shown as millimetres. A 3MF says its unit inside; GLB
+  is always metres inside; STL and OBJ carry no unit, so a file read with
+  `sculta_inspect` or `sculta_process` is taken to be in `unit`.
+- **Strict.** Scripts run in the worker's strict mode: a step that leaves a
+  part open, empty or non-manifold is an error with the reason. A file
+  checked with `sculta_inspect` is read as it is and its faults reported.
+- **One part per file.** `sculta_export` and `sculta_preview` make a file
+  of one part. Code that makes several parts must name one with `part`;
+  shapes named with a leading `_` are helpers, not parts. Code with
+  `inst(...)` copies is refused, because a one-part file would leave them
+  out.
+- **New names only.** A file goes to `save_as`, which must be a plain name
+  with the format's extension and not taken, or to a new
+  `sculta-<time>-<random>.<format>`. A workspace file is never replaced,
+  and nothing is left behind when a call fails. Files go after 48 hours
+  like every workspace file; download what should be kept, or save the
+  design to Manyfold with `models_save`.
+- **Limits.** Code up to 100,000 characters; an input file up to 12 MiB
+  (the worker takes 16 MiB per request, and base64 grows a file by a
+  third); an answer up to 64 MiB; 120 s per worker request; two worker
+  requests at a time from this pod. The worker answers 503 when its queue
+  is full; the tool says so.
+
+The model tools (`models_search`, `models_get`, `models_save`) work with the
+Sculta source kept beside each design in Manyfold: `models_get` gives the
+code back for the six tools above, and `models_save` stores a new revision
+as the code, a 3MF and a preview, made from one strict millimetre run.
+`models_save` is off until `MANYFOLD_SAVE_ENABLED=true` is in the Secret;
+the steps, and the scopes the Manyfold key needs for it, are in
+[`clusters/lab/manyfold/README.md`](../manyfold/README.md#sculta-revisions).
 
 ## What it does not reach, on purpose
 
@@ -139,6 +192,26 @@ carry to `raw.logs` like any other pod's:
 Document passages (`find`) and long text being written (`text`, `body`,
 `form`) are logged as lengths only. The collectors mask secrets in the
 line before it leaves the node.
+
+The six Sculta tools and the three model tools log less: every text
+argument as its length (`"code": "<412 chars>"`), lists as their count,
+only numbers and true/false as they are, and of an error only its kind
+(`"error": "ToolError"`), never its text. Instead they add `run`, facts
+about the work, with no code, no names and no file names:
+
+```json
+{"event": "lab-mcp", "tool": "sculta_export", "ok": true, "ms": 230, "args": {"code": "<24 chars>", "format": "<3 chars>"},
+ "run": {"run_id": "3f9c0a1b2c3d4e5f", "unit": "mm", "format": "3mf", "code_chars": 24, "requests": 2, "worker_status": 200,
+         "worker_ms": 14.2, "parts": 1, "instances": 0, "warnings": 0, "checks_ok": true, "verts": 8, "faces": 6,
+         "watertight": true, "non_manifold_edges": 0, "components": 1, "size_x": 40.0, "size_y": 20.0, "size_z": 10.0,
+         "volume": 8000.0, "surface_area": 2800.0, "output_bytes": 1093}, "chars": 311}
+```
+
+A failed call has `failure_kind` in `run` (`invalid_input`, `rejected`,
+`script_error`, `unit_changed`, `ambiguous_part`, `not_printable`,
+`too_large`, `timeout`, `busy`, `unreachable`, `worker_error`, `bad_answer`,
+`exists`) in place of the error text. `ods.sculta_runs` keeps these lines as one typed row per
+call, for good (`pipelines/README.md`).
 
 ```sql
 SELECT ts, JSONExtractString(body, 'tool') AS tool, JSONExtractRaw(body, 'args') AS args
@@ -276,4 +349,7 @@ kubectl -n lab-mcp logs deploy/lab-mcp --tail=50
   the agent runs on.
 - **A photo tool answers HTTP 403:** the Immich key lacks one of the
   permissions listed under "What it reaches".
+- **A Sculta tool says "cannot reach Sculta":** the worker is down or
+  restarting (`kubectl -n sculta get pods`), or the egress rule to it is
+  missing. "Sculta is busy" is its full queue: try again.
 - **Restart it:** `kubectl -n lab-mcp delete pod -l app.kubernetes.io/name=lab-mcp`

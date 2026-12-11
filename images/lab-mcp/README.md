@@ -13,6 +13,7 @@ This page is about the code.
 | `lab_mcp/services.py` | the list of services: address, how a request is signed, where its API is described |
 | `lab_mcp/guides/<name>.md` | one page per service that the model reads through `api_find`: main endpoints, examples |
 | `lab_mcp/tools.py` | the tools, one function each |
+| `lab_mcp/sculta.py` | the six Sculta tools, and `revision_outputs`, the 3MF and preview `models_save` stores |
 | `lab_mcp/core.py` | the log line, the scratch file workspace, the HTTP client, the "public addresses only" check |
 | `lab_mcp/app.py` | the server: registers every tool, checks the token, serves `/files/<name>` |
 | `tests/` | every tool against a pretend lab |
@@ -29,6 +30,10 @@ This page is about the code.
 So a new feature of a service is usable the day it ships, through
 `api_call`, and gets a named tool only when it is used often enough to
 deserve one.
+
+Workers that make files, cobalt and Sculta, are the exception: they have
+named tools only and no `api_call` entry, so what reaches them and where
+their output goes stays fixed in the code.
 
 ## Adding a service
 
@@ -54,6 +59,18 @@ The tests answer for every upstream with made-up data, so they prove the
 tools' own logic and the shape of what they send. They do not prove a
 service still answers that shape after an upgrade: `api_call` on the real
 thing does.
+
+`tests/test_sculta.py` runs the Sculta tools against a pretend worker on a
+real loopback socket, in the shape of the 0.4.6 worker's own source
+(`crates/forma-server/src/main.rs` at tag `v0.4.6`): its routes, fields,
+`X-Forma-*` headers and error answers. `tests/test_sculta_worker.py` runs
+them against the real worker and is skipped unless `SCULTA_WORKER_URL`
+names one, for example the release's Linux build:
+
+```
+forma-server --bind 127.0.0.1:8080 --workers 2 &
+SCULTA_WORKER_URL=http://127.0.0.1:8080 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider tests/test_sculta_worker.py
+```
 
 ## Build
 
