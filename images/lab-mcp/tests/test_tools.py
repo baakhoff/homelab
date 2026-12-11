@@ -179,6 +179,15 @@ def lab(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"meta": [{"name": "n"}], "data": [[1], [2], [3]], "rows": 3})
     if host == "searxng":
         assert request.url.params["format"] == "json"
+        bad_link = {"title": "Hostless", "url": "http:///go/abc"}
+        if request.url.params["q"] == "mixed links":
+            return httpx.Response(200, json={"answers": [{"answer": "A direct answer"}], "results": [
+                bad_link, {"title": "Usable", "url": "https://usable.example/a", "content": "First usable result"},
+                {"title": "Missing URL"}, {"title": "FTP", "url": "ftp://usable.example/b"},
+                {"title": "Another", "url": "http://usable.example/c"},
+            ]})
+        if request.url.params["q"] == "hostless links":
+            return httpx.Response(200, json={"results": [bad_link, {"url": "https:///missing"}]})
         return httpx.Response(200, json={"results": [{"title": "Kubernetes", "url": "https://kubernetes.io/", "content": "Production-grade"}]})
     if host == "cobalt":
         if request.method == "POST":
@@ -328,6 +337,18 @@ def test_web(pretend_lab):
     assert "song.mp3" in run(tools.media_download("https://video.example/watch?v=1", audio_only=True))
     assert (pretend_lab / "song.mp3").read_bytes() == b"ID3 audio"
     assert SEEN[-1].url.host == "cobalt.cobalt.svc.cluster.local"
+
+
+def test_web_search_filters_before_limit():
+    assert run(tools.web_search("mixed links", limit=1)) == (
+        "Answer: A direct answer\n1. Usable\n   https://usable.example/a\n   First usable result\n"
+        "[3 results without a usable link left out]"
+    )
+    assert "\n2. Another\n   http://usable.example/c\n" in run(tools.web_search("mixed links"))
+
+
+def test_web_search_no_usable_links():
+    assert run(tools.web_search("hostless links")) == "No results.\n[2 results without a usable link left out]"
 
 
 def test_api_call_and_find():

@@ -264,9 +264,23 @@ async def web_search(query: str, limit: int = 8, language: str = "", category: s
     lines = []
     for answer in data.get("answers", [])[:2]:
         lines.append(f"Answer: {_one_line(answer.get('answer') if isinstance(answer, dict) else answer, 400)}")
-    for index, item in enumerate(data.get("results", [])[: max(1, min(int(limit), 30))], 1):
+    results = data.get("results", [])
+    usable = []
+    for item in results:
+        try:
+            url = core.httpx.URL(item.get("url"))
+        except (TypeError, core.httpx.InvalidURL):
+            continue
+        if url.scheme in ("http", "https") and url.host:
+            usable.append(item)
+    for index, item in enumerate(usable[: max(1, min(int(limit), 30))], 1):
         lines.append(f"{index}. {_one_line(item.get('title'), 160)}\n   {item.get('url')}\n   {_one_line(item.get('content'), 300)}")
-    return "\n".join(lines) if lines else "No results."
+    omitted = len(results) - len(usable)
+    if not lines or (omitted and not usable):
+        lines.append("No results.")
+    if omitted:
+        lines.append(f"[{omitted} results without a usable link left out]")
+    return "\n".join(lines)
 
 
 def _pdf_text(path: Any) -> str:
