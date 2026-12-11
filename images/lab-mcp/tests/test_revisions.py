@@ -378,3 +378,13 @@ def test_a_revision_is_saved_found_read_back_and_followed_by_the_next(lab, worke
     assert "HTTP Request: POST http://testserver/mcp" in caplog.text
     for captured in (out, err, caplog.text):
         assert not PRIVATE.search(captured), PRIVATE.search(captured)
+
+
+def test_the_other_tools_still_log_each_request_and_failure(lab, manyfold, caplog):
+    """Only the nine are kept out of those two libraries' lines; web_read's redirects, say, stay in the log."""
+    caplog.set_level(logging.INFO)
+    failed, text = lab.call("api_call", service="models", method="GET", path="/models")
+    assert not failed, text
+    assert f"HTTP Request: GET {manyfold.url}/models" in caplog.text
+    failed, text = lab.call("api_call", service="no-such-service", method="GET", path="/")
+    assert failed and "Tool 'api_call' failed" in caplog.text

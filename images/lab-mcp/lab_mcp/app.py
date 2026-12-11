@@ -40,6 +40,23 @@ PRIVATE_TOOLS = frozenset({
 })
 
 
+class _QuietForPrivateTools(logging.Filter):
+    """MCPServer turns on INFO logging, and two INFO lines would copy a private
+    tool's input into the pod log: httpx's line for each request (its URL holds
+    the search words, and file names made from a model's name) and the SDK's
+    line for a failed tool (Sculta's errors quote the code). Both stay for every
+    other tool: a web_read redirect, say, is still logged with its address."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name == "httpx":
+            return sculta.RUN.get() is None  # set only while a private tool runs
+        args = record.args if isinstance(record.args, tuple) else ()
+        return not (args and args[0] in PRIVATE_TOOLS)
+
+
+_QUIET_FOR_PRIVATE = _QuietForPrivateTools()
+
+
 def _size_only(value: Any) -> Any:
     if isinstance(value, (bool, int, float)):
         return value
@@ -110,11 +127,8 @@ def build_app() -> Any:
     core.WORK.mkdir(parents=True, exist_ok=True)
 
     server = MCPServer("lab", instructions=INSTRUCTIONS)
-    # MCPServer turns on INFO logging for every logger. Two of them would copy callers' data into the pod log:
-    # httpx writes each request's URL (search words, file names made from a model's name), and the SDK
-    # repeats a failed tool's message (Sculta's errors quote the code). The line _logged writes is the record.
     for name in ("httpx", "mcp.server.mcpserver.server"):
-        logging.getLogger(name).setLevel(logging.WARNING)
+        logging.getLogger(name).addFilter(_QUIET_FOR_PRIVATE)
     for fn in tools.TOOLS:
         server.tool(structured_output=False)(_logged(fn))
 
