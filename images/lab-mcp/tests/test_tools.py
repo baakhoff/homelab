@@ -1,6 +1,6 @@
 """The tools against a pretend lab: every upstream is an httpx mock.
 
-Run from images/lab-mcp:  PYTHONPATH=. uv run --with-requirements requirements.txt --with pytest --with reportlab pytest -q
+Run from images/lab-mcp:  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider
 """
 
 import asyncio
@@ -40,10 +40,23 @@ def lab(request: httpx.Request) -> httpx.Response:
     body = json.loads(request.content) if request.headers.get("content-type", "").startswith("application/json") else None
     if host == "outline":
         assert request.headers["authorization"] == "Bearer k"
-        if path == "/api/documents.search":
-            return httpx.Response(200, json={"data": [{"context": "the <b>boiler</b> manual", "document": {"id": "d1", "title": "Boiler", "updatedAt": "2026-11-01T10:00:00Z"}}]})
-        if path == "/api/documents.info":
-            return httpx.Response(200, json={"data": {"id": body["id"], "title": "Boiler", "text": "Pressure 1.5 bar."}})
+        doc = {"id": "d1", "title": "Boiler", "updatedAt": "2026-11-01T10:00:00Z", "url": "/doc/boiler-Ab12Cd34"}
+        other_docs = [
+            {"id": "d2", "title": "Unlinked", "updatedAt": doc["updatedAt"]},
+            {"id": "d3", "title": "Absolute", "updatedAt": doc["updatedAt"], "url": "https://wiki.example/doc/absolute"},
+            {"id": "d4", "title": "Not a URL", "updatedAt": doc["updatedAt"], "url": 5},
+            {"id": "d5", "title": "Network path", "updatedAt": doc["updatedAt"], "url": "//wiki.example/x"},
+        ]
+        if path == "/api/documents.search" and request.method == "POST":
+            assert body is not None
+            hits = [{"context": "the <b>boiler</b> manual", "document": doc}]
+            if body["query"] == "link cases":
+                hits.extend({"context": "", "document": other} for other in other_docs)
+            return httpx.Response(200, json={"data": hits})
+        if path == "/api/documents.info" and request.method == "POST":
+            assert body is not None
+            found = next(item for item in [doc, *other_docs] if item["id"] == body["id"])
+            return httpx.Response(200, json={"data": {**found, "text": "Pressure 1.5 bar."}})
         if path == "/api/collections.list":
             return httpx.Response(200, json={"data": [{"id": "c1", "name": "House"}]})
         if path == "/api/documents.create":
@@ -145,8 +158,9 @@ def lab(request: httpx.Request) -> httpx.Response:
         if path == "/models":
             assert request.headers["authorization"] == "Bearer tok" and "manyfold" in request.headers["accept"]
             return httpx.Response(200, json={"totalItems": 0})
-    if host == "kube-prometheus-stack-prometheus" and path == "/api/v1/alerts":
-        return httpx.Response(200, json={"status": "success", "data": {"alerts": []}})
+    if host == "kube-prometheus-stack-prometheus" and path in ("/api/v1/alerts", "/api/v1/query"):
+        key = "alerts" if path.endswith("/alerts") else "result"
+        return httpx.Response(200, json={"status": "success", "data": {key: []}})
     if host == "clickhouse":
         assert request.headers["x-clickhouse-user"] == "labmcp"
         sql = request.content.decode()
@@ -155,11 +169,44 @@ def lab(request: httpx.Request) -> httpx.Response:
         if "system.columns" in sql:
             assert "database = 'ods' AND table = 'vikunja_tasks'" in sql
             return httpx.Response(200, json={"meta": [], "data": [["id", "UInt64", "the task"]]})
+        if sql == "SELECT test_values":
+            return httpx.Response(200, json={
+                "meta": [{"name": name, "type": kind} for name, kind in (
+                    ("u8", "UInt8"), ("i64", "Int64"), ("f64", "Float64"), ("f32", "Float32"),
+                    ("off", "Bool"), ("on", "Bool"), ("missing", "Nullable(UInt8)"),
+                    ("obj", "JSON"), ("arr", "Array(Bool)"),
+                )],
+                "data": [[0, 0, 0.0, -0.0, False, True, None, {"ok": False}, [True, False]]],
+            })
+        if sql == "SELECT cell_lengths":
+            return httpx.Response(200, json={"meta": [{"name": "s"}], "data": [
+                ["a" * 299], ["b" * 300], ["c" * 301], ["d" * 301 + "…"], ["e" * 299 + "…"],
+            ]})
+        if sql == "SELECT real_ellipsis":
+            return httpx.Response(200, json={"meta": [{"name": "s"}], "data": [["a" * 299 + "…"]]})
+        if sql == "SELECT wide_rows":
+            return httpx.Response(200, json={"meta": [{"name": "s"}], "data": [
+                [f"{i:03d} " + "x" * 296] for i in range(100)
+            ]})
         if "boom" in sql:
             return httpx.Response(403, text="Code: 164. DB::Exception: Cannot execute query in readonly mode")
         return httpx.Response(200, json={"meta": [{"name": "n"}], "data": [[1], [2], [3]], "rows": 3})
     if host == "searxng":
         assert request.url.params["format"] == "json"
+        bad_link = {"title": "Hostless", "url": "http:///go/abc"}
+        if request.url.params["q"] == "mixed links":
+            return httpx.Response(200, json={"answers": [{"answer": "A direct answer"}], "results": [
+                bad_link, {"title": "Usable", "url": "https://usable.example/a", "content": "First usable result"},
+                {"title": "Missing URL"}, {"title": "FTP", "url": "ftp://usable.example/b"},
+                {"title": "Another", "url": "http://usable.example/c"},
+            ]})
+        if request.url.params["q"] == "malformed link":
+            return httpx.Response(200, json={"results": [
+                {"title": "Bad IDN", "url": "http://xn--/x"},
+                {"title": "Usable", "url": "https://usable.example/a", "content": "A result"},
+            ]})
+        if request.url.params["q"] == "hostless links":
+            return httpx.Response(200, json={"results": [bad_link, {"url": "https:///missing"}]})
         return httpx.Response(200, json={"results": [{"title": "Kubernetes", "url": "https://kubernetes.io/", "content": "Production-grade"}]})
     if host == "cobalt":
         if request.method == "POST":
@@ -174,6 +221,29 @@ def lab(request: httpx.Request) -> httpx.Response:
     if host == "news":
         if path == "/old":
             return httpx.Response(302, headers={"location": "/article"})
+        pages = {
+            "/title-only": "<html><head><title>News</title></head><body><script>load()</script></body></html>",
+            "/menu-only": ("<html><body><footer><nav><a href='/'>Menu</a></nav>"
+                           "<aside>Sidebar</aside>Footer</footer></body></html>"),
+            "/blank": "<html><body></body></html>",
+            "/preview": ("<html><head><title>Page</title>"
+                         "<meta content='News &amp; views' property='og:title'>"
+                         "<meta property='og:description' content='An excerpt'>"
+                         "<meta content='A description' name='description'></head>"
+                         "<body><header>Banner</header><nav>Menu</nav><aside>Sidebar</aside>"
+                         "<div id='app'>Please wait</div><footer>Footer</footer></body></html>"),
+            "/preview-no-body": ("<html><head><title>Page</title>"
+                                 "<meta property='og:description' content='One &amp; only'>"
+                                 "<meta name='description' content='One &#38; only'>"
+                                 "</head><body></body></html>"),
+            "/short-article": ("<html><head><title>Local news</title><meta property='og:title' content='Preview'></head>"
+                               "<body><article><p>The council opened the new bridge today after several years of repairs. "
+                               "Pedestrians can now cross it safely.</p></article></body></html>"),
+        }
+        if path in pages:
+            return httpx.Response(200, html=pages[path])
+        if path == "/plain":
+            return httpx.Response(200, text="Just a little text.")
         return httpx.Response(200, html="<html><head><title>Big news</title></head><body><nav>menu</nav><article><p>"
                               + "The council approved the new bridge today after a long debate. " * 8 + "</p></article></body></html>")
     return httpx.Response(404, json={"message": f"no route {request.method} {host}{path}"})
@@ -204,6 +274,39 @@ def test_notes():
     assert "Updated" in run(tools.notes_write(id="d1", text="more", append=True))
     with pytest.raises(core.ToolError, match="Collections: 'House'"):
         run(tools.notes_write(title="Pump"))
+
+
+@pytest.mark.parametrize("base", ["", "https://notes.example/", "https://notes.example/wiki/"])
+def test_notes_search_links(base, monkeypatch):
+    if base:
+        monkeypatch.setenv("NOTES_PUBLIC_URL", base)
+    else:
+        monkeypatch.delenv("NOTES_PUBLIC_URL", raising=False)
+    assert run(tools.notes_search("link cases")).splitlines()[::2] == [
+        f"Boiler  [id d1]  updated 2026-11-01  {base.rstrip('/')}/doc/boiler-Ab12Cd34",
+        "Unlinked  [id d2]  updated 2026-11-01",
+        "Absolute  [id d3]  updated 2026-11-01  https://wiki.example/doc/absolute",
+        "Not a URL  [id d4]  updated 2026-11-01",
+        "Network path  [id d5]  updated 2026-11-01  //wiki.example/x",
+    ]
+    assert [request.url.path for request in SEEN] == ["/api/documents.search"]
+
+
+@pytest.mark.parametrize(("doc_id", "base", "start", "expected"), [
+    ("d1", "https://notes.example", 10, "Link: https://notes.example/doc/boiler-Ab12Cd34\nPressure 1.5 bar."),
+    ("d1", "", 0, "Link: /doc/boiler-Ab12Cd34\n# Boiler\n\nPressure 1.5 bar."),
+    ("d2", "https://notes.example", 0, "# Unlinked\n\nPressure 1.5 bar."),
+    ("d3", "https://notes.example", 0, "Link: https://wiki.example/doc/absolute\n# Absolute\n\nPressure 1.5 bar."),
+    ("d4", "https://notes.example", 0, "# Not a URL\n\nPressure 1.5 bar."),
+    ("d5", "https://notes.example", 0, "Link: //wiki.example/x\n# Network path\n\nPressure 1.5 bar."),
+])
+def test_notes_read_links_outside_text_window(doc_id, base, start, expected, monkeypatch):
+    if base:
+        monkeypatch.setenv("NOTES_PUBLIC_URL", base)
+    else:
+        monkeypatch.delenv("NOTES_PUBLIC_URL", raising=False)
+    assert run(tools.notes_read(doc_id, start=start)) == expected
+    assert [request.url.path for request in SEEN] == ["/api/documents.info"]
 
 
 def test_tasks():
@@ -281,6 +384,58 @@ def test_warehouse():
         run(tools.warehouse_columns("ods.x'; DROP"))
 
 
+def test_warehouse_scalar_and_json_cells():
+    header, row = run(tools.warehouse_query("SELECT test_values")).splitlines()
+    assert header.split("\t") == ["u8", "i64", "f64", "f32", "off", "on", "missing", "obj", "arr"]
+    assert row.split("\t") == ["0", "0", "0.0", "-0.0", "false", "true", "", '{"ok": false}', "[true, false]"]
+
+
+def test_warehouse_cell_length_notice():
+    assert run(tools.warehouse_query("SELECT cell_lengths")).splitlines() == [
+        "s", "a" * 299, "b" * 300, "c" * 299 + "…", "d" * 299 + "…", "e" * 299 + "…",
+        "[2 cells cut at 300 characters, marked …; select a substring or a narrower column to read one whole]",
+    ]
+    assert run(tools.warehouse_query("SELECT real_ellipsis")) == "s\n" + "a" * 299 + "…"
+
+
+def test_warehouse_output_cut_at_row_boundary():
+    assert run(tools.warehouse_query("SELECT wide_rows")).splitlines() == [
+        "s", *(f"{i:03d} " + "x" * 296 for i in range(99)),
+        "[output cut after 99 of 100 rows at 30000 characters; add LIMIT/OFFSET, fewer columns or aggregate]",
+    ]
+
+
+@pytest.mark.parametrize("max_rows", [60, 100])
+def test_warehouse_budget_cut_with_one_cut_cell(max_rows):
+    rows = [["a" * 301, "b" * 300]] + [["c" * 300, "d" * 300]] * 99
+    result = {"meta": [{"name": "a"}, {"name": "b"}], "data": rows}
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))))
+    assert run(tools.warehouse_query("SELECT test_rows", max_rows=max_rows)).splitlines() == [
+        "a\tb", "a" * 299 + "…\t" + "b" * 300, *["c" * 300 + "\t" + "d" * 300] * 48,
+        "[1 cell cut at 300 characters, marked …; select a substring or a narrower column to read one whole]",
+        "[output cut after 49 of 100 rows at 30000 characters; add LIMIT/OFFSET, fewer columns or aggregate]",
+    ]
+
+
+def test_warehouse_first_row_over_budget():
+    names = [f"c{i}" for i in range(100)]
+    result = {"meta": [{"name": name} for name in names], "data": [["a" * 300] * 100]}
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))))
+    assert run(tools.warehouse_query("SELECT test_rows")).splitlines() == [
+        "\t".join(names),
+        "[output cut after 0 of 1 rows at 30000 characters; add LIMIT/OFFSET, fewer columns or aggregate]",
+    ]
+
+
+def test_warehouse_column_names_cut_at_tab_boundary():
+    names = [f"{i:03d}" + "x" * 97 for i in range(400)]
+    result = {"meta": [{"name": name} for name in names], "data": [["hidden"] * 400]}
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))))
+    assert run(tools.warehouse_query("SELECT test_columns")).splitlines() == [
+        "\t".join(names[:297]), "[column names cut at 30000 characters; select fewer columns]",
+    ]
+
+
 def test_web(pretend_lab):
     assert "1. Kubernetes\n   https://kubernetes.io/" in run(tools.web_search("k8s"))
     page = run(tools.web_read("https://news.example/old"))
@@ -288,6 +443,95 @@ def test_web(pretend_lab):
     assert "song.mp3" in run(tools.media_download("https://video.example/watch?v=1", audio_only=True))
     assert (pretend_lab / "song.mp3").read_bytes() == b"ID3 audio"
     assert SEEN[-1].url.host == "cobalt.cobalt.svc.cluster.local"
+
+
+def test_web_search_filters_before_limit():
+    assert run(tools.web_search("mixed links", limit=1)) == (
+        "Answer: A direct answer\n1. Usable\n   https://usable.example/a\n   First usable result\n"
+        "[3 results without a usable link left out]"
+    )
+    assert "\n2. Another\n   http://usable.example/c\n" in run(tools.web_search("mixed links"))
+
+
+def test_web_search_ignores_malformed_idn():
+    assert run(tools.web_search("malformed link")) == (
+        "1. Usable\n   https://usable.example/a\n   A result\n"
+        "[1 results without a usable link left out]"
+    )
+
+
+def test_web_search_no_usable_links():
+    assert run(tools.web_search("hostless links")) == "No results.\n[2 results without a usable link left out]"
+
+
+LITTLE_TEXT = ("[Little or no readable text came back from this page. It may need JavaScript or a login, "
+               "or it may have refused the request. What did come back follows.]")
+
+
+@pytest.mark.parametrize(("path", "remaining"), [
+    ("title-only", "\n# News\n\n"), ("menu-only", ""), ("blank", ""),
+])
+def test_web_read_flags_little_text(path, remaining):
+    assert run(tools.web_read(f"https://news.example/{path}")) == LITTLE_TEXT + remaining
+
+
+@pytest.mark.parametrize(("opening", "closing", "prefix"), [
+    ("<head><title>Oops", "", "Oops"),
+    ("<head><title>Page</title><style>", "", "# Page\n\nPage"),
+    ("<body><nav><header>Menu</nav>", "", ""),
+    ("<body><nav>Menu</nav>", "</body>", ""),
+])
+def test_web_read_fallback_keeps_text_with_skipped_blocks(opening, closing, prefix, monkeypatch):
+    import trafilatura
+
+    monkeypatch.setattr(trafilatura, "extract", lambda *args, **kwargs: None)
+    article = "The reader should see this article. " * 7
+    page = f"<html>{opening}<p>{article}</p>{closing}</html>"
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, html=page))))
+    assert run(tools.web_read("https://news.example/article")) == prefix + article.strip()
+
+
+def test_web_read_flags_indented_menu(monkeypatch):
+    import trafilatura
+
+    monkeypatch.setattr(trafilatura, "extract", lambda *args, **kwargs: None)
+    links = "\n" + " " * 30
+    links = links.join(f"<a href='/page-{i}'>Page {i}</a>" for i in range(12))
+    page = f"<html><body><div>{links}</div></body></html>"
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, html=page))))
+    text = run(tools.web_read("https://news.example/menu"))
+    warning, _, body = text.partition("\n")
+    assert warning == LITTLE_TEXT
+    assert len(body) > 200
+    assert " ".join(body.split()) == " ".join(f"Page {i}" for i in range(12))
+
+
+def test_web_read_flags_fallback_and_shows_its_preview(monkeypatch):
+    import trafilatura
+
+    # Exercise the fallback regardless of how the extractor treats loading text.
+    monkeypatch.setattr(trafilatura, "extract", lambda *args, **kwargs: None)
+    assert run(tools.web_read("https://news.example/preview")) == (
+        LITTLE_TEXT + "\n# Page\n\nPlease wait\n\n"
+        "Link preview, from the page's own tags (may be cut short):\nNews & views\nAn excerpt\nA description"
+    )
+    assert [request.url.path for request in SEEN] == ["/preview"]
+
+
+def test_web_read_preview_deduplicates_and_follows_title_with_one_blank_line():
+    assert run(tools.web_read("https://news.example/preview-no-body")) == (
+        LITTLE_TEXT + "\n# Page\n\n"
+        "Link preview, from the page's own tags (may be cut short):\nOne & only"
+    )
+
+
+def test_web_read_short_article_is_not_flagged_even_when_paged():
+    url = "https://news.example/short-article"
+    page = run(tools.web_read(url))
+    assert page.startswith("# Local news\n\nThe council opened")
+    assert "Link preview" not in page
+    assert run(tools.web_read(url, start=len(page) - 5)) == page[-5:]
+    assert run(tools.web_read("https://news.example/plain")) == "Just a little text."
 
 
 def test_api_call_and_find():
@@ -303,6 +547,41 @@ def test_api_call_and_find():
     for bad in [("metrics", "POST", "/admin/tsdb/snapshot"), ("tasks", "GET", "/../admin"), ("tasks", "GET", "http://evil/"), ("nothing", "GET", "/")]:
         with pytest.raises(core.ToolError):
             run(tools.api_call(*bad))
+
+
+@pytest.mark.parametrize(("service", "root", "endpoint"), [
+    ("metrics", "/api/v1", "/query"), ("notes", "/api", "/documents.info"),
+])
+def test_api_call_doubled_root_is_explained_without_retry(service, root, endpoint):
+    status, hint, body = run(tools.api_call(service, "GET", root + endpoint)).splitlines()
+    assert status == "HTTP 404"
+    assert hint == (f"[paths are relative to {service}'s API root, which already ends in {root}: "
+                    f'try {endpoint}. api_find("{service}") lists the endpoints.]')
+    assert json.loads(body)["message"].endswith(root + root + endpoint)
+    assert [request.url.path for request in SEEN] == [root + root + endpoint]
+
+
+@pytest.mark.parametrize(("path", "suggestion", "requested", "query"), [
+    ("/api/v1/query?query=up", "/query?query=up", "/api/v1/api/v1/query", {"query": "up"}),
+    ("/api/v1", "/", "/api/v1/api/v1", {}),
+])
+def test_api_call_hint_preserves_query_or_suggests_root(path, suggestion, requested, query):
+    status, hint, body = run(tools.api_call("metrics", "GET", path)).splitlines()
+    assert status == "HTTP 404"
+    assert hint == ("[paths are relative to metrics's API root, which already ends in /api/v1: "
+                    f'try {suggestion}. api_find("metrics") lists the endpoints.]')
+    assert json.loads(body)["message"].endswith(requested)
+    assert [(request.url.path, dict(request.url.params)) for request in SEEN] == [(requested, query)]
+
+
+def test_api_call_other_replies_unchanged(monkeypatch):
+    assert run(tools.api_call("metrics", "GET", "/query")) == 'HTTP 200\n{"status":"success","data":{"result":[]}}'
+    assert run(tools.api_call("tasks", "GET", "/nope")) == 'HTTP 404\n{"message":"no route GET vikunja/api/v1/nope"}'
+    assert run(tools.api_call("tasks", "GET", "/api/v12/nope")) == (
+        'HTTP 404\n{"message":"no route GET vikunja/api/v1/api/v12/nope"}'
+    )
+    monkeypatch.setenv("TASKS_URL", "http://vikunja.example")
+    assert run(tools.api_call("tasks", "GET", "/api/v1/nope")) == 'HTTP 404\n{"message":"no route GET vikunja/api/v1/nope"}'
 
 
 def test_disabled_service(monkeypatch):

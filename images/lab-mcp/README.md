@@ -20,8 +20,7 @@ This page is about the code.
 ## Two kinds of tool
 
 - **Named tools** (`notes_search`, `task_save`, `photos_search`, ...) for
-  what gets asked daily: small inputs, short plain-text answers. A small
-  local model picks and uses these well.
+  what gets asked daily: small inputs and short plain-text answers.
 - **`api_call`**, which reaches any endpoint of any listed service, signed
   in. `api_find` tells the model what there is: with no keyword it returns
   the service's guide, with one it searches the service's own OpenAPI
@@ -47,7 +46,7 @@ deserve one.
 
 ```
 cd images/lab-mcp
-PYTHONPATH=. uv run --with-requirements requirements.txt --with pytest --with reportlab pytest -q
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider
 ```
 
 The tests answer for every upstream with made-up data, so they prove the
@@ -58,6 +57,8 @@ thing does.
 ## Build
 
 `.github/workflows/lab-mcp-image.yml` builds this directory on a push to
-main and tags the image with `VERSION`. The package must be public, like
-the lab's other images: check its visibility after the first build
-(`images/claude-agent/README.md`, "Visibility").
+main and runs the suite inside the image before publishing it with the
+tag in `VERSION`. Pull requests build and test the image without
+publishing it. The package must be public, like the lab's other images:
+check its visibility after the first build (`images/claude-agent/README.md`,
+"Visibility").

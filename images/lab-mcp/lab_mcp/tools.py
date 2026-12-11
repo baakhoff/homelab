@@ -1,9 +1,9 @@
 """The tools. Each is a plain async function; app.py registers them all.
 
 Two kinds live here. The named tools (notes_search, task_save, ...) cover
-what gets asked every day, with small inputs and short text answers a small
-local model handles well. api_call reaches everything else a service's API
-offers, and api_find says what that is.
+what gets asked every day, with small inputs and short text answers.
+api_call reaches everything else a service's API offers, and api_find says
+what that is.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import html
 import json
 import mimetypes
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -153,7 +154,17 @@ async def api_call(
         text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
     except ValueError:
         pass
-    return f"HTTP {reply.status}\n{clip(text, max_chars, start)}"
+    hint = ""
+    if reply.status == 404:
+        root = core.httpx.URL(svc.url).path.rstrip("/")
+        endpoint = path.split("?", 1)[0]
+        if root and (endpoint == root or endpoint.startswith(root + "/")):
+            relative = path[len(root):]
+            if not relative.startswith("/"):
+                relative = "/" + relative
+            hint = (f"[paths are relative to {svc.name}'s API root, which already ends in {root}: "
+                    f'try {relative}. api_find("{svc.name}") lists the endpoints.]\n')
+    return f"HTTP {reply.status}\n{hint}{clip(text, max_chars, start)}"
 
 
 # --- the warehouse --------------------------------------------------------------
@@ -183,10 +194,36 @@ async def _clickhouse(sql: str) -> dict[str, Any]:
 def _table(result: dict[str, Any], max_rows: int) -> str:
     names = [column["name"] for column in result.get("meta", [])]
     rows = result.get("data", [])
-    lines = ["\t".join(names)]
-    for row in rows[:max_rows]:
-        lines.append("\t".join(_one_line(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v, 300) for v in row))
-    if len(rows) > max_rows:
+    cell_width, table_width = 300, 30000
+    header = "\t".join(names)
+    if len(header) > table_width:
+        boundary = header.rfind("\t", 0, table_width + 1)
+        notice = f"[column names cut at {table_width} characters; select fewer columns]"
+        return f"{header[:boundary]}\n{notice}" if boundary > 0 else notice
+    lines = [header]
+    size, cells_cut = len(header), 0
+    row_notice = ""
+    for shown, row in enumerate(rows[:max_rows]):
+        cells = [
+            json.dumps(v, ensure_ascii=False) if isinstance(v, (bool, dict, list))
+            else "" if v is None else " ".join(str(v).split())
+            for v in row
+        ]
+        line = "\t".join(v if len(v) <= cell_width else v[:cell_width - 1] + "…" for v in cells)
+        if size + 1 + len(line) > table_width:
+            row_notice = (f"[output cut after {shown} of {len(rows)} rows at {table_width} characters; "
+                          "add LIMIT/OFFSET, fewer columns or aggregate]")
+            break
+        lines.append(line)
+        size += 1 + len(line)
+        cells_cut += sum(len(v) > cell_width for v in cells)
+    if cells_cut:
+        label = "cell" if cells_cut == 1 else "cells"
+        lines.append(f"[{cells_cut} {label} cut at {cell_width} characters, marked …; "
+                     "select a substring or a narrower column to read one whole]")
+    if row_notice:
+        lines.append(row_notice)
+    elif len(rows) > max_rows:
         lines.append(f"[{len(rows) - max_rows} more rows not shown; add LIMIT/OFFSET or aggregate]")
     return "\n".join(lines)
 
@@ -221,9 +258,9 @@ async def warehouse_columns(table: str) -> str:
 
 @tool
 async def warehouse_query(sql: str, max_rows: int = 100) -> str:
-    """Run one read-only SQL query (ClickHouse dialect) on the data warehouse and get the rows as tab-separated text. Check warehouse_tables and warehouse_columns first; always use LIMIT or aggregate."""
+    """Run one read-only SQL query (ClickHouse dialect) on the data warehouse and get the rows as tab-separated text. Check warehouse_tables and warehouse_columns first; always use LIMIT or aggregate. Long cells are cut at 300 characters."""
     result = await _clickhouse(sql.strip().rstrip(";"))
-    return clip(_table(result, max(1, min(int(max_rows), 1000))), 30000)
+    return _table(result, max(1, min(int(max_rows), 1000)))
 
 
 # --- the internet ---------------------------------------------------------------
@@ -244,9 +281,23 @@ async def web_search(query: str, limit: int = 8, language: str = "", category: s
     lines = []
     for answer in data.get("answers", [])[:2]:
         lines.append(f"Answer: {_one_line(answer.get('answer') if isinstance(answer, dict) else answer, 400)}")
-    for index, item in enumerate(data.get("results", [])[: max(1, min(int(limit), 30))], 1):
+    results = data.get("results", [])
+    usable = []
+    for item in results:
+        try:
+            url = core.httpx.URL(item.get("url"))
+            if url.scheme in ("http", "https") and url.host:
+                usable.append(item)
+        except (TypeError, ValueError, core.httpx.InvalidURL):
+            continue
+    for index, item in enumerate(usable[: max(1, min(int(limit), 30))], 1):
         lines.append(f"{index}. {_one_line(item.get('title'), 160)}\n   {item.get('url')}\n   {_one_line(item.get('content'), 300)}")
-    return "\n".join(lines) if lines else "No results."
+    omitted = len(results) - len(usable)
+    if not lines or (omitted and not usable):
+        lines.append("No results.")
+    if omitted:
+        lines.append(f"[{omitted} results without a usable link left out]")
+    return "\n".join(lines)
 
 
 def _pdf_text(path: Any) -> str:
@@ -257,9 +308,55 @@ def _pdf_text(path: Any) -> str:
     return f"[PDF, {len(reader.pages)} pages]\n" + "\n".join(pages)
 
 
+class _PageFallback(HTMLParser):
+    """Keep the page text, without repeating the title or navigation."""
+
+    _blocks = {"title", "script", "style", "noscript", "nav", "header", "footer", "aside"}
+    _preview_keys = ("og:title", "og:description", "description")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skipped: list[str] = []
+        self.parts: list[str] = []
+        self.preview: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._blocks:
+            if not self._skipped:
+                self.parts.append(" ")
+            self._skipped.append(tag)
+        elif tag == "meta" and not self._skipped:
+            fields = dict(attrs)
+            key = (fields.get("property") or fields.get("name") or "").lower()
+            value = _one_line(fields.get("content"), 400)
+            if key in self._preview_keys and value:
+                self.preview.setdefault(key, value)
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self._skipped) - 1, -1, -1):
+            if self._skipped[index] == tag:
+                del self._skipped[index:]
+                break
+
+    def body_text(self, source: str) -> str:
+        if self._skipped:
+            # Broken markup can hide the rest of the page. Drop only closed
+            # script, style and noscript blocks when the skip stack is unclosed.
+            return _strip_tags(re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", source))
+        return "".join(self.parts).strip()
+
+    def handle_data(self, data: str) -> None:
+        if not self._skipped:
+            self.parts.append(data)
+
+    def preview_text(self) -> str:
+        values = (self.preview[key] for key in self._preview_keys if key in self.preview)
+        return "\n".join(dict.fromkeys(values))
+
+
 @tool
 async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`."""
+    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged."""
     reply = await core.fetch_public(url, save_binary=False)
     if not reply.ok:
         raise ToolError(f"the site answered HTTP {reply.status}")
@@ -271,11 +368,29 @@ async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0
     if "html" in kind or "<html" in text[:2000].lower():
         import trafilatura
 
-        title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
-        main = trafilatura.extract(text, include_links=True, include_tables=True, favor_recall=True) or _strip_tags(
-            re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", text)
-        )
-        text = (f"# {_strip_tags(title.group(1))}\n\n" if title else "") + main
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+        title = _strip_tags(title_match.group(1)) if title_match else ""
+        heading = f"# {title}\n\n" if title_match else ""
+        main = trafilatura.extract(text, include_links=True, include_tables=True, favor_recall=True)
+        if main and main.strip():
+            return clip(heading + main, max_chars, start)
+
+        fallback = _PageFallback()
+        fallback.feed(text)
+        fallback.close()
+        body = fallback.body_text(text)
+        page = clip(heading + body, max_chars, start)
+        readable = " ".join(body.split())
+        if len(readable) >= 200 and readable != " ".join(title.split()):
+            return page
+
+        warning = ("[Little or no readable text came back from this page. It may need JavaScript or a login, "
+                   "or it may have refused the request. What did come back follows.]")
+        preview = fallback.preview_text()
+        if preview:
+            page = page.rstrip("\r\n")
+            page += ("\n\n" if page else "") + "Link preview, from the page's own tags (may be cut short):\n" + preview
+        return warning + ("\n" + page if page else "")
     return clip(text, max_chars, start)
 
 
@@ -333,6 +448,15 @@ async def media_download(url: str, audio_only: bool = False, save_as: str = "") 
 # --- notes (Outline) ------------------------------------------------------------
 
 
+def _notes_link(doc: dict[str, Any]) -> str:
+    path = doc.get("url")
+    if not isinstance(path, str):
+        return ""
+    if path.startswith("/") and not path.startswith("//"):
+        return env("NOTES_PUBLIC_URL").rstrip("/") + path
+    return path
+
+
 @tool
 async def notes_search(query: str, limit: int = 8) -> str:
     """Search the household wiki (Outline) and get matching documents with their ids."""
@@ -340,7 +464,10 @@ async def notes_search(query: str, limit: int = 8) -> str:
     lines = []
     for hit in data.get("data", []):
         doc = hit.get("document", {})
-        lines.append(f"{doc.get('title')}  [id {doc.get('id')}]  updated {str(doc.get('updatedAt'))[:10]}\n   {_one_line(_strip_tags(hit.get('context', '')), 300)}")
+        link = _notes_link(doc)
+        lines.append(f"{doc.get('title')}  [id {doc.get('id')}]  updated {str(doc.get('updatedAt'))[:10]}"
+                     + (f"  {link}" if link else "")
+                     + f"\n   {_one_line(_strip_tags(hit.get('context', '')), 300)}")
     return "\n".join(lines) if lines else "No documents match."
 
 
@@ -348,7 +475,9 @@ async def notes_search(query: str, limit: int = 8) -> str:
 async def notes_read(id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
     """Read one wiki document as Markdown, by the id from notes_search."""
     doc = (await ask("notes", "POST", "/documents.info", json_body={"id": id}))["data"]
-    return clip(f"# {doc.get('title')}\n\n{doc.get('text', '')}", max_chars, start)
+    link = _notes_link(doc)
+    text = clip(f"# {doc.get('title')}\n\n{doc.get('text', '')}", max_chars, start)
+    return f"Link: {link}\n{text}" if link else text
 
 
 @tool

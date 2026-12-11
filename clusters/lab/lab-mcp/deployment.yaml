@@ -34,7 +34,7 @@ spec:
           # The tag is images/lab-mcp/VERSION. A code change bumps both in
           # one commit; until the new image is built the old pod keeps
           # serving, because the rollout waits for the new one to be ready.
-          image: ghcr.io/baakhoff/lab-mcp:0.1.5
+          image: ghcr.io/baakhoff/lab-mcp:0.1.6
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -43,6 +43,9 @@ spec:
           env:
             - name: PUBLIC_URL
               value: https://mcp.lab.baakhoff.com
+            # Turn Outline's document paths into links the agent can open.
+            - name: NOTES_PUBLIC_URL
+              value: https://notes.lab.baakhoff.com
             - name: WORK_DIR
               value: /work
             # Scratch files are deleted this long after they were written.
