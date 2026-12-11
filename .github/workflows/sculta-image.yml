@@ -1,0 +1,178 @@
+# Builds images/sculta - Sculta's HTTP worker, from upstream's release
+# binary - and checks it over HTTP before publishing it to GHCR, tagged with
+# the upstream version in the Dockerfile's ARG line. Pull requests only
+# build and test, and also run when the worker's manifests or lab-mcp's
+# NetworkPolicy change, since the tests read those too. A push to main that
+# changes what goes into the image, or a manual run, also publishes and
+# scans the tested image.
+name: sculta image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - images/sculta/Dockerfile
+      - images/sculta/THIRD-PARTY-NOTICES
+      - .github/workflows/sculta-image.yml
+  pull_request:
+    paths:
+      - images/sculta/**
+      - clusters/lab/sculta/**
+      - clusters/lab/lab-mcp/networkpolicy.yaml
+      - clusters/lab/lab-mcp/deployment.yaml
+      - .github/workflows/sculta-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The checks run in this image rather than on the runner, so their
+      # Python is pinned like the rest of the lab's (images/lab-mcp).
+      PYTHON_IMAGE: python:3.13.18-slim-trixie
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the image
+        run: |
+          docker build --tag sculta:tested \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            images/sculta
+
+      # The binary, the licence, the notices and the source archive are in
+      # the image, and a shell is not.
+      - name: Check what the image holds
+        run: |
+          version=$(sed -n 's/^ARG SCULTA_VERSION=//p' images/sculta/Dockerfile)
+          test -n "$version"
+          docker create --name sculta-files sculta:tested
+          docker export sculta-files | tar -t | sed 's#^\./##; s#^/##' > "$RUNNER_TEMP/files"
+          docker rm sculta-files
+          for f in usr/local/bin/forma-server \
+                   usr/share/doc/sculta/LICENSE \
+                   usr/share/doc/sculta/THIRD-PARTY-NOTICES \
+                   "usr/share/doc/sculta/sculta-$version-source.tar.gz"; do
+            grep -qx "$f" "$RUNNER_TEMP/files" || { echo "missing: $f"; exit 1; }
+          done
+          if grep -qx 'bin/sh' "$RUNNER_TEMP/files"; then echo "the image has a shell"; exit 1; fi
+
+      # The checks' own tests (against a stand-in worker on loopback) and
+      # the manifest tests. Test-only packages go into this disposable
+      # container, never into the image.
+      - name: Run the tests of the checks and the manifests
+        run: |
+          docker run --rm \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --workdir /src \
+            "$PYTHON_IMAGE" sh -ec '
+              python -m pip install --user --no-cache-dir --quiet -r images/sculta/tests/requirements.txt
+              python -m pytest -q -p no:cacheprovider images/sculta/tests
+            '
+
+      # The real worker, started the way the Deployment starts it: its own
+      # user, read-only root, no capabilities, the cluster's worker count -
+      # and no network at all, which is the NetworkPolicy's egress. The
+      # checks join its network namespace and reach it on loopback.
+      - name: Start the worker with no network
+        run: |
+          docker run --detach --name sculta-worker \
+            --network none \
+            --read-only \
+            --user 10001:10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 1g \
+            --pids-limit 64 \
+            --env FORMA_WORKERS=2 \
+            sculta:tested
+
+      - name: Check the worker over HTTP
+        run: |
+          version=$(sed -n 's/^ARG SCULTA_VERSION=//p' images/sculta/Dockerfile)
+          docker run --rm \
+            --network container:sculta-worker \
+            --read-only \
+            --mount "type=bind,src=$PWD/images/sculta/tests,dst=/tests,readonly" \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            "$PYTHON_IMAGE" \
+            python /tests/worker_checks.py http://127.0.0.1:8080 \
+              --version "$version" --workers 2 --startup-timeout 30 --timeout 60
+
+      # forma-server logs its start line and, if a request panics, the
+      # method, the path and the panic message. It never logs a request
+      # body, so no script or mesh lands in the CI log.
+      - name: Show the worker's log and state
+        if: always()
+        run: |
+          docker logs sculta-worker || true
+          docker inspect --format 'running={{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' sculta-worker || true
+
+      # The publish job can only get the image after the checks pass. It
+      # pushes this image rather than building a different one.
+      - name: Save the tested image
+        if: github.event_name != 'pull_request'
+        run: docker save --output "$RUNNER_TEMP/sculta.tar" sculta:tested
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: sculta-image
+          path: ${{ runner.temp }}/sculta.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the pinned upstream version
+        id: version
+        run: |
+          version=$(sed -n 's/^ARG SCULTA_VERSION=//p' images/sculta/Dockerfile)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sculta-image
+          path: ${{ runner.temp }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the tested image
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/sculta:${{ steps.version.outputs.version }}
+        run: |
+          docker load --input "$RUNNER_TEMP/sculta.tar"
+          docker tag sculta:tested "$IMAGE"
+          docker push "$IMAGE"
+
+      # The image just pushed, checked for critical CVEs that a newer package
+      # fixes - the same bar as the cluster's alert
+      # (clusters/lab/monitoring/trivy-rules.yaml). There are no OS packages
+      # in it, so this looks at the binary alone. A red run here means do
+      # not move the cluster to this tag yet; the image is already pushed,
+      # so the check is a warning, not a gate. Trivy's own image, pinned by
+      # digest, as in the other image workflows.
+      - name: Scan for critical CVEs with a fix
+        uses: docker://mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress ghcr.io/${{ github.repository_owner }}/sculta:${{ steps.version.outputs.version }}
