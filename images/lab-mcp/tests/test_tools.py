@@ -214,6 +214,25 @@ def lab(request: httpx.Request) -> httpx.Response:
     if host == "news":
         if path == "/old":
             return httpx.Response(302, headers={"location": "/article"})
+        pages = {
+            "/title-only": "<html><head><title>News</title></head><body><script>load()</script></body></html>",
+            "/menu-only": ("<html><body><footer><nav><a href='/'>Menu</a></nav>"
+                           "<aside>Sidebar</aside>Footer</footer></body></html>"),
+            "/blank": "<html><body></body></html>",
+            "/preview": ("<html><head><title>Page</title>"
+                         "<meta content='News &amp; views' property='og:title'>"
+                         "<meta property='og:description' content='An excerpt'>"
+                         "<meta content='A description' name='description'></head>"
+                         "<body><header>Banner</header><nav>Menu</nav><aside>Sidebar</aside>"
+                         "<div id='app'>Please wait</div><footer>Footer</footer></body></html>"),
+            "/short-article": ("<html><head><title>Local news</title><meta property='og:title' content='Preview'></head>"
+                               "<body><article><p>The council opened the new bridge today after several years of repairs. "
+                               "Pedestrians can now cross it safely.</p></article></body></html>"),
+        }
+        if path in pages:
+            return httpx.Response(200, html=pages[path])
+        if path == "/plain":
+            return httpx.Response(200, text="Just a little text.")
         return httpx.Response(200, html="<html><head><title>Big news</title></head><body><nav>menu</nav><article><p>"
                               + "The council approved the new bridge today after a long debate. " * 8 + "</p></article></body></html>")
     return httpx.Response(404, json={"message": f"no route {request.method} {host}{path}"})
@@ -390,6 +409,38 @@ def test_web_search_filters_before_limit():
 
 def test_web_search_no_usable_links():
     assert run(tools.web_search("hostless links")) == "No results.\n[2 results without a usable link left out]"
+
+
+LITTLE_TEXT = ("[Little or no readable text came back from this page. It may need JavaScript or a login, "
+               "or it may have refused the request. What did come back follows.]")
+
+
+@pytest.mark.parametrize(("path", "remaining"), [
+    ("title-only", "\n# News\n\n"), ("menu-only", ""), ("blank", ""),
+])
+def test_web_read_flags_little_text(path, remaining):
+    assert run(tools.web_read(f"https://news.example/{path}")) == LITTLE_TEXT + remaining
+
+
+def test_web_read_flags_fallback_and_shows_its_preview(monkeypatch):
+    import trafilatura
+
+    # Exercise the fallback regardless of how the extractor treats loading text.
+    monkeypatch.setattr(trafilatura, "extract", lambda *args, **kwargs: None)
+    assert run(tools.web_read("https://news.example/preview")) == (
+        LITTLE_TEXT + "\n# Page\n\nPlease wait\n\n"
+        "Link preview, from the page's own tags (may be cut short):\nNews & views\nAn excerpt\nA description"
+    )
+    assert [request.url.path for request in SEEN] == ["/preview"]
+
+
+def test_web_read_short_article_is_not_flagged_even_when_paged():
+    url = "https://news.example/short-article"
+    page = run(tools.web_read(url))
+    assert page.startswith("# Local news\n\nThe council opened")
+    assert "Link preview" not in page
+    assert run(tools.web_read(url, start=len(page) - 5)) == page[-5:]
+    assert run(tools.web_read("https://news.example/plain")) == "Just a little text."
 
 
 def test_api_call_and_find():

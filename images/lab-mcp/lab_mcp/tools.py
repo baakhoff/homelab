@@ -13,6 +13,7 @@ import html
 import json
 import mimetypes
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -302,9 +303,45 @@ def _pdf_text(path: Any) -> str:
     return f"[PDF, {len(reader.pages)} pages]\n" + "\n".join(pages)
 
 
+class _PageFallback(HTMLParser):
+    """Keep the page text, without repeating the title or navigation."""
+
+    _blocks = {"title", "script", "style", "noscript", "nav", "header", "footer", "aside"}
+    _preview_keys = ("og:title", "og:description", "description")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skipped: list[str] = []
+        self.parts: list[str] = []
+        self.preview: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._blocks:
+            if not self._skipped:
+                self.parts.append(" ")
+            self._skipped.append(tag)
+        elif tag == "meta" and not self._skipped:
+            fields = dict(attrs)
+            key = (fields.get("property") or fields.get("name") or "").lower()
+            value = _one_line(fields.get("content"), 400)
+            if key in self._preview_keys and value:
+                self.preview.setdefault(key, value)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skipped and self._skipped[-1] == tag:
+            self._skipped.pop()
+
+    def handle_data(self, data: str) -> None:
+        if not self._skipped:
+            self.parts.append(data)
+
+    def preview_text(self) -> str:
+        return "\n".join(self.preview[key] for key in self._preview_keys if key in self.preview)
+
+
 @tool
 async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`."""
+    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged."""
     reply = await core.fetch_public(url, save_binary=False)
     if not reply.ok:
         raise ToolError(f"the site answered HTTP {reply.status}")
@@ -316,11 +353,27 @@ async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0
     if "html" in kind or "<html" in text[:2000].lower():
         import trafilatura
 
-        title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
-        main = trafilatura.extract(text, include_links=True, include_tables=True, favor_recall=True) or _strip_tags(
-            re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", text)
-        )
-        text = (f"# {_strip_tags(title.group(1))}\n\n" if title else "") + main
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+        title = _strip_tags(title_match.group(1)) if title_match else ""
+        heading = f"# {title}\n\n" if title_match else ""
+        main = trafilatura.extract(text, include_links=True, include_tables=True, favor_recall=True)
+        if main and main.strip():
+            return clip(heading + main, max_chars, start)
+
+        fallback = _PageFallback()
+        fallback.feed(text)
+        fallback.close()
+        body = "".join(fallback.parts).strip()
+        page = clip(heading + body, max_chars, start)
+        if len(body) >= 200 and body != title:
+            return page
+
+        warning = ("[Little or no readable text came back from this page. It may need JavaScript or a login, "
+                   "or it may have refused the request. What did come back follows.]")
+        preview = fallback.preview_text()
+        if preview:
+            page += ("\n\n" if page else "") + "Link preview, from the page's own tags (may be cut short):\n" + preview
+        return warning + ("\n" + page if page else "")
     return clip(text, max_chars, start)
 
 
