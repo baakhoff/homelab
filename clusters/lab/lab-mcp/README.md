@@ -129,8 +129,9 @@ carry to `raw.logs` like any other pod's:
 ```
 
 `args` holds what was asked: the query, the path, the address, the SQL.
-Long text being written (`text`, `body`, `form`) is logged as a length
-only. The collectors mask secrets in the line before it leaves the node.
+Document passages (`find`) and long text being written (`text`, `body`,
+`form`) are logged as lengths only. The collectors mask secrets in the
+line before it leaves the node.
 
 ```sql
 SELECT ts, JSONExtractString(body, 'tool') AS tool, JSONExtractRaw(body, 'args') AS args

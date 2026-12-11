@@ -68,9 +68,11 @@ def lab(request: httpx.Request) -> httpx.Response:
     if host == "vikunja":
         if path == "/api/v1/tasks" and request.method == "GET":
             assert request.url.params["filter"] == "done = false"
-            return httpx.Response(200, json=[{"id": 7, "title": "Buy salt", "done": False, "due_date": "0001-01-01T00:00:00Z", "project_id": 1}])
+            return httpx.Response(200, json=[{"id": 7, "title": "Buy salt", "done": False, "due_date": "0001-01-01T00:00:00Z", "project_id": 1}],
+                                  headers={"x-pagination-total-pages": "1"})
         if path == "/api/v1/projects":
-            return httpx.Response(200, json=[{"id": 1, "title": "Inbox"}, {"id": 2, "title": "House"}])
+            return httpx.Response(200, json=[{"id": 1, "title": "Inbox"}, {"id": 2, "title": "House"}],
+                                  headers={"x-pagination-total-pages": "1"})
         if path == "/api/v1/projects/2/tasks" and request.method == "PUT":
             assert body == {"title": "Fix tap", "due_date": "2026-12-01T12:00:00Z"}
             return httpx.Response(201, json={"id": 8, "project_id": 2, "done": False, **body})
@@ -267,6 +269,21 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture
+def upstream():
+    def use(handler):
+        def dispatch(request):
+            response = handler(request)
+            if response is None:
+                return lab(request)
+            SEEN.append(request)
+            return response
+
+        core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(dispatch)))
+
+    return use
+
+
 def test_notes():
     assert "Boiler  [id d1]" in run(tools.notes_search("boiler")) and "the boiler manual" in run(tools.notes_search("boiler"))
     assert "Pressure 1.5 bar." in run(tools.notes_read("d1"))
@@ -309,8 +326,263 @@ def test_notes_read_links_outside_text_window(doc_id, base, start, expected, mon
     assert [request.url.path for request in SEEN] == ["/api/documents.info"]
 
 
+@pytest.mark.parametrize("action", ["create", "replace", "append"])
+def test_notes_write_text_file(pretend_lab, upstream, action):
+    text = "  Café\r\n茶\n"
+    (pretend_lab / "draft.md").write_bytes(b"\xef\xbb\xbf" + text.encode())
+    if action == "create":
+        assert run(tools.notes_write(title="Pump", collection="House", text_file="draft.md")) == "Created 'Pump' [id d2] in 'House'"
+        expected = [
+            ("/api/collections.list", {"limit": 100}),
+            ("/api/documents.create", {"title": "Pump", "collectionId": "c1", "publish": True, "text": text}),
+        ]
+    else:
+        def reply(request):
+            assert (request.method, request.url.path) == ("POST", "/api/documents.update")
+            return httpx.Response(200, json={"data": {"id": "d1", "title": "Boiler"}})
+
+        upstream(reply)
+        append = action == "append"
+        assert run(tools.notes_write(id="d1", append=append, text_file="draft.md")) == "Updated 'Boiler' [id d1]"
+        expected = [("/api/documents.update", {"id": "d1", "text": text, "append": append})]
+    assert [(r.url.path, json.loads(r.content)) for r in SEEN] == expected
+
+
+@pytest.mark.parametrize(("raw", "text", "message"), [
+    (b"replacement", "inline", "give text or text_file, not both"),
+    (None, "", "no file named 'draft.md'"),
+    (b"x" * (core.MAX_TEXT_BYTES + 1), "", "larger than 5 MiB"),
+    (b"x" * 4096 + b"\x00", "", "NUL byte"),
+    (b"\xff", "", "valid UTF-8"),
+    (b"", "", "empty or only whitespace"),
+    (b"  \r\n\t", "", "empty or only whitespace"),
+])
+def test_notes_write_rejects_invalid_text_file(pretend_lab, raw, text, message):
+    if raw is not None:
+        (pretend_lab / "draft.md").write_bytes(raw)
+    with pytest.raises(core.ToolError, match=message):
+        run(tools.notes_write(id="d1", text=text, text_file="draft.md"))
+    assert SEEN == []
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_notes_write_refuses_explicit_empty_find(pretend_lab, from_file):
+    args = {"text": "short"}
+    if from_file:
+        (pretend_lab / "draft.md").write_text("short")
+        args = {"text_file": "draft.md"}
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="", **args))
+    assert str(error.value) == "find is empty; nothing changed. Leave find out to replace the whole page."
+    assert SEEN == []
+
+
+def test_notes_write_find_through_mcp(upstream):
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.types import CallToolResult, TextContent
+
+    from lab_mcp.app import _logged
+
+    def reply(request):
+        assert request.method == "POST" and request.url.path == "/api/documents.update"
+        assert json.loads(request.content) == {"id": "d1", "text": "short", "append": False}
+        return httpx.Response(200, json={"data": {"id": "d1", "title": "Boiler"}})
+
+    upstream(reply)
+    server = MCPServer("lab")
+    server.tool(structured_output=False)(_logged(tools.notes_write))
+
+    async def check():
+        published, = await server.list_tools()
+        assert published.name == "notes_write"
+        assert "rebuild the whole page" in (published.description or "")
+        schema = published.input_schema
+        assert "find" not in schema.get("required", [])
+        find = schema["properties"]["find"]
+        assert find["default"] is None
+        assert {variant["type"] for variant in find["anyOf"]} == {"string", "null"}
+
+        args = {"id": "d1", "text": "short"}
+        for optional in ({}, {"find": None}):
+            result = await server.call_tool("notes_write", {**args, **optional})
+            assert isinstance(result, CallToolResult)
+            assert not result.is_error
+            item, = result.content
+            assert isinstance(item, TextContent) and item.text == "Updated 'Boiler' [id d1]"
+        assert len(SEEN) == 2
+
+        with pytest.raises(ToolError, match="find is empty; nothing changed"):
+            await server.call_tool("notes_write", {**args, "find": ""})
+        assert len(SEEN) == 2
+
+    run(check())
+
+
+def _passage_routes(upstream, snapshot, *, status=200, answer=None):
+    def reply(request):
+        assert request.method == "POST"
+        if request.url.path == "/api/documents.info":
+            assert json.loads(request.content) == {"id": "d1"}
+            if isinstance(snapshot, bytes):
+                return httpx.Response(200, content=snapshot, headers={"content-type": "application/json"})
+            return httpx.Response(200, json=snapshot)
+        assert request.url.path == "/api/documents.update"
+        return httpx.Response(status, json={"data": {"id": "d1", "title": "Boiler"}} if answer is None else answer)
+
+    upstream(reply)
+
+
+@pytest.mark.parametrize(("prefix", "tail", "from_file"), [
+    ("# Café\n\n", "\n\n" + "芬 café\n" * 3000, True),
+    ("", "\n\nThe end.\n", False),
+    ("A heading\n\n", "", False),
+])
+def test_notes_write_passage_preserves_other_markdown(pretend_lab, upstream, prefix, tail, from_file):
+    before = prefix + "Old café" + tail
+    replacement = "New crème"
+    after = prefix + replacement + tail
+    _passage_routes(upstream, {"data": {"text": before, "revision": 17}})
+    kwargs = {"text": replacement}
+    if from_file:
+        (pretend_lab / "draft.md").write_bytes(replacement.encode())
+        kwargs = {"text_file": "draft.md"}
+    assert run(tools.notes_write(id="d1", find="Old café", **kwargs)) == (
+        f"Updated 'Boiler' [id d1]: replaced one passage ({len(before)} -> {len(after)} characters)"
+    )
+    assert [(r.url.path, json.loads(r.content)) for r in SEEN] == [
+        ("/api/documents.info", {"id": "d1"}),
+        ("/api/documents.update", {"id": "d1", "text": after, "lastRevision": 17, "editMode": "replace"}),
+    ]
+
+
+@pytest.mark.parametrize(("before", "find", "message"), [
+    ("THE marker", "the marker", "passage was not found; nothing changed.*stored Markdown.*read the page again"),
+    ("marker then marker", "marker", "passage occurs 2 times; nothing changed.*surrounding text"),
+    ("aaaa", "aa", "passage occurs 3 times; nothing changed.*surrounding text"),
+])
+def test_notes_write_passage_refuses_nonunique_find(upstream, before, find, message):
+    _passage_routes(upstream, {"data": {"text": before, "revision": 0}})
+    with pytest.raises(core.ToolError, match=message) as error:
+        run(tools.notes_write(id="d1", find=find, text="replacement"))
+    assert repr(find) not in str(error.value) and before not in str(error.value)
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
+@pytest.mark.parametrize("snapshot", [
+    {"data": {"text": "page content"}},
+    {"data": {"text": "page content", "revision": "7"}},
+    {"data": {"text": "page content", "revision": True}},
+    {"data": {"text": "page content", "revision": -1}},
+    {"data": {"revision": 7}},
+    {"data": {"text": [], "revision": 7}},
+    {"data": []},
+    b"{malformed page content",
+    b'{"data":{"text":"page content\xff","revision":7}}',
+])
+def test_notes_write_passage_refuses_invalid_snapshot(upstream, snapshot):
+    _passage_routes(upstream, snapshot)
+    with pytest.raises(core.ToolError, match="could not read.*nothing was written") as error:
+        run(tools.notes_write(id="d1", find="page content", text="replacement"))
+    assert "page content" not in str(error.value)
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
+def test_notes_write_passage_rejects_oversized_snapshot(upstream, monkeypatch):
+    monkeypatch.setattr(core, "MAX_TEXT_BYTES", 128)
+    _passage_routes(upstream, {"data": {"text": "page content " * 128, "revision": 7}})
+    with pytest.raises(core.ToolError, match="could not read.*nothing was written"):
+        run(tools.notes_write(id="d1", find="page content", text="replacement"))
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
+@pytest.mark.parametrize(("status", "answer", "message"), [
+    (409, {"error": "document_conflict", "message": "page content"}, "changed by someone.*nothing was written.*read the page again"),
+    (409, {"error": "another_conflict", "message": "page content"}, "HTTP 409.*nothing was written"),
+    (422, {"message": "page content"}, "HTTP 422.*nothing was written"),
+])
+def test_notes_write_passage_does_not_retry_refusal(upstream, status, answer, message):
+    _passage_routes(upstream, {"data": {"text": "page content", "revision": 7}}, status=status, answer=answer)
+    with pytest.raises(core.ToolError, match=message) as error:
+        run(tools.notes_write(id="d1", find="page content", text="replacement"))
+    assert "page content" not in str(error.value)
+    assert [r.url.path for r in SEEN] == ["/api/documents.info", "/api/documents.update"]
+    assert json.loads(SEEN[-1].content)["lastRevision"] == 7
+
+
+@pytest.mark.parametrize(("status", "message"), [
+    (400, "Outline refused the passage edit (HTTP 400); nothing was written. "
+          f"The edited page would be {len('Old passage (checked twice).')} characters long; Outline limits the length of a page."),
+    (429, "Outline refused the passage edit (HTTP 429); nothing was written"),
+    *[(status, f"Outline answered HTTP {status} and did not confirm the passage edit; "
+               "read the page again before repeating it") for status in (500, 502, 504)],
+])
+def test_notes_write_passage_reports_update_status(upstream, status, message):
+    _passage_routes(upstream, {"data": {"text": "Old passage.", "revision": 7}}, status=status,
+                    answer={"message": "private page content"})
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="Old passage", text="Old passage (checked twice)"))
+    assert str(error.value) == message
+    assert [r.url.path for r in SEEN] == ["/api/documents.info", "/api/documents.update"]
+    assert json.loads(SEEN[-1].content)["text"] == "Old passage (checked twice)."
+
+
+def test_notes_write_passage_does_not_retry_update_timeout(upstream):
+    def reply(request):
+        assert request.method == "POST"
+        if request.url.path == "/api/documents.info":
+            return httpx.Response(200, json={"data": {"text": "Old passage.", "revision": 7}})
+        assert request.url.path == "/api/documents.update"
+        SEEN.append(request)
+        raise httpx.ReadTimeout("private page content", request=request)
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="Old passage", text="Old passage (checked)"))
+    assert str(error.value) == "Outline did not confirm the passage edit; read the page again before repeating it"
+    assert [r.url.path for r in SEEN] == ["/api/documents.info", "/api/documents.update"]
+
+
+@pytest.mark.parametrize("status", [404, 403])
+def test_notes_write_passage_reports_read_status(upstream, status):
+    def reply(request):
+        assert request.method == "POST" and request.url.path == "/api/documents.info"
+        return httpx.Response(status, json={"message": "private page content"})
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="Old passage", text="New passage"))
+    assert str(error.value) == f"could not read the page from Outline (HTTP {status}); nothing was written"
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
+@pytest.mark.parametrize(("kwargs", "message"), [
+    ({"text": "replacement"}, "find needs a document id"),
+    ({"id": "d1", "text": "replacement", "append": True}, "find cannot be combined with append, title or collection"),
+    ({"id": "d1", "text": "replacement", "title": "Boiler"}, "find cannot be combined with append, title or collection"),
+    ({"id": "d1", "text": "replacement", "collection": "House"}, "find cannot be combined with append, title or collection"),
+    ({"id": "d1", "text": ""}, "delete a passage.*neighbouring line.*find.*repeat it in text"),
+    ({"id": "d1", "text": "  "}, "delete a passage.*neighbouring line.*find.*repeat it in text"),
+])
+def test_notes_write_passage_refuses_invalid_arguments(kwargs, message):
+    with pytest.raises(core.ToolError, match=message):
+        run(tools.notes_write(find="marker", **kwargs))
+    assert not SEEN
+
+
+def test_notes_write_passage_logs_only_find_length(capsys):
+    from lab_mcp.app import _logged
+
+    with pytest.raises(core.ToolError):
+        run(_logged(tools.notes_write)(find="private passage", text="new text"))
+    output = capsys.readouterr().out
+    assert "private passage" not in output and "new text" not in output
+    assert json.loads(output)["args"] == {"find": "<15 chars>", "text": "<8 chars>"}
+    assert not SEEN
+
+
 def test_tasks():
-    assert run(tools.tasks_list()) == "#7 [open] Buy salt (project 1)"
+    assert run(tools.tasks_list()) == "#7 [open] Buy salt (Inbox, project 1)"
     assert "Created #8 [open] Fix tap due 2026-12-01 12:00 (project 2) in 'House'" == run(tools.task_save(title="Fix tap", project="house", due="2026-12-01"))
     assert run(tools.task_save(id=7, done=True)).startswith("Updated #7 [done]")
     assert run(tools.task_done([7, 99])).splitlines()[0].startswith("#7 [done] Buy salt")
@@ -318,6 +590,274 @@ def test_tasks():
     assert run(tools.task_delete([7, 99])).splitlines() == ["#7 deleted", '#99 FAILED: HTTP 404 {"message":"The task does not exist."}']
     with pytest.raises(core.ToolError):
         run(tools.task_done([]))
+
+
+@pytest.mark.parametrize(("include_done", "project", "expected"), [
+    (False, "", {"filter": "done = false"}),
+    (True, "", {}),
+    (False, "House", {"filter": "done = false && project = 2"}),
+    (True, "hOuSe", {"filter": "project = 2"}),
+    (True, "2", {"filter": "project = 2"}),
+])
+def test_tasks_list_project_filter(upstream, include_done, project, expected):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            page = int(request.url.params["page"])
+            return httpx.Response(200, json=[{"id": page, "title": ["Inbox", "House"][page - 1]}],
+                                  headers={"x-pagination-total-pages": "2"})
+        assert request.method == "GET" and request.url.path == "/api/v1/tasks"
+        assert dict(request.url.params) == {
+            "sort_by": "due_date", "order_by": "asc", "per_page": "50", "page": "1", "s": "tap", **expected,
+        }
+        return httpx.Response(200, json=[{"id": 8, "title": "Fix tap", "project_id": 2}],
+                              headers={"x-pagination-total-pages": "1"})
+
+    upstream(reply)
+    assert run(tools.tasks_list(search="tap", include_done=include_done, project=project)) == (
+        "#8 [open] Fix tap (House, project 2)"
+    )
+    paths = [r.url.path for r in SEEN]
+    projects, tasks = ["/api/v1/projects"] * 2, ["/api/v1/tasks"]
+    assert paths == (projects + tasks if project else tasks + projects)
+
+
+@pytest.mark.parametrize(("wanted", "message"), [
+    ("Shed", "no project 'Shed'. Projects: 'House', 'HOUSE'"),
+    ("house", "project 'house' is ambiguous. Matches: 'House' (id 2), 'HOUSE' (id 3)"),
+])
+def test_tasks_list_rejects_unknown_or_ambiguous_project(upstream, wanted, message):
+    def reply(request):
+        assert request.method == "GET" and request.url.path == "/api/v1/projects"
+        return httpx.Response(200, json=[{"id": 2, "title": "House"}, {"id": 3, "title": "HOUSE"}],
+                              headers={"x-pagination-total-pages": "1"})
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.tasks_list(project=wanted))
+    assert str(error.value) == message
+    assert [r.url.path for r in SEEN] == ["/api/v1/projects"]
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_tasks_list_numbers_survive_missing_project_names(upstream, status):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(status, json=[{"id": 2, "title": "House"}],
+                                  headers={"x-pagination-total-pages": "1"})
+        return httpx.Response(200, json=[{"id": 7, "title": "Buy salt", "project_id": 1}],
+                              headers={"x-pagination-total-pages": "1"})
+
+    upstream(reply)
+    assert run(tools.tasks_list()) == "#7 [open] Buy salt (project 1)"
+    assert [r.url.path for r in SEEN] == ["/api/v1/tasks", "/api/v1/projects"]
+
+
+def test_tasks_list_empty_does_not_request_projects(upstream):
+    def reply(request):
+        assert request.url.path == "/api/v1/tasks"
+        return httpx.Response(200, json=[])
+
+    upstream(reply)
+    assert run(tools.tasks_list()) == "No tasks."
+    assert len(SEEN) == 1
+
+
+@pytest.mark.parametrize("batch", [
+    {}, {"id": 7}, ["not a task"], [{"title": "Missing id"}], [{"id": None}], [{"id": True}], [{"id": "7"}], None,
+])
+def test_tasks_list_refuses_invalid_task_rows(upstream, batch):
+    def reply(request):
+        assert (request.method, request.url.path) == ("GET", "/api/v1/tasks")
+        if batch is None:
+            return httpx.Response(200, content=b"null", headers={"content-type": "application/json"})
+        return httpx.Response(200, json=batch)
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.tasks_list())
+    assert str(error.value) == "Vikunja did not return a list of tasks with ids"
+    assert [r.url.path for r in SEEN] == ["/api/v1/tasks"]
+
+
+@pytest.mark.parametrize(("limit", "shown"), [(60, 53), (50, 50), (53, 53)])
+def test_tasks_list_follows_total_pages(upstream, limit, shown):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(200, json=[])
+        assert request.url.path == "/api/v1/tasks"
+        page = int(request.url.params["page"])
+        ids = {1: range(1, 51), 2: range(51, 54)}[page]
+        return httpx.Response(200, json=[{"id": n, "title": "Task", "project_id": 2} for n in ids],
+                              headers={"x-pagination-total-pages": "2"})
+
+    upstream(reply)
+    expected = [f"#{n} [open] Task (project 2)" for n in range(1, shown + 1)]
+    if shown < 53:
+        expected.append("[more tasks exist than the 50 shown: raise limit (at most 200), or narrow with search or project]")
+    assert run(tools.tasks_list(limit=limit)).splitlines() == expected
+    assert [r.url.params["page"] for r in SEEN if r.url.path == "/api/v1/tasks"] == ["1", "2"]
+
+
+@pytest.mark.parametrize("header", [{}, {"x-pagination-total-pages": "invalid"}])
+def test_tasks_list_reads_past_short_pages_and_deduplicates(upstream, header):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(200, json=[])
+        assert request.url.path == "/api/v1/tasks"
+        ids = {1: [7], 2: [7, 8], 3: [7], 4: []}[int(request.url.params["page"])]
+        return httpx.Response(200, json=[{"id": n, "title": "Task", "project_id": 2} for n in ids], headers=header)
+
+    upstream(reply)
+    assert run(tools.tasks_list(limit=2)).splitlines() == ["#7 [open] Task (project 2)", "#8 [open] Task (project 2)"]
+    assert [r.url.params["page"] for r in SEEN if r.url.path == "/api/v1/tasks"] == ["1", "2", "3", "4"]
+
+
+def test_tasks_list_falls_back_once_and_bounds_requests(upstream):
+    def reply(request):
+        if request.url.path == "/api/v1/tasks":
+            return httpx.Response(404)
+        page = int(request.url.params["page"])
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(200, json=[{"id": page, "title": "House"}])
+        assert request.url.path == "/api/v1/tasks/all"
+        return httpx.Response(200, json=[{"id": page, "title": "Task", "project_id": 10}])
+
+    upstream(reply)
+    assert run(tools.tasks_list()).splitlines() == [
+        *[f"#{n} [open] Task (House, project 10)" for n in range(1, 8)],
+        "[stopped after 8 task requests: narrow with search or project to check for more tasks]",
+    ]
+    assert [r.url.path for r in SEEN] == ["/api/v1/tasks"] + ["/api/v1/tasks/all"] * 7 + ["/api/v1/projects"] * 10
+
+
+def test_link_save_original_request_unchanged():
+    assert run(tools.link_save("https://example.org/b", "later")) == "Saved [id b2]"
+    assert [(r.method, r.url.path, json.loads(r.content)) for r in SEEN] == [
+        ("POST", "/api/v1/bookmarks", {"type": "link", "url": "https://example.org/b", "note": "later"}),
+    ]
+
+
+def test_link_save_title(upstream):
+    def reply(request):
+        assert (request.method, request.url.path) == ("POST", "/api/v1/bookmarks")
+        assert json.loads(request.content) == {"type": "link", "url": "https://example.test/b", "title": "Bread"}
+        return httpx.Response(201, json={"id": "b2"})
+
+    upstream(reply)
+    assert run(tools.link_save("https://example.test/b", title="Bread")) == "Saved [id b2]"
+    assert len(SEEN) == 1
+
+
+@pytest.mark.parametrize(("flag", "title", "note", "suffix"), [
+    ({"alreadyExists": True}, "", "", ""),
+    ({"alreadyExists": True}, "Bread", "", ", and replaced its title"),
+    ({"alreadyExists": True}, "", "later", ", and replaced its note"),
+    ({"alreadyExists": True}, "Bread", "later", ", and replaced its title and note"),
+    ({}, "Bread", "later", None),
+    ({"alreadyExists": False}, "Bread", "later", None),
+    ({"alreadyExists": "true"}, "Bread", "later", None),
+    ({"alreadyExists": 1}, "Bread", "later", None),
+])
+def test_link_save_reports_existing_bookmark(upstream, flag, title, note, suffix):
+    def reply(request):
+        assert (request.method, request.url.path) == ("POST", "/api/v1/bookmarks")
+        expected = {"type": "link", "url": "https://example.test/b"}
+        if title:
+            expected["title"] = title
+        if note:
+            expected["note"] = note
+        assert json.loads(request.content) == expected
+        return httpx.Response(200 if suffix is not None else 201, json={"id": "b2", **flag})
+
+    upstream(reply)
+    expected = "Saved [id b2]"
+    if suffix is not None:
+        expected += (". Karakeep already had this link: it moved it to the top of the list "
+                     f"and took it out of the archive if it was there{suffix}.")
+    assert run(tools.link_save("https://example.test/b", note=note, title=title)) == expected
+    assert len(SEEN) == 1
+
+
+def _link_save_routes(upstream, *, bookmark=None, put_status=204, post_status=201, list_name="Recipes"):
+    def reply(request):
+        if (request.method, request.url.path) == ("GET", "/api/v1/lists"):
+            return httpx.Response(200, json={"lists": [
+                {"id": "l1", "name": list_name, "type": "manual", "parentId": None},
+                {"id": "l2", "name": "Quick", "type": "manual", "parentId": "l1"},
+                {"id": "l3", "name": "Quick", "type": "manual", "parentId": None},
+                {"id": "l4", "name": "Unread", "type": "smart", "parentId": None},
+            ]})
+        if (request.method, request.url.path) == ("POST", "/api/v1/bookmarks"):
+            assert json.loads(request.content) == {"type": "link", "url": "https://example.test/b", "note": "later", "title": "Bread"}
+            return httpx.Response(post_status, json={"id": "b2"} if bookmark is None else bookmark)
+        assert (request.method, request.url.path) == ("PUT", "/api/v1/lists/l1/bookmarks/b2")
+        assert not request.content
+        return httpx.Response(204) if put_status == 204 else httpx.Response(put_status, text="List unavailable")
+
+    upstream(reply)
+
+
+@pytest.mark.parametrize("wanted", ["l1", "rEcIpEs"])
+def test_link_save_in_list(upstream, wanted):
+    _link_save_routes(upstream)
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list=wanted)) == "Saved [id b2] in list 'Recipes'"
+    assert [(r.method, r.url.path) for r in SEEN] == [
+        ("GET", "/api/v1/lists"), ("POST", "/api/v1/bookmarks"), ("PUT", "/api/v1/lists/l1/bookmarks/b2"),
+    ]
+
+
+def test_link_save_strips_surrounding_whitespace_from_list_name(upstream):
+    _link_save_routes(upstream, list_name="To watch")
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list="  To watch  ")) == (
+        "Saved [id b2] in list 'To watch'"
+    )
+    assert [(r.method, r.url.path) for r in SEEN] == [
+        ("GET", "/api/v1/lists"), ("POST", "/api/v1/bookmarks"), ("PUT", "/api/v1/lists/l1/bookmarks/b2"),
+    ]
+
+
+@pytest.mark.parametrize(("wanted", "message"), [
+    ("Missing", "no list 'Missing'. Lists: 'Recipes', 'Quick', 'Quick', 'Unread'"),
+    ("Quick", "list 'Quick' is ambiguous. Matches: 'Quick' (id l2), 'Quick' (id l3)"),
+    ("Unread", "list 'Unread' is a smart list and cannot hold bookmarks"),
+])
+def test_link_save_refuses_invalid_list_before_post(upstream, wanted, message):
+    _link_save_routes(upstream)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.link_save("https://example.test/b", "later", title="Bread", list=wanted))
+    assert str(error.value) == message
+    assert [(r.method, r.url.path) for r in SEEN] == [("GET", "/api/v1/lists")]
+
+
+@pytest.mark.parametrize("bookmark", [{}, {"id": ""}, {"id": None}])
+def test_link_save_does_not_file_bookmark_without_id(upstream, bookmark):
+    _link_save_routes(upstream, bookmark=bookmark)
+    with pytest.raises(core.ToolError, match="did not return a bookmark id"):
+        run(tools.link_save("https://example.test/b", "later", title="Bread", list="Recipes"))
+    assert [(r.method, r.url.path) for r in SEEN] == [("GET", "/api/v1/lists"), ("POST", "/api/v1/bookmarks")]
+
+
+def test_link_save_reports_failed_list_step(upstream):
+    _link_save_routes(upstream, put_status=500)
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list="Recipes")) == (
+        "Saved [id b2], but adding it to list 'Recipes' failed (HTTP 500 List unavailable). "
+        'The link is saved: repeat only the list step with api_call("links", "PUT", "/lists/l1/bookmarks/b2").'
+    )
+    assert [r.method for r in SEEN] == ["GET", "POST", "PUT"]
+
+
+@pytest.mark.parametrize(("put_status", "result"), [
+    (204, "Saved [id b2] in list 'Recipes'."),
+    (500, "Saved [id b2], but adding it to list 'Recipes' failed (HTTP 500 List unavailable). "
+          'The link is saved: repeat only the list step with api_call("links", "PUT", "/lists/l1/bookmarks/b2").'),
+])
+def test_link_save_reports_existing_bookmark_with_list(upstream, put_status, result):
+    _link_save_routes(upstream, bookmark={"id": "b2", "alreadyExists": True}, post_status=200, put_status=put_status)
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list="Recipes")) == (
+        result + " Karakeep already had this link: it moved it to the top of the list and took it out of the archive "
+        "if it was there, and replaced its title and note."
+    )
+    assert [r.method for r in SEEN] == ["GET", "POST", "PUT"]
 
 
 def test_links_photos_documents(pretend_lab):

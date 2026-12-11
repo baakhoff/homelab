@@ -480,9 +480,127 @@ async def notes_read(id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 
     return f"Link: {link}\n{text}" if link else text
 
 
+def _notes_text_file(name: str) -> str:
+    try:
+        path = core.work_path(name, must_exist=True)
+        with path.open("rb") as src:
+            raw = src.read(core.MAX_TEXT_BYTES + 1)
+    except OSError:
+        raise ToolError("could not read the workspace text file") from None
+    if len(raw) > core.MAX_TEXT_BYTES:
+        raise ToolError(f"the workspace text file is larger than {core.MAX_TEXT_BYTES >> 20} MiB")
+    if b"\x00" in raw:
+        raise ToolError("the workspace text file contains a NUL byte")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ToolError("the workspace text file is not valid UTF-8") from None
+    if not text.strip():
+        raise ToolError("the workspace text file is empty or only whitespace")
+    return text
+
+
+async def _replace_note_passage(id: str, find: str, text: str) -> str:
+    incomplete = "could not read a complete, valid page from Outline; nothing was written"
+    try:
+        svc = services.get("notes")
+        reply = await services.call(svc, "POST", "/documents.info", json_body={"id": id})
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError(incomplete) from None
+    if not reply.ok:
+        raise ToolError(f"could not read the page from Outline (HTTP {reply.status}); nothing was written")
+    try:
+        raw = reply.text or ""
+        # The HTTP reader can stop at its size limit or replace undecodable bytes.
+        if "\ufffd" in raw or len(raw.encode()) > core.MAX_TEXT_BYTES:
+            raise ToolError(incomplete)
+        snapshot = reply.json()
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError(incomplete) from None
+    doc = snapshot.get("data") if isinstance(snapshot, dict) else None
+    before = doc.get("text") if isinstance(doc, dict) else None
+    revision = doc.get("revision") if isinstance(doc, dict) else None
+    if not isinstance(before, str) or type(revision) is not int or revision < 0:
+        raise ToolError("could not read the page text and revision from Outline; nothing was written")
+
+    start = before.find(find)
+    if start == -1:
+        raise ToolError("the passage was not found; nothing changed. The stored Markdown can differ from what you "
+                        "typed (escaped characters, list markers or line breaks); read the page again and copy the passage from it.")
+    count, position = 1, before.find(find, start + 1)
+    while position != -1:
+        count += 1
+        position = before.find(find, position + 1)  # include overlapping matches
+    if count > 1:
+        raise ToolError(f"the passage occurs {count} times; nothing changed. Include more surrounding text until it occurs once.")
+    after = before[:start] + text + before[start + len(find):]
+    try:
+        reply = await services.call(svc, "POST", "/documents.update", json_body={
+            "id": id, "text": after, "lastRevision": revision, "editMode": "replace",
+        })
+    except UnicodeEncodeError:
+        raise ToolError("could not encode the edited page as UTF-8; nothing was written") from None
+    except ToolError:
+        raise ToolError("Outline did not confirm the passage edit; read the page again before repeating it") from None
+    if reply.status == 409:
+        try:
+            error = reply.json()
+        except (ToolError, ValueError, RecursionError):
+            error = None
+        if isinstance(error, dict) and error.get("error") == "document_conflict":
+            raise ToolError("the page was changed by someone while it was being edited; nothing was written. "
+                            "Please read the page again and repeat the edit.")
+    if reply.ok:
+        try:
+            answer = reply.json()
+            doc = answer["data"]
+            title, doc_id = doc["title"], doc["id"]
+            if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id:
+                raise ValueError("missing title or id")
+        except (ToolError, ValueError, KeyError, TypeError, RecursionError):
+            raise ToolError("Outline did not confirm the edited document; read the page again before repeating the edit") from None
+        return f"Updated {title!r} [id {doc_id}]: replaced one passage ({len(before)} -> {len(after)} characters)"
+    if reply.status in {400, 401, 403, 404, 409, 422, 429}:
+        message = f"Outline refused the passage edit (HTTP {reply.status}); nothing was written"
+        if reply.status == 400:
+            message += f". The edited page would be {len(after)} characters long; Outline limits the length of a page."
+        raise ToolError(message)
+    raise ToolError(f"Outline answered HTTP {reply.status} and did not confirm the passage edit; "
+                    "read the page again before repeating it")
+
+
 @tool
-async def notes_write(title: str = "", text: str = "", id: str = "", collection: str = "", append: bool = False) -> str:
-    """Create a wiki document, or change one. With `id`: update that document (append=True adds `text` at the end instead of replacing). Without `id`: create a new one in `collection` (a collection's name or id; lists them if left empty)."""
+async def notes_write(
+    title: str = "", text: str = "", id: str = "", collection: str = "", append: bool = False,
+    text_file: str = "", find: str | None = None,
+) -> str:
+    """Create a wiki document with `title` and a `collection` name or id (omit it to list collections).
+
+    With `id`, update the title or replace the text you supply.
+    Set `append=True` to add text to the end of that document instead; it keeps the rest of the page.
+    Set `find` with `id` to replace one exact passage with the supplied text, put in exactly as given
+    (a file's last newline included).
+    `find` refuses when the passage is missing or occurs more than once, and when someone saves the
+    page between the tool's read and write.
+    Recent text typed in the browser editor may not be saved yet, so that check cannot see unsaved edits.
+    Replacing text, with or without `find`, makes Outline rebuild the whole page from Markdown:
+    comment anchors, highlight colours, merged table cells and column widths anywhere on the page are lost.
+    Use `text_file` instead of `text` to read UTF-8 text from a workspace file.
+    """
+    if find == "":
+        raise ToolError("find is empty; nothing changed. Leave find out to replace the whole page.")
+    if text_file:
+        if text:
+            raise ToolError("give text or text_file, not both")
+        text = _notes_text_file(text_file)
+    if find is not None:
+        if not id:
+            raise ToolError("find needs a document id")
+        if append or title or collection:
+            raise ToolError("find cannot be combined with append, title or collection")
+        if not text.strip():
+            raise ToolError("find needs replacement text; to delete a passage, put a neighbouring line into find and repeat it in text")
+        return await _replace_note_passage(id, find, text)
     if id:
         body: dict[str, Any] = {"id": id}
         if title:
@@ -510,31 +628,112 @@ async def notes_write(title: str = "", text: str = "", id: str = "", collection:
 _NO_DATE = "0001-01-01"
 
 
-def _task_line(task: dict[str, Any]) -> str:
+def _vikunja_total_pages(reply: core.Reply) -> int | None:
+    try:
+        total = int(reply.headers.get("x-pagination-total-pages", ""))
+    except ValueError:
+        return None
+    return total if total >= 0 else None
+
+
+async def _task_projects(svc: services.Service) -> list[dict[str, Any]]:
+    projects: dict[int, dict[str, Any]] = {}
+    for page in range(1, 11):
+        reply = await services.call(svc, "GET", "/projects", params={"per_page": 200, "page": page})
+        if not reply.ok:
+            raise ToolError(f"Vikunja answered HTTP {reply.status}: {(reply.text or '')[:300]}")
+        batch = reply.json() or []
+        if not isinstance(batch, list) or any(
+            not isinstance(p, dict) or type(p.get("id")) is not int or not isinstance(p.get("title"), str)
+            for p in batch
+        ):
+            raise ToolError("Vikunja did not return a list of projects with ids and titles")
+        projects.update((p["id"], p) for p in batch)
+        total = _vikunja_total_pages(reply)
+        if not batch or (total is not None and page >= total):
+            break
+    return list(projects.values())
+
+
+def _task_line(task: dict[str, Any], project_name: str = "") -> str:
     due = str(task.get("due_date") or "")
     parts = [f"#{task.get('id')}", "[done]" if task.get("done") else "[open]", str(task.get("title"))]
     if due and not due.startswith(_NO_DATE):
         parts.append(f"due {due[:16].replace('T', ' ')}")
-    parts.append(f"(project {task.get('project_id')})")
+    project = f"project {task.get('project_id')}"
+    parts.append(f"({project_name}, {project})" if project_name else f"({project})")
     return " ".join(parts)
 
 
 @tool
-async def tasks_list(search: str = "", include_done: bool = False, limit: int = 50) -> str:
-    """List tasks from the to-do app (Vikunja), open ones by default, soonest due first."""
-    params: dict[str, Any] = {"per_page": max(1, min(int(limit), 200)), "sort_by": "due_date", "order_by": "asc"}
+async def tasks_list(search: str = "", include_done: bool = False, limit: int = 50, project: str = "") -> str:
+    """List tasks from the to-do app (Vikunja), open ones by default, soonest due first.
+
+    Use `project` to list one project by name or id.
+    A notice says when more tasks exist or the request cap prevents checking for more.
+    """
+    limit = max(1, min(int(limit), 200))
+    params: dict[str, Any] = {"per_page": limit, "sort_by": "due_date", "order_by": "asc"}
     if search:
         params["s"] = search
-    if not include_done:
-        params["filter"] = "done = false"
     svc = services.get("tasks")
-    reply = await services.call(svc, "GET", "/tasks", params=params)
-    if reply.status == 404:  # older servers
-        reply = await services.call(svc, "GET", "/tasks/all", params=params)
-    if not reply.ok:
-        raise ToolError(f"Vikunja answered HTTP {reply.status}: {(reply.text or '')[:300]}")
-    tasks = reply.json() or []
-    return "\n".join(_task_line(t) for t in tasks) if tasks else "No tasks."
+    filters = [] if include_done else ["done = false"]
+    projects = None
+    if project:
+        projects = await _task_projects(svc)
+        wanted = project.strip().lower()
+        matches = [p for p in projects if wanted and wanted in (str(p["id"]), p["title"].lower())]
+        if not matches:
+            raise ToolError(f"no project {project!r}. Projects: {', '.join(repr(p['title']) for p in projects)}")
+        if len(matches) > 1:
+            options = ", ".join(f"{p['title']!r} (id {p['id']})" for p in matches)
+            raise ToolError(f"project {project!r} is ambiguous. Matches: {options}")
+        filters.append(f"project = {matches[0]['id']}")
+    if filters:
+        params["filter"] = " && ".join(filters)
+
+    path, page = "/tasks", 1
+    tasks: dict[int, dict[str, Any]] = {}
+    more = capped = False
+    for _ in range(8):
+        reply = await services.call(svc, "GET", path, params={**params, "page": page})
+        if reply.status == 404 and path == "/tasks" and page == 1:
+            path = "/tasks/all"  # older servers; retry this page within the request cap
+            continue
+        if not reply.ok:
+            raise ToolError(f"Vikunja answered HTTP {reply.status}: {(reply.text or '')[:300]}")
+        batch = reply.json()
+        if not isinstance(batch, list) or any(
+            not isinstance(task, dict) or type(task.get("id")) is not int for task in batch
+        ):
+            raise ToolError("Vikunja did not return a list of tasks with ids")
+        for task in batch:
+            tasks.setdefault(task["id"], task)
+        more = len(tasks) > limit
+        total = _vikunja_total_pages(reply)
+        # At the exact limit, check for another unique task, not just another row.
+        if more or not batch or (total is not None and page >= total):
+            break
+        page += 1
+    else:
+        more = total is not None
+        capped = not more
+
+    if not tasks:
+        return "No tasks."
+    if projects is None:
+        try:
+            projects = await _task_projects(svc)
+        except ToolError:
+            projects = []
+    names = {p["id"]: p["title"] for p in projects}
+    shown = list(tasks.values())[:limit]
+    lines = [_task_line(t, names.get(t.get("project_id"), "")) for t in shown]
+    if more:
+        lines.append(f"[more tasks exist than the {len(shown)} shown: raise limit (at most 200), or narrow with search or project]")
+    elif capped:
+        lines.append("[stopped after 8 task requests: narrow with search or project to check for more tasks]")
+    return "\n".join(lines)
 
 
 @tool
@@ -628,14 +827,75 @@ async def links_search(query: str, limit: int = 10) -> str:
     return "\n".join(lines) if lines else "No saved links match."
 
 
+async def _bookmark_list(wanted: str) -> tuple[str, str]:
+    data = await ask("links", "GET", "/lists")
+    rows = data.get("lists") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict)
+        or not isinstance(row.get("id"), str)
+        or not isinstance(row.get("name"), str)
+        for row in rows
+    ):
+        raise ToolError("Karakeep did not return lists with ids and names")
+    wanted = wanted.strip()
+    matches = [row for row in rows if row["id"] == wanted] or [
+        row for row in rows if row["name"].casefold() == wanted.casefold()
+    ]
+    if not matches:
+        raise ToolError(f"no list {wanted!r}. Lists: {', '.join(repr(row['name']) for row in rows)}")
+    if len(matches) > 1:
+        options = ", ".join(f"{row['name']!r} (id {row['id']})" for row in matches)
+        raise ToolError(f"list {wanted!r} is ambiguous. Matches: {options}")
+    row = matches[0]
+    if row.get("type") == "smart":
+        raise ToolError(f"list {row['name']!r} is a smart list and cannot hold bookmarks")
+    if row.get("type") != "manual" or not re.fullmatch(r"[a-zA-Z0-9_-]+", row["id"]):
+        raise ToolError("Karakeep did not return a usable manual list")
+    return row["id"], row["name"]
+
+
 @tool
-async def link_save(url: str, note: str = "") -> str:
-    """Save a link to the read-later app (Karakeep), optionally with a note."""
+async def link_save(url: str, note: str = "", title: str = "", list: str = "") -> str:
+    """Save a link to the read-later app (Karakeep), optionally with a note.
+
+    `title` sets the bookmark's title; `list` files the link by manual list name or id.
+    Saving a URL that is already saved moves it to the top of the list, takes it out of the archive
+    and replaces its title or note when you give one; the answer says when that happened.
+    """
+    target = await _bookmark_list(list) if list else None
     body: dict[str, Any] = {"type": "link", "url": url}
     if note:
         body["note"] = note
+    if title:
+        body["title"] = title
     mark = await ask("links", "POST", "/bookmarks", json_body=body)
-    return f"Saved [id {mark.get('id')}]"
+    id = mark.get("id") if isinstance(mark, dict) else None
+    if not isinstance(id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", id):
+        raise ToolError("Karakeep did not return a bookmark id that can be used")
+    saved = f"Saved [id {id}]"
+    resaved = ""
+    if mark.get("alreadyExists") is True:
+        resaved = ("Karakeep already had this link: it moved it to the top of the list "
+                   "and took it out of the archive if it was there")
+        fields = [field for field in ("title", "note") if field in body]
+        if fields:
+            resaved += ", and replaced its " + " and ".join(fields)
+        resaved += "."
+    suffix = f". {resaved}" if resaved else ""
+    if target is None:
+        return saved + suffix
+    list_id, name = target
+    path = f"/lists/{list_id}/bookmarks/{id}"
+    try:
+        reply = await services.call(services.get("links"), "PUT", path)
+        if reply.ok:
+            return f"{saved} in list {name!r}{suffix}"
+        failure = f"HTTP {reply.status} {_one_line(reply.text)}".rstrip()
+    except ToolError as exc:
+        failure = _one_line(exc)
+    return (f"{saved}, but adding it to list {name!r} failed ({failure}). "
+            f'The link is saved: repeat only the list step with api_call("links", "PUT", "{path}").'
+            + (f" {resaved}" if resaved else ""))
 
 
 # --- photos (Immich) --------------------------------------------------------------

@@ -19,5 +19,5 @@ task_delete tools take a list of ids in one call.
 - PUT /tasks/{id}/assignees {"user_id": 1}
 - GET /projects/{id}/views/{view}/buckets      the kanban columns
 
-Filters look like: done = false && due_date < now+7d && priority >= 3
+Filters look like: done = false && project = 3 && due_date < now+7d && priority >= 3
 A due date of 0001-01-01 means "none".
