@@ -281,14 +281,13 @@ container.
 The server takes new chats when it is up again: the entrypoint starts a plain
 `claude remote-control`, a multi-session server (`Capacity: n/32` in the log).
 
-The chat that was open may come back by itself, and it may not. When the
-entrypoint last started the server this way, on 2026-11-29 and 2026-11-30,
-eight of eleven starts logged `Attached` 1.2 to 2.2 seconds after
-`Capacity: 0/32`. One other log begins at `Capacity: 1/32`, and the two starts
-on slot-2 attached nothing at the start. On slot-3 the attached session was
-the same one before and after its pod was replaced. That is all that was seen:
-which chats come back, and for how long after the server stopped, was not
-tested.
+The chat that was open may come back by itself, and it may not. Eleven starts
+by the plain entrypoint were logged on 2026-11-29 and 2026-11-30: eight logged
+`Attached` 1.2 to 2.2 seconds after `Capacity: 0/32`, one log begins at
+`Capacity: 1/32`, and the two starts on slot-2 attached nothing at the start.
+On slot-3 the attached session was the same one before and after its pod was
+replaced. That is all that was seen: which chats come back, and for how long
+after the server stopped, was not tested.
 
 A chat that does not come back (the app says the computer is no longer
 connected) keeps its transcript on the volume. Reopening it from the app was
@@ -328,10 +327,11 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
   `Connected` alone does not show that a slot takes new chats. This came from
   an entrypoint that tried `claude remote-control --continue` first, and
   deleting the pod reproduces it for as long as the pod's image has that
-  entrypoint. If the pod runs an image from before the fix, replace it as in
-  [Restart a pod](#restart-a-pod): that ends what the one chat is running, so
-  let it finish first. If it runs the current image, the cause is something
-  else: look before restarting.
+  entrypoint. First check that the image workflow's last run on `main`
+  succeeded, so that the tag holds the fixed entrypoint. If the pod still runs
+  an older image, let the one chat finish what it is running, then delete only
+  that pod, as in [Restart a pod](#restart-a-pod). If it already runs the
+  current image, the cause is something else: look before restarting.
 - **`Connected · <name>` and `Last State: Terminated, Reason: OOMKilled`.** The
   server is fine now, but the container was killed for memory and the restart
   count says how often. The kernel kills the whole container, so one build
