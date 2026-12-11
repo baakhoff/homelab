@@ -242,30 +242,28 @@ does no harm.
    (uploads are refused otherwise) and edit rights on any model a revision
    is added to. With no `lab-mcp` key yet, make one as in
    [lab-mcp's setup](../lab-mcp/README.md#setup), with these scopes.
-2. **The switch**, in a pull request that changes nothing but the Secret.
+2. **The switch**, in a pull request of its own, in one commit: the
+   Secret, and the `lab-mcp/secret` annotation in
+   `clusters/lab/lab-mcp/deployment.yaml` raised by one, so that when Flux
+   applies it the pod restarts and reads the Secret
+   ([lab-mcp's README](../lab-mcp/README.md#adding-or-changing-a-key)).
    On the workstation, from the repo root:
 
    ```bash
    sops set clusters/lab/lab-mcp/secret.sops.yaml '["data"]["MANYFOLD_SAVE_ENABLED"]' "\"$(printf %s true | base64 | tr -d '\n')\""
    ```
 
-   Once Flux has applied it, restart lab-mcp so it reads the Secret:
-
-   ```bash
-   kubectl -n lab-mcp delete pod -l app.kubernetes.io/name=lab-mcp
-   ```
-
 3. **Check**, by asking the agent:
    - `models_search()` lists the library. "Manyfold refused the sign-in
      for scope 'read' … invalid_scope" means the key may not use `read`:
-     go back to step 1. The API answers `invalid_scope` today; whether
-     step 1 cures it shows only here.
+     go back to step 1.
    - `models_save` of a small Sculta design, with a name like
      `lab-mcp check`: the answer starts "Saved revision", lists three
      files as `verified` with their sha256, and links the new model.
      "switched off on this server" means the switch is not read yet
-     (step 2). Delete the check model in the web app if it is not wanted;
-     lab-mcp cannot delete.
+     (step 2: is the annotation raised, and has Flux applied it?). Delete
+     the check model in the web app if it is not wanted; lab-mcp cannot
+     delete.
    - `api_call("models", "POST", "/models")` answers "models is read
      only: GET requests only".
 
@@ -276,8 +274,8 @@ does no harm.
   sign-in, before writing anything. A token issued before stays valid until
   it runs out, at most two hours, but lab-mcp drops its save token after
   each save.
-- Set the switch to anything but `true`, in a pull request of its own, and
-  restart lab-mcp as above:
+- Set the switch to anything but `true`, in a pull request of its own that
+  raises the `lab-mcp/secret` annotation too, as in step 2:
 
   ```bash
   sops set clusters/lab/lab-mcp/secret.sops.yaml '["data"]["MANYFOLD_SAVE_ENABLED"]' "\"$(printf %s false | base64 | tr -d '\n')\""
@@ -291,9 +289,11 @@ client credentials; two-hour tokens), the tus upload at `/upload`
 `application/vnd.manyfold.v0+json` bodies, files being added by background
 jobs, the JSON-LD answers, display names against file names, the raw file
 route, and paging. lab-mcp's tests run all of it against a stand-in server
-on the test machine, with made-up data. Not checked against this server:
-the `invalid_scope` it answers today, and whether step 1 cures it; how
-long its background jobs take (a save waits up to two minutes, then
+on the test machine, with made-up data; on pull requests, CI also runs a
+save and its read-back against that stand-in with the real Sculta worker
+making the 3MF and the preview (`images/lab-mcp/README.md`, "Testing").
+Not checked against the lab's own server: signing in with these scopes;
+how long its background jobs take (a save waits up to two minutes, then
 reports the files still missing as pending); its page size; whether it
 gives a new model's address as a path or a full URL (both are handled);
 the exact labels in its settings. A save that fails after uploading leaves

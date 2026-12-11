@@ -74,7 +74,11 @@ container runtime on the Mac. The binary is checked in CI.
 `.github/workflows/sculta-image.yml`. On a pull request it builds the image
 and tests it: the files above are in it and a shell is not; the tests above
 pass; and the real worker, started with no network, a read-only root, no
-capabilities and two workers, passes `worker_checks.py` over HTTP. On a
+capabilities and two workers, passes `worker_checks.py` over HTTP. Then
+lab-mcp's image, with pytest added while there is still a network, runs
+lab-mcp's real-worker tests from inside the worker's network namespace
+(`images/lab-mcp/README.md`, "Testing"). Pull requests also run the
+workflow when lab-mcp's code changes. On a
 push to `main` that changes what goes into the image (the Dockerfile, the
 notices or the workflow), or a manual run, it then pushes that same tested
 image, not a rebuild, to

@@ -158,7 +158,8 @@ An upgrade is a pull request that moves the version in three places: the
 Dockerfile's `ARG SCULTA_VERSION` with its three SHA-256 lines
 (`images/sculta/README.md` has how to get them), the tag in
 `deployment.yaml`, and the checks if the wire format changed. CI builds and
-checks the new image on the pull request; the merge publishes it and Flux
+checks the new image on the pull request, and runs lab-mcp's Sculta tests
+against it; the merge publishes it and Flux
 rolls the pod to it.
 
 Rolling back is a pull request that sets `deployment.yaml`'s tag back. Every
