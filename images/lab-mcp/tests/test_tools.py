@@ -155,6 +155,25 @@ def lab(request: httpx.Request) -> httpx.Response:
         if "system.columns" in sql:
             assert "database = 'ods' AND table = 'vikunja_tasks'" in sql
             return httpx.Response(200, json={"meta": [], "data": [["id", "UInt64", "the task"]]})
+        if sql == "SELECT test_values":
+            return httpx.Response(200, json={
+                "meta": [{"name": name, "type": kind} for name, kind in (
+                    ("u8", "UInt8"), ("i64", "Int64"), ("f64", "Float64"), ("f32", "Float32"),
+                    ("off", "Bool"), ("on", "Bool"), ("missing", "Nullable(UInt8)"),
+                    ("obj", "JSON"), ("arr", "Array(Bool)"),
+                )],
+                "data": [[0, 0, 0.0, -0.0, False, True, None, {"ok": False}, [True, False]]],
+            })
+        if sql == "SELECT cell_lengths":
+            return httpx.Response(200, json={"meta": [{"name": "s"}], "data": [
+                ["a" * 299], ["b" * 300], ["c" * 301], ["d" * 301 + "…"], ["e" * 299 + "…"],
+            ]})
+        if sql == "SELECT real_ellipsis":
+            return httpx.Response(200, json={"meta": [{"name": "s"}], "data": [["a" * 299 + "…"]]})
+        if sql == "SELECT wide_rows":
+            return httpx.Response(200, json={"meta": [{"name": "s"}], "data": [
+                [f"{i:03d} " + "x" * 296] for i in range(100)
+            ]})
         if "boom" in sql:
             return httpx.Response(403, text="Code: 164. DB::Exception: Cannot execute query in readonly mode")
         return httpx.Response(200, json={"meta": [{"name": "n"}], "data": [[1], [2], [3]], "rows": 3})
@@ -279,6 +298,27 @@ def test_warehouse():
         run(tools.warehouse_query("boom"))
     with pytest.raises(core.ToolError):
         run(tools.warehouse_columns("ods.x'; DROP"))
+
+
+def test_warehouse_scalar_and_json_cells():
+    header, row = run(tools.warehouse_query("SELECT test_values")).splitlines()
+    assert header.split("\t") == ["u8", "i64", "f64", "f32", "off", "on", "missing", "obj", "arr"]
+    assert row.split("\t") == ["0", "0", "0.0", "-0.0", "false", "true", "", '{"ok": false}', "[true, false]"]
+
+
+def test_warehouse_cell_length_notice():
+    assert run(tools.warehouse_query("SELECT cell_lengths")).splitlines() == [
+        "s", "a" * 299, "b" * 300, "c" * 299 + "…", "d" * 299 + "…", "e" * 299 + "…",
+        "[2 cells cut at 300 characters, marked …; select a substring or a narrower column to read one whole]",
+    ]
+    assert run(tools.warehouse_query("SELECT real_ellipsis")) == "s\n" + "a" * 299 + "…"
+
+
+def test_warehouse_output_cut_at_row_boundary():
+    assert run(tools.warehouse_query("SELECT wide_rows")).splitlines() == [
+        "s", *(f"{i:03d} " + "x" * 296 for i in range(99)),
+        "[output cut after 99 of 100 rows at 30000 characters; add LIMIT/OFFSET, fewer columns or aggregate]",
+    ]
 
 
 def test_web(pretend_lab):

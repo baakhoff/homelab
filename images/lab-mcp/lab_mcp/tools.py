@@ -184,9 +184,29 @@ def _table(result: dict[str, Any], max_rows: int) -> str:
     names = [column["name"] for column in result.get("meta", [])]
     rows = result.get("data", [])
     lines = ["\t".join(names)]
-    for row in rows[:max_rows]:
-        lines.append("\t".join(_one_line(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v, 300) for v in row))
-    if len(rows) > max_rows:
+    size, cells_cut = len(lines[0]), 0
+    cell_width, table_width = 300, 30000
+    row_notice = ""
+    for shown, row in enumerate(rows[:max_rows]):
+        cells = [
+            json.dumps(v, ensure_ascii=False) if isinstance(v, (bool, dict, list))
+            else "" if v is None else " ".join(str(v).split())
+            for v in row
+        ]
+        line = "\t".join(v if len(v) <= cell_width else v[:cell_width - 1] + "…" for v in cells)
+        if size + 1 + len(line) > table_width:
+            row_notice = (f"[output cut after {shown} of {len(rows)} rows at {table_width} characters; "
+                          "add LIMIT/OFFSET, fewer columns or aggregate]")
+            break
+        lines.append(line)
+        size += 1 + len(line)
+        cells_cut += sum(len(v) > cell_width for v in cells)
+    if cells_cut:
+        lines.append(f"[{cells_cut} cells cut at {cell_width} characters, marked …; "
+                     "select a substring or a narrower column to read one whole]")
+    if row_notice:
+        lines.append(row_notice)
+    elif len(rows) > max_rows:
         lines.append(f"[{len(rows) - max_rows} more rows not shown; add LIMIT/OFFSET or aggregate]")
     return "\n".join(lines)
 
@@ -221,9 +241,9 @@ async def warehouse_columns(table: str) -> str:
 
 @tool
 async def warehouse_query(sql: str, max_rows: int = 100) -> str:
-    """Run one read-only SQL query (ClickHouse dialect) on the data warehouse and get the rows as tab-separated text. Check warehouse_tables and warehouse_columns first; always use LIMIT or aggregate."""
+    """Run one read-only SQL query (ClickHouse dialect) on the data warehouse and get the rows as tab-separated text. Check warehouse_tables and warehouse_columns first; always use LIMIT or aggregate. Long cells are cut at 300 characters."""
     result = await _clickhouse(sql.strip().rstrip(";"))
-    return clip(_table(result, max(1, min(int(max_rows), 1000))), 30000)
+    return _table(result, max(1, min(int(max_rows), 1000)))
 
 
 # --- the internet ---------------------------------------------------------------
