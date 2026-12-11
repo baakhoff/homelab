@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import hmac
+import logging
 import os
 import time
 from typing import Any
@@ -109,6 +110,11 @@ def build_app() -> Any:
     core.WORK.mkdir(parents=True, exist_ok=True)
 
     server = MCPServer("lab", instructions=INSTRUCTIONS)
+    # MCPServer turns on INFO logging for every logger. Two of them would copy callers' data into the pod log:
+    # httpx writes each request's URL (search words, file names made from a model's name), and the SDK
+    # repeats a failed tool's message (Sculta's errors quote the code). The line _logged writes is the record.
+    for name in ("httpx", "mcp.server.mcpserver.server"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     for fn in tools.TOOLS:
         server.tool(structured_output=False)(_logged(fn))
 
