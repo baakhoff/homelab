@@ -232,6 +232,10 @@ def lab(request: httpx.Request) -> httpx.Response:
                          "<meta content='A description' name='description'></head>"
                          "<body><header>Banner</header><nav>Menu</nav><aside>Sidebar</aside>"
                          "<div id='app'>Please wait</div><footer>Footer</footer></body></html>"),
+            "/preview-no-body": ("<html><head><title>Page</title>"
+                                 "<meta property='og:description' content='One &amp; only'>"
+                                 "<meta name='description' content='One &#38; only'>"
+                                 "</head><body></body></html>"),
             "/short-article": ("<html><head><title>Local news</title><meta property='og:title' content='Preview'></head>"
                                "<body><article><p>The council opened the new bridge today after several years of repairs. "
                                "Pedestrians can now cross it safely.</p></article></body></html>"),
@@ -512,6 +516,13 @@ def test_web_read_flags_fallback_and_shows_its_preview(monkeypatch):
         "Link preview, from the page's own tags (may be cut short):\nNews & views\nAn excerpt\nA description"
     )
     assert [request.url.path for request in SEEN] == ["/preview"]
+
+
+def test_web_read_preview_deduplicates_and_follows_title_with_one_blank_line():
+    assert run(tools.web_read("https://news.example/preview-no-body")) == (
+        LITTLE_TEXT + "\n# Page\n\n"
+        "Link preview, from the page's own tags (may be cut short):\nOne & only"
+    )
 
 
 def test_web_read_short_article_is_not_flagged_even_when_paged():

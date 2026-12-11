@@ -350,7 +350,8 @@ class _PageFallback(HTMLParser):
             self.parts.append(data)
 
     def preview_text(self) -> str:
-        return "\n".join(self.preview[key] for key in self._preview_keys if key in self.preview)
+        values = (self.preview[key] for key in self._preview_keys if key in self.preview)
+        return "\n".join(dict.fromkeys(values))
 
 
 @tool
@@ -387,6 +388,7 @@ async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0
                    "or it may have refused the request. What did come back follows.]")
         preview = fallback.preview_text()
         if preview:
+            page = page.rstrip("\r\n")
             page += ("\n\n" if page else "") + "Link preview, from the page's own tags (may be cut short):\n" + preview
         return warning + ("\n" + page if page else "")
     return clip(text, max_chars, start)
