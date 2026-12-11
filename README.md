@@ -69,6 +69,7 @@ accounts, the only login its TV apps know.
 | [Photon](https://github.com/komoot/photon) | Turns Dawarich's coordinates into streets, cities and places, from OpenStreetMap, without sending them out of the lab. |
 | [Immich](https://immich.app) | The family's photos and videos: phones back up to it, with faces, places and search in any language, and the library on the NAS. |
 | [Manyfold](https://manyfold.app) | The 3D models in one library on the NAS, by creator, collection and tag, each in a 3D viewer, and sent on to the slicer. |
+| [Sculta](https://github.com/wrong-nebula/sculta) | 3D parts from a few lines of text, as measurements, pictures and files to print, for the agents' tools; evaluated in a worker with no network. |
 | [Plex](https://www.plex.tv) | Films and series from the NAS to the TVs, phones and browsers, converting on the cluster's Intel graphics what a device cannot play. |
 | [Grafana](https://grafana.com/oss/grafana/) | Dashboards for the cluster's metrics and logs. |
 | [Prometheus](https://prometheus.io) | The metrics store and its alert rules. |
@@ -129,6 +130,8 @@ accounts, the only login its TV apps know.
   Outline for notes and documents ([how](clusters/lab/notes/README.md)), and
   Karakeep keeping saved links with a copy of each page ([how](clusters/lab/karakeep/README.md)), and
   Manyfold for the 3D models ([how](clusters/lab/manyfold/README.md)), and
+  Sculta turning a few lines of text into 3D parts for the agents, with no
+  network at all ([how](clusters/lab/sculta/README.md)), and
   BMM for social media ([how](clusters/lab/bmm/README.md)), and n8n for
   automations between all of it ([how](clusters/lab/n8n/README.md)), and Kafka
   feeding ClickHouse, where every source's raw data is kept for querying
@@ -171,6 +174,7 @@ images/
   paperless-ngx/    # upstream Paperless-ngx plus extra OCR languages, built the same way
   cobalt-web/       # cobalt's web page, which upstream does not publish, built the same way
   airflow/          # Airflow plus Cosmos, the Kafka client and dbt, built the same way
+  sculta/           # Sculta's HTTP worker, upstream's release binary checked over HTTP, published the same way
 pipelines/          # the data warehouse's Airflow DAGs and dbt project, pulled by Airflow
 docs/
   hardware.md       # hardware inventory and specs

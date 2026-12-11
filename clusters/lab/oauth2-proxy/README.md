@@ -13,7 +13,9 @@ Behind it today, for anyone the client admits: Homepage, ConvertX,
 Stirling-PDF, cobalt, SearXNG, IT-Tools, Firefly III, n8n, Mealie, Outline,
 Karakeep (its web app; the API paths its phone app uses are not), Manyfold
 (its web app; the signed file links the slicers fetch are not). Behind it for
-`lab-admins` only: Prometheus and Alertmanager (the admin gate, below).
+`lab-admins` only: Prometheus and Alertmanager (the admin gate, below), and
+Sculta's health and language reference (`/health` and `/spec`, the only paths
+its Ingress routes).
 Firefly is the one host that also takes *who* from the gate, not just yes or
 no: its Ingress asks for `X-Auth-Request-Email`, which this answers with
 because of `OAUTH2_PROXY_SET_XAUTHREQUEST`, and Firefly signs that address in.
