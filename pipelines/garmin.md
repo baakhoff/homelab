@@ -12,12 +12,13 @@ because Garmin gives it out two ways:
 | Model | One row per |
 |---|---|
 | `ods.garmin_daily` | day: steps, distance, calories, floors, intensity minutes, heart rate, stress, Body Battery, SpO2, breathing, the night's sleep and score, HRV, training readiness |
-| `ods.garmin_sleep` | night: start and end, deep, light, REM and awake time, score, breathing, HRV, stress |
+| `ods.garmin_sleep` | night: start and end, deep, light, REM and awake time, score, breathing, HRV, stress, resting heart rate, average heart rate while asleep, awakenings and restless moments. The last three are NULL when the watch did not report them. |
 | `ods.garmin_activities` | activity: type, start, time, distance, calories, heart rate, speed, ascent, steps, training effect, VO2 max, where it started |
 | `ods.garmin_weigh_ins` | weigh-in: weight, BMI, body fat and water, bone and muscle mass, in kilograms |
 | `ods.garmin_fit_sessions` | session of an activity's FIT file, from the export, with the Garmin Connect activity it is |
 | `ods.garmin_fit_records` | second, or few, of an activity's recording: time, position, heart rate, speed, cadence, power, altitude, temperature |
 | `ods.garmin_records` | every other record as it came: the minute-by-minute stress, Body Battery, heart rate and steps, the snapshots, the export's JSON, the FIT files' laps, lengths, sets and HRV (`endpoint` says which) |
+| `ods.garmin_firmware_history` | device and firmware version: first and last seen by the import, and the number of snapshots reporting that version, from the first device snapshot kept in `raw` |
 
 ```sql
 SELECT endpoint, count() FROM ods.garmin_records GROUP BY endpoint ORDER BY endpoint

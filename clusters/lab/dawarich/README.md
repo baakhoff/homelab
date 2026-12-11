@@ -149,7 +149,7 @@ Commit and push. Once Flux has applied it, restart the scheduler, because a
 pod reads its environment only when it starts:
 
 ```bash
-kubectl -n airflow rollout restart deployment/airflow-scheduler
+kubectl -n airflow delete pod -l component=scheduler
 ```
 
 Then trigger `ingest_dawarich` in the Airflow UI, and after it the
