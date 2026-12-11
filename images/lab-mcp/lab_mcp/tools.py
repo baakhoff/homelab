@@ -195,9 +195,14 @@ async def _clickhouse(sql: str) -> dict[str, Any]:
 def _table(result: dict[str, Any], max_rows: int) -> str:
     names = [column["name"] for column in result.get("meta", [])]
     rows = result.get("data", [])
-    lines = ["\t".join(names)]
-    size, cells_cut = len(lines[0]), 0
     cell_width, table_width = 300, 30000
+    header = "\t".join(names)
+    if len(header) > table_width:
+        boundary = header.rfind("\t", 0, table_width + 1)
+        notice = f"[column names cut at {table_width} characters; select fewer columns]"
+        return f"{header[:boundary]}\n{notice}" if boundary > 0 else notice
+    lines = [header]
+    size, cells_cut = len(header), 0
     row_notice = ""
     for shown, row in enumerate(rows[:max_rows]):
         cells = [
@@ -214,7 +219,8 @@ def _table(result: dict[str, Any], max_rows: int) -> str:
         size += 1 + len(line)
         cells_cut += sum(len(v) > cell_width for v in cells)
     if cells_cut:
-        lines.append(f"[{cells_cut} cells cut at {cell_width} characters, marked …; "
+        label = "cell" if cells_cut == 1 else "cells"
+        lines.append(f"[{cells_cut} {label} cut at {cell_width} characters, marked …; "
                      "select a substring or a narrower column to read one whole]")
     if row_notice:
         lines.append(row_notice)

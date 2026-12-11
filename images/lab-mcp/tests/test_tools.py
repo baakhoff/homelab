@@ -395,6 +395,37 @@ def test_warehouse_output_cut_at_row_boundary():
     ]
 
 
+@pytest.mark.parametrize("max_rows", [60, 100])
+def test_warehouse_budget_cut_with_one_cut_cell(max_rows):
+    rows = [["a" * 301, "b" * 300]] + [["c" * 300, "d" * 300]] * 99
+    result = {"meta": [{"name": "a"}, {"name": "b"}], "data": rows}
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))))
+    assert run(tools.warehouse_query("SELECT test_rows", max_rows=max_rows)).splitlines() == [
+        "a\tb", "a" * 299 + "…\t" + "b" * 300, *["c" * 300 + "\t" + "d" * 300] * 48,
+        "[1 cell cut at 300 characters, marked …; select a substring or a narrower column to read one whole]",
+        "[output cut after 49 of 100 rows at 30000 characters; add LIMIT/OFFSET, fewer columns or aggregate]",
+    ]
+
+
+def test_warehouse_first_row_over_budget():
+    names = [f"c{i}" for i in range(100)]
+    result = {"meta": [{"name": name} for name in names], "data": [["a" * 300] * 100]}
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))))
+    assert run(tools.warehouse_query("SELECT test_rows")).splitlines() == [
+        "\t".join(names),
+        "[output cut after 0 of 1 rows at 30000 characters; add LIMIT/OFFSET, fewer columns or aggregate]",
+    ]
+
+
+def test_warehouse_column_names_cut_at_tab_boundary():
+    names = [f"{i:03d}" + "x" * 97 for i in range(400)]
+    result = {"meta": [{"name": name} for name in names], "data": [["hidden"] * 400]}
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))))
+    assert run(tools.warehouse_query("SELECT test_columns")).splitlines() == [
+        "\t".join(names[:297]), "[column names cut at 30000 characters; select fewer columns]",
+    ]
+
+
 def test_web(pretend_lab):
     assert "1. Kubernetes\n   https://kubernetes.io/" in run(tools.web_search("k8s"))
     page = run(tools.web_read("https://news.example/old"))
