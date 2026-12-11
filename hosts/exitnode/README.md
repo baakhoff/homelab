@@ -74,7 +74,7 @@ curl -s localhost:9100/metrics | grep -E '^pihole_dns'
 ```
 
 The `curl` shows three numbers: `pihole_dns_up 1`, `pihole_dns_upstream_up 1`,
-and how many times today dnsmasq ran out of room.
+and how many times dnsmasq ran out of room since Pi-hole last rotated its log.
 
 `dpkg-reconfigure` asks one question: yes. It turns on the daily fetch of
 the package lists as well as the upgrade. `--no-install-recommends` leaves

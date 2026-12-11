@@ -7,6 +7,10 @@
 # select that job, and the OLED's node page lists it, both meant for the
 # three cluster nodes. Only systemd's address filter on the Pi lets this
 # scrape in (hosts/exitnode/prometheus-node-exporter.conf).
+#
+# Every minute, as often as the DNS check runs. At five minutes one failed
+# check - one probe in one minute - was held as the value for five, and the
+# three-minute DNS alerts fired on it (2026-12-03, 10:07).
 apiVersion: monitoring.coreos.com/v1alpha1
 kind: ScrapeConfig
 metadata:
@@ -14,6 +18,6 @@ metadata:
   namespace: monitoring
 spec:
   jobName: exitnode
-  scrapeInterval: 5m
+  scrapeInterval: 1m
   staticConfigs:
     - targets: ["192.168.68.65:9100"]

@@ -37,8 +37,9 @@ case "$(status "probe-$(date +%s).example.com")" in
 NXDOMAIN | NOERROR) upstream=1 ;;
 esac
 
-# Each time dnsmasq turned a query away for want of room. FTL.log starts
-# over each night, which Prometheus reads as a counter reset.
+# Each time dnsmasq turned a query away for want of room, in FTL.log as it
+# stands. Pi-hole's log rotation starts it over, which Prometheus reads as
+# a counter reset.
 full=$(grep -c "Maximum number of concurrent DNS queries reached" /var/log/pihole/FTL.log 2>/dev/null || true)
 
 cat > "$tmp" <<METRICS
