@@ -705,14 +705,63 @@ async def links_search(query: str, limit: int = 10) -> str:
     return "\n".join(lines) if lines else "No saved links match."
 
 
+async def _bookmark_list(wanted: str) -> tuple[str, str]:
+    data = await ask("links", "GET", "/lists")
+    rows = data.get("lists") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict)
+        or not isinstance(row.get("id"), str)
+        or not isinstance(row.get("name"), str)
+        for row in rows
+    ):
+        raise ToolError("Karakeep did not return lists with ids and names")
+    matches = [row for row in rows if row["id"] == wanted] or [
+        row for row in rows if row["name"].casefold() == wanted.casefold()
+    ]
+    if not matches:
+        raise ToolError(f"no list {wanted!r}. Lists: {', '.join(repr(row['name']) for row in rows)}")
+    if len(matches) > 1:
+        options = ", ".join(f"{row['name']!r} (id {row['id']})" for row in matches)
+        raise ToolError(f"list {wanted!r} is ambiguous. Matches: {options}")
+    row = matches[0]
+    if row.get("type") == "smart":
+        raise ToolError(f"list {row['name']!r} is a smart list and cannot hold bookmarks")
+    if row.get("type") != "manual" or not re.fullmatch(r"[a-zA-Z0-9_-]+", row["id"]):
+        raise ToolError("Karakeep did not return a usable manual list")
+    return row["id"], row["name"]
+
+
 @tool
-async def link_save(url: str, note: str = "") -> str:
-    """Save a link to the read-later app (Karakeep), optionally with a note."""
+async def link_save(url: str, note: str = "", title: str = "", list: str = "") -> str:
+    """Save a link to the read-later app (Karakeep), optionally with a note.
+
+    `title` sets the bookmark's title; `list` files the link by manual list name or id.
+    Re-saving an existing URL can change its title, note or archive state.
+    """
+    target = await _bookmark_list(list) if list else None
     body: dict[str, Any] = {"type": "link", "url": url}
     if note:
         body["note"] = note
+    if title:
+        body["title"] = title
     mark = await ask("links", "POST", "/bookmarks", json_body=body)
-    return f"Saved [id {mark.get('id')}]"
+    id = mark.get("id") if isinstance(mark, dict) else None
+    if not isinstance(id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", id):
+        raise ToolError("Karakeep did not return a bookmark id that can be used")
+    saved = f"Saved [id {id}]"
+    if target is None:
+        return saved
+    list_id, name = target
+    path = f"/lists/{list_id}/bookmarks/{id}"
+    try:
+        reply = await services.call(services.get("links"), "PUT", path)
+        if reply.ok:
+            return f"{saved} in list {name!r}"
+        failure = f"HTTP {reply.status} {_one_line(reply.text)}".rstrip()
+    except ToolError as exc:
+        failure = _one_line(exc)
+    return (f"{saved}, but adding it to list {name!r} failed ({failure}). "
+            f'The link is saved: repeat only the list step with api_call("links", "PUT", "{path}").')
 
 
 # --- photos (Immich) --------------------------------------------------------------

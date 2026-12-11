@@ -458,6 +458,82 @@ def test_tasks_list_falls_back_once_and_bounds_requests(upstream):
     assert [r.url.path for r in SEEN] == ["/api/v1/tasks"] + ["/api/v1/tasks/all"] * 7 + ["/api/v1/projects"] * 10
 
 
+def test_link_save_original_request_unchanged():
+    assert run(tools.link_save("https://example.org/b", "later")) == "Saved [id b2]"
+    assert [(r.method, r.url.path, json.loads(r.content)) for r in SEEN] == [
+        ("POST", "/api/v1/bookmarks", {"type": "link", "url": "https://example.org/b", "note": "later"}),
+    ]
+
+
+def test_link_save_title(upstream):
+    def reply(request):
+        assert (request.method, request.url.path) == ("POST", "/api/v1/bookmarks")
+        assert json.loads(request.content) == {"type": "link", "url": "https://example.test/b", "title": "Bread"}
+        return httpx.Response(201, json={"id": "b2"})
+
+    upstream(reply)
+    assert run(tools.link_save("https://example.test/b", title="Bread")) == "Saved [id b2]"
+    assert len(SEEN) == 1
+
+
+def _link_save_routes(upstream, *, bookmark=None, put_status=204):
+    def reply(request):
+        if (request.method, request.url.path) == ("GET", "/api/v1/lists"):
+            return httpx.Response(200, json={"lists": [
+                {"id": "l1", "name": "Recipes", "type": "manual", "parentId": None},
+                {"id": "l2", "name": "Quick", "type": "manual", "parentId": "l1"},
+                {"id": "l3", "name": "Quick", "type": "manual", "parentId": None},
+                {"id": "l4", "name": "Unread", "type": "smart", "parentId": None},
+            ]})
+        if (request.method, request.url.path) == ("POST", "/api/v1/bookmarks"):
+            assert json.loads(request.content) == {"type": "link", "url": "https://example.test/b", "note": "later", "title": "Bread"}
+            return httpx.Response(201, json={"id": "b2"} if bookmark is None else bookmark)
+        assert (request.method, request.url.path) == ("PUT", "/api/v1/lists/l1/bookmarks/b2")
+        assert not request.content
+        return httpx.Response(204) if put_status == 204 else httpx.Response(put_status, text="List unavailable")
+
+    upstream(reply)
+
+
+@pytest.mark.parametrize("wanted", ["l1", "rEcIpEs"])
+def test_link_save_in_list(upstream, wanted):
+    _link_save_routes(upstream)
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list=wanted)) == "Saved [id b2] in list 'Recipes'"
+    assert [(r.method, r.url.path) for r in SEEN] == [
+        ("GET", "/api/v1/lists"), ("POST", "/api/v1/bookmarks"), ("PUT", "/api/v1/lists/l1/bookmarks/b2"),
+    ]
+
+
+@pytest.mark.parametrize(("wanted", "message"), [
+    ("Missing", "no list 'Missing'. Lists: 'Recipes', 'Quick', 'Quick', 'Unread'"),
+    ("Quick", "list 'Quick' is ambiguous. Matches: 'Quick' (id l2), 'Quick' (id l3)"),
+    ("Unread", "list 'Unread' is a smart list and cannot hold bookmarks"),
+])
+def test_link_save_refuses_invalid_list_before_post(upstream, wanted, message):
+    _link_save_routes(upstream)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.link_save("https://example.test/b", "later", title="Bread", list=wanted))
+    assert str(error.value) == message
+    assert [(r.method, r.url.path) for r in SEEN] == [("GET", "/api/v1/lists")]
+
+
+@pytest.mark.parametrize("bookmark", [{}, {"id": ""}, {"id": None}])
+def test_link_save_does_not_file_bookmark_without_id(upstream, bookmark):
+    _link_save_routes(upstream, bookmark=bookmark)
+    with pytest.raises(core.ToolError, match="did not return a bookmark id"):
+        run(tools.link_save("https://example.test/b", "later", title="Bread", list="Recipes"))
+    assert [(r.method, r.url.path) for r in SEEN] == [("GET", "/api/v1/lists"), ("POST", "/api/v1/bookmarks")]
+
+
+def test_link_save_reports_failed_list_step(upstream):
+    _link_save_routes(upstream, put_status=500)
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list="Recipes")) == (
+        "Saved [id b2], but adding it to list 'Recipes' failed (HTTP 500 List unavailable). "
+        'The link is saved: repeat only the list step with api_call("links", "PUT", "/lists/l1/bookmarks/b2").'
+    )
+    assert [r.method for r in SEEN] == ["GET", "POST", "PUT"]
+
+
 def test_links_photos_documents(pretend_lab):
     assert "A guide  [id b1]" in run(tools.links_search("guide")) and "tags: diy" in run(tools.links_search("guide"))
     assert run(tools.link_save("https://example.org/b", "later")) == "Saved [id b2]"
