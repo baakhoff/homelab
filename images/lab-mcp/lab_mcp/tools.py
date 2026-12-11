@@ -328,8 +328,17 @@ class _PageFallback(HTMLParser):
                 self.preview.setdefault(key, value)
 
     def handle_endtag(self, tag: str) -> None:
-        if self._skipped and self._skipped[-1] == tag:
-            self._skipped.pop()
+        for index in range(len(self._skipped) - 1, -1, -1):
+            if self._skipped[index] == tag:
+                del self._skipped[index:]
+                break
+
+    def body_text(self, source: str) -> str:
+        if self._skipped:
+            # Broken markup can hide the rest of the page. Drop only closed
+            # script, style and noscript blocks when the skip stack is unclosed.
+            return _strip_tags(re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", source))
+        return "".join(self.parts).strip()
 
     def handle_data(self, data: str) -> None:
         if not self._skipped:
@@ -363,7 +372,7 @@ async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0
         fallback = _PageFallback()
         fallback.feed(text)
         fallback.close()
-        body = "".join(fallback.parts).strip()
+        body = fallback.body_text(text)
         page = clip(heading + body, max_chars, start)
         if len(body) >= 200 and body != title:
             return page

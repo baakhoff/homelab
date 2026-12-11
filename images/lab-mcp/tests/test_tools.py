@@ -434,6 +434,22 @@ def test_web_read_flags_little_text(path, remaining):
     assert run(tools.web_read(f"https://news.example/{path}")) == LITTLE_TEXT + remaining
 
 
+@pytest.mark.parametrize(("opening", "closing", "prefix"), [
+    ("<head><title>Oops", "", "Oops"),
+    ("<head><title>Page</title><style>", "", "# Page\n\nPage"),
+    ("<body><nav><header>Menu</nav>", "", ""),
+    ("<body><nav>Menu</nav>", "</body>", ""),
+])
+def test_web_read_fallback_keeps_text_with_skipped_blocks(opening, closing, prefix, monkeypatch):
+    import trafilatura
+
+    monkeypatch.setattr(trafilatura, "extract", lambda *args, **kwargs: None)
+    article = "The reader should see this article. " * 7
+    page = f"<html>{opening}<p>{article}</p>{closing}</html>"
+    core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, html=page))))
+    assert run(tools.web_read("https://news.example/article")) == prefix + article.strip()
+
+
 def test_web_read_flags_fallback_and_shows_its_preview(monkeypatch):
     import trafilatura
 
