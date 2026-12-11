@@ -145,8 +145,9 @@ def lab(request: httpx.Request) -> httpx.Response:
         if path == "/models":
             assert request.headers["authorization"] == "Bearer tok" and "manyfold" in request.headers["accept"]
             return httpx.Response(200, json={"totalItems": 0})
-    if host == "kube-prometheus-stack-prometheus" and path == "/api/v1/alerts":
-        return httpx.Response(200, json={"status": "success", "data": {"alerts": []}})
+    if host == "kube-prometheus-stack-prometheus" and path in ("/api/v1/alerts", "/api/v1/query"):
+        key = "alerts" if path.endswith("/alerts") else "result"
+        return httpx.Response(200, json={"status": "success", "data": {key: []}})
     if host == "clickhouse":
         assert request.headers["x-clickhouse-user"] == "labmcp"
         sql = request.content.decode()
@@ -364,6 +365,28 @@ def test_api_call_and_find():
     for bad in [("metrics", "POST", "/admin/tsdb/snapshot"), ("tasks", "GET", "/../admin"), ("tasks", "GET", "http://evil/"), ("nothing", "GET", "/")]:
         with pytest.raises(core.ToolError):
             run(tools.api_call(*bad))
+
+
+@pytest.mark.parametrize(("service", "root", "endpoint"), [
+    ("metrics", "/api/v1", "/query"), ("notes", "/api", "/documents.info"),
+])
+def test_api_call_doubled_root_is_explained_without_retry(service, root, endpoint):
+    status, hint, body = run(tools.api_call(service, "GET", root + endpoint)).splitlines()
+    assert status == "HTTP 404"
+    assert hint == (f"[paths are relative to {service}'s API root, which already ends in {root}: "
+                    f'try {endpoint}. api_find("{service}") lists the endpoints.]')
+    assert json.loads(body)["message"].endswith(root + root + endpoint)
+    assert [request.url.path for request in SEEN] == [root + root + endpoint]
+
+
+def test_api_call_other_replies_unchanged(monkeypatch):
+    assert run(tools.api_call("metrics", "GET", "/query")) == 'HTTP 200\n{"status":"success","data":{"result":[]}}'
+    assert run(tools.api_call("tasks", "GET", "/nope")) == 'HTTP 404\n{"message":"no route GET vikunja/api/v1/nope"}'
+    assert run(tools.api_call("tasks", "GET", "/api/v12/nope")) == (
+        'HTTP 404\n{"message":"no route GET vikunja/api/v1/api/v12/nope"}'
+    )
+    monkeypatch.setenv("TASKS_URL", "http://vikunja.example")
+    assert run(tools.api_call("tasks", "GET", "/api/v1/nope")) == 'HTTP 404\n{"message":"no route GET vikunja/api/v1/nope"}'
 
 
 def test_disabled_service(monkeypatch):

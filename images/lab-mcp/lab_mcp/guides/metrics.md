@@ -1,6 +1,7 @@
 # metrics: Prometheus, the cluster's health (read only)
 
 GET only. Answers are {"status": "success", "data": ...}.
+Paths are relative to `/api/v1`.
 
 ## Endpoints
 - GET /alerts                              alerts that are pending or firing now

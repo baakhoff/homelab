@@ -153,7 +153,17 @@ async def api_call(
         text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
     except ValueError:
         pass
-    return f"HTTP {reply.status}\n{clip(text, max_chars, start)}"
+    hint = ""
+    if reply.status == 404:
+        root = core.httpx.URL(svc.url).path.rstrip("/")
+        endpoint = path.split("?", 1)[0]
+        if root and (endpoint == root or endpoint.startswith(root + "/")):
+            relative = path[len(root):]
+            if not relative.startswith("/"):
+                relative = "/" + relative
+            hint = (f"[paths are relative to {svc.name}'s API root, which already ends in {root}: "
+                    f'try {relative}. api_find("{svc.name}") lists the endpoints.]\n')
+    return f"HTTP {reply.status}\n{hint}{clip(text, max_chars, start)}"
 
 
 # --- the warehouse --------------------------------------------------------------
