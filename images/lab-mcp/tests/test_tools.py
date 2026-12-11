@@ -544,6 +544,19 @@ def test_api_call_doubled_root_is_explained_without_retry(service, root, endpoin
     assert [request.url.path for request in SEEN] == [root + root + endpoint]
 
 
+@pytest.mark.parametrize(("path", "suggestion", "requested", "query"), [
+    ("/api/v1/query?query=up", "/query?query=up", "/api/v1/api/v1/query", {"query": "up"}),
+    ("/api/v1", "/", "/api/v1/api/v1", {}),
+])
+def test_api_call_hint_preserves_query_or_suggests_root(path, suggestion, requested, query):
+    status, hint, body = run(tools.api_call("metrics", "GET", path)).splitlines()
+    assert status == "HTTP 404"
+    assert hint == ("[paths are relative to metrics's API root, which already ends in /api/v1: "
+                    f'try {suggestion}. api_find("metrics") lists the endpoints.]')
+    assert json.loads(body)["message"].endswith(requested)
+    assert [(request.url.path, dict(request.url.params)) for request in SEEN] == [(requested, query)]
+
+
 def test_api_call_other_replies_unchanged(monkeypatch):
     assert run(tools.api_call("metrics", "GET", "/query")) == 'HTTP 200\n{"status":"success","data":{"result":[]}}'
     assert run(tools.api_call("tasks", "GET", "/nope")) == 'HTTP 404\n{"message":"no route GET vikunja/api/v1/nope"}'
