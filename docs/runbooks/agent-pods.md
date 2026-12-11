@@ -327,11 +327,12 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
   `Connected` alone does not show that a slot takes new chats. This came from
   an entrypoint that tried `claude remote-control --continue` first, and
   deleting the pod reproduces it for as long as the pod's image has that
-  entrypoint. First check that the image workflow's last run on `main`
-  succeeded, so that the tag holds the fixed entrypoint. If the pod still runs
-  an older image, let the one chat finish what it is running, then delete only
-  that pod, as in [Restart a pod](#restart-a-pod). If it already runs the
-  current image, the cause is something else: look before restarting.
+  entrypoint. First check that the tag holds the fixed entrypoint: the image
+  workflow must have succeeded on `main` at or after the commit that removed
+  `--continue`. If the pod still runs an older image, let the one chat finish
+  what it is running, then delete only that pod, as in
+  [Restart a pod](#restart-a-pod). If it already runs the current image, the
+  cause is something else: look before restarting.
 - **`Connected · <name>` and `Last State: Terminated, Reason: OOMKilled`.** The
   server is fine now, but the container was killed for memory and the restart
   count says how often. The kernel kills the whole container, so one build
