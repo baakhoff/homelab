@@ -702,7 +702,11 @@ async def tasks_list(search: str = "", include_done: bool = False, limit: int = 
             continue
         if not reply.ok:
             raise ToolError(f"Vikunja answered HTTP {reply.status}: {(reply.text or '')[:300]}")
-        batch = reply.json() or []
+        batch = reply.json()
+        if not isinstance(batch, list) or any(
+            not isinstance(task, dict) or type(task.get("id")) is not int for task in batch
+        ):
+            raise ToolError("Vikunja did not return a list of tasks with ids")
         for task in batch:
             tasks.setdefault(task["id"], task)
         more = len(tasks) > limit
@@ -833,6 +837,7 @@ async def _bookmark_list(wanted: str) -> tuple[str, str]:
         for row in rows
     ):
         raise ToolError("Karakeep did not return lists with ids and names")
+    wanted = wanted.strip()
     matches = [row for row in rows if row["id"] == wanted] or [
         row for row in rows if row["name"].casefold() == wanted.casefold()
     ]

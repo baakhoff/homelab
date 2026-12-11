@@ -662,6 +662,23 @@ def test_tasks_list_empty_does_not_request_projects(upstream):
     assert len(SEEN) == 1
 
 
+@pytest.mark.parametrize("batch", [
+    {}, {"id": 7}, ["not a task"], [{"title": "Missing id"}], [{"id": None}], [{"id": True}], [{"id": "7"}], None,
+])
+def test_tasks_list_refuses_invalid_task_rows(upstream, batch):
+    def reply(request):
+        assert (request.method, request.url.path) == ("GET", "/api/v1/tasks")
+        if batch is None:
+            return httpx.Response(200, content=b"null", headers={"content-type": "application/json"})
+        return httpx.Response(200, json=batch)
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.tasks_list())
+    assert str(error.value) == "Vikunja did not return a list of tasks with ids"
+    assert [r.url.path for r in SEEN] == ["/api/v1/tasks"]
+
+
 @pytest.mark.parametrize(("limit", "shown"), [(60, 53), (50, 50), (53, 53)])
 def test_tasks_list_follows_total_pages(upstream, limit, shown):
     def reply(request):
@@ -761,11 +778,11 @@ def test_link_save_reports_existing_bookmark(upstream, flag, title, note, suffix
     assert len(SEEN) == 1
 
 
-def _link_save_routes(upstream, *, bookmark=None, put_status=204, post_status=201):
+def _link_save_routes(upstream, *, bookmark=None, put_status=204, post_status=201, list_name="Recipes"):
     def reply(request):
         if (request.method, request.url.path) == ("GET", "/api/v1/lists"):
             return httpx.Response(200, json={"lists": [
-                {"id": "l1", "name": "Recipes", "type": "manual", "parentId": None},
+                {"id": "l1", "name": list_name, "type": "manual", "parentId": None},
                 {"id": "l2", "name": "Quick", "type": "manual", "parentId": "l1"},
                 {"id": "l3", "name": "Quick", "type": "manual", "parentId": None},
                 {"id": "l4", "name": "Unread", "type": "smart", "parentId": None},
@@ -784,6 +801,16 @@ def _link_save_routes(upstream, *, bookmark=None, put_status=204, post_status=20
 def test_link_save_in_list(upstream, wanted):
     _link_save_routes(upstream)
     assert run(tools.link_save("https://example.test/b", "later", title="Bread", list=wanted)) == "Saved [id b2] in list 'Recipes'"
+    assert [(r.method, r.url.path) for r in SEEN] == [
+        ("GET", "/api/v1/lists"), ("POST", "/api/v1/bookmarks"), ("PUT", "/api/v1/lists/l1/bookmarks/b2"),
+    ]
+
+
+def test_link_save_strips_surrounding_whitespace_from_list_name(upstream):
+    _link_save_routes(upstream, list_name="To watch")
+    assert run(tools.link_save("https://example.test/b", "later", title="Bread", list="  To watch  ")) == (
+        "Saved [id b2] in list 'To watch'"
+    )
     assert [(r.method, r.url.path) for r in SEEN] == [
         ("GET", "/api/v1/lists"), ("POST", "/api/v1/bookmarks"), ("PUT", "/api/v1/lists/l1/bookmarks/b2"),
     ]
