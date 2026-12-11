@@ -27,7 +27,9 @@ why: `helmrelease.yaml`.
   disruption budgets enforce.
 - **To hold reboots for a while** - a long job running, guests over:
   `kubectl -n kured annotate ds kured weave.works/kured-node-lock='{"nodeID":"manual"}'`,
-  and the same with `weave.works/kured-node-lock-` to release it.
+  and the same with `weave.works/kured-node-lock-` to release it. Before a
+  backup run started by hand, use the form in `clusters/lab/backup/README.md`
+  instead, which cannot overwrite a lock kured takes in the same moment.
 - **Not the Pi.** It is outside the cluster; `HostRebootRequired` tells you
   when it needs `sudo reboot`.
 - **Nothing to back up**, no login: it has no state and no web page.

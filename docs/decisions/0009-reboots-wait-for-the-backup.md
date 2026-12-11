@@ -59,7 +59,7 @@ keeps UTC, so the gap between them changes by an hour twice a year.
   an evaluation every 30 seconds. A Job that starts inside the window can
   start after kured has asked: a run started by hand, or the weekly prune,
   which starts as the window opens in winter once it is resumed. For those,
-  kured's manual hold is the certain way.
+  take kured's lock by hand first, as the backup README says.
 - It counts the Jobs in the `backup` namespace: the driver, which stays
   active from the first target to the last. The restic Jobs run in the
   services' own namespaces and are not counted. If the driver fails or is
@@ -71,7 +71,7 @@ keeps UTC, so the gap between them changes by an hour twice a year.
   retry. An evicted restic pod does not by itself: the driver tries failed
   targets once more after a pause.
 - On a night the backup runs late, kured gets fewer of its hourly checks in
-  the window; on a night with none left, reboots wait for the next night.
+  the window; on a night with none left, reboots wait for a later night.
   `HostRebootRequired` says so after three days, as before.
 - The hold depends on kube-state-metrics. While it cannot be scraped, the
   alert ends once its series go stale, and holds nothing. If Prometheus is

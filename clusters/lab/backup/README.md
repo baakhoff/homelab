@@ -58,7 +58,7 @@ own namespace. Only the orchestration is central.
 
 kured may start a node's reboot between 03:00 and 06:00 UTC, and drains the
 node first (`clusters/lab/kured/`); a drain approved late in that window
-ends after 06:00. The backup starts at 02:00 Copenhagen time - 01:00 UTC in
+can end after 06:00. The backup starts at 02:00 Copenhagen time - 01:00 UTC in
 winter, 00:00 in summer - and has taken about three and a half hours at the
 longest. A drain that evicts the driver fails the run, because the driver's
 Job allows no retry: on 2026-12-10 kured drained node02 at 03:02 UTC, took
@@ -96,11 +96,22 @@ What the hold does not cover:
 - It reads the Job's state from kube-state-metrics. While that cannot be
   scraped, the alert ends once its series go stale, and holds nothing.
 
-Before starting a run by hand inside the window, take kured's manual hold
-(`clusters/lab/kured/README.md`, "To hold reboots for a while"), and release
-it when the run has finished. If kubectl refuses because the annotation is
-already there, kured holds the lock for a node it is rebooting: wait, run
-the command again, and do not add `--overwrite`.
+Before starting a run by hand inside the window, take kured's lock yourself,
+with the DaemonSet's version in the request, so that kubectl cannot
+overwrite a lock kured takes in the same moment:
+
+```sh
+rv=$(kubectl -n kured get ds kured -o jsonpath='{.metadata.resourceVersion}')
+kubectl -n kured annotate ds kured --resource-version="$rv" \
+  weave.works/kured-node-lock='{"nodeID":"manual"}'
+```
+
+If the second line refuses, because the annotation already has a value or
+because the DaemonSet changed in between (a conflict), kured holds the lock:
+a node is being rebooted, or was in the last two hours. Wait, and run both
+lines again. Never add `--overwrite`. Start the run only once the annotation
+is yours, and release it when the run has finished
+(`clusters/lab/kured/README.md`, "To hold reboots for a while").
 
 A run that hangs would hold reboots with it, so the nightly Job has a
 deadline of twenty hours (`activeDeadlineSeconds` in `cronjob-backup.yaml`):
