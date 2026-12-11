@@ -244,7 +244,8 @@ it does so silently.
 
 The image tag is the Claude Code version and is mutable, so a change to the
 image that is not a CLI release rebuilds the same tag. `imagePullPolicy: Always`
-means a new pod pulls it; the running one has to be replaced for that to happen.
+means a container pulls the tag each time it starts; one that is already
+running keeps the image it started with, so the pod has to be replaced.
 
 Replace it by deleting the pod, not with `rollout restart`:
 
@@ -277,20 +278,36 @@ work. What does not survive is anything running at that moment — an in-flight
 session is killed, along with any background process started by hand inside the
 container.
 
-The chat itself comes back. The entrypoint starts the server with
-`claude remote-control --continue` first, which reattaches the session it last
-recorded for the directory, so the chat open in the app carries on once the pod
-is up, with no New session and no `/resume`. Only that one session, and only if
-it was used in roughly the last four hours; a pod with nothing to reattach
-starts a new session as before (its log says `nothing to reattach`). Any other
-chat from the same pod is still on the volume: New session, then `/resume`.
-The command or tool call that was running when the pod went is not resumed;
-ask the session to check where it stopped.
+The server takes new chats when it is up again: the entrypoint starts a plain
+`claude remote-control`, a multi-session server (`Capacity: n/32` in the log).
+
+The chat that was open may come back by itself, and it may not. Eleven starts
+by the plain entrypoint were logged on 2026-11-29 and 2026-11-30: eight logged
+`Attached` 1.2 to 2.2 seconds after `Capacity: 0/32`, one log begins at
+`Capacity: 1/32`, and the two starts on slot-2 attached nothing at the start.
+On slot-3 the attached session was the same one before and after its pod was
+replaced. That is all that was seen: which chats come back, and for how long
+after the server stopped, was not tested.
+
+A chat that does not come back (the app says the computer is no longer
+connected) keeps its transcript on the volume. Reopening it from the app was
+not verified: `/resume`, which this page used to give, is a terminal-only
+command in the Claude Code documentation. The command or tool call that was
+running when the pod went is not resumed; ask the session to check where it
+stopped.
+
+The entrypoint does not use `claude remote-control --continue`. The one before
+it tried that first, to bring the open chat back. A server started that way
+serves that one session and nothing else: its log reads
+`Single session · exits when complete` and has no `Capacity` line. slot-3 came
+back from a pod replacement like that on 2026-12-10: the app showed its folder
+as `Full`, a new chat could not be started there, and deleting the pod the
+next day brought it back the same way.
 
 ## A slot does not answer in the app
 
-The server log says which of four states the pod is in, and they need
-different fixes, so read it before restarting anything:
+The server log says which state the pod is in, and the states need different
+fixes, so read it before restarting anything:
 
 ```bash
 kubectl -n agents logs deploy/slot-4 --tail=20
@@ -305,6 +322,17 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
 - **No pod, or `Pending`.** The quota has no headroom, and a pod from another
   Deployment stuck in `Terminating` counts against it. `describe rs` for the
   slot shows an `exceeded quota` event. Delete the stuck pod.
+- **`Single session · exits when complete`, and no `Capacity` line.** The
+  server serves one chat and the app refuses a new one in that slot;
+  `Connected` alone does not show that a slot takes new chats. This came from
+  an entrypoint that tried `claude remote-control --continue` first, and
+  deleting the pod reproduces it for as long as the pod's image has that
+  entrypoint. First check that the tag holds the fixed entrypoint: the image
+  workflow must have succeeded on `main` at or after the commit that removed
+  `--continue`. If the pod still runs an older image, let the one chat finish
+  what it is running, then delete only that pod, as in
+  [Restart a pod](#restart-a-pod). If it already runs the current image, the
+  cause is something else: look before restarting.
 - **`Connected · <name>` and `Last State: Terminated, Reason: OOMKilled`.** The
   server is fine now, but the container was killed for memory and the restart
   count says how often. The kernel kills the whole container, so one build
@@ -319,7 +347,7 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
   permission prompt that only the app can answer. Open the session and scroll
   to the bottom.
 
-Only when none of those fits, replace the pod as in [Restart a
+Otherwise replace the pod only when none of those fits, as in [Restart a
 pod](#restart-a-pod). It kills every open session in the slot.
 
 ## Smoke test, once after the first deploy
