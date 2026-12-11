@@ -283,6 +283,12 @@ models:
     columns:
       - name: day
         tests: [not_null, unique]
+      - name: sleep_heart_rate_avg
+        description: Average heart rate while asleep, not resting heart rate. NULL on nights the watch did not report it.
+      - name: awakenings
+        description: Number of awakenings. NULL on nights the watch did not report it.
+      - name: restless_moments
+        description: Number of restless moments. NULL on nights the watch did not report it.
   - name: garmin_activities
     columns:
       - name: activity_id
