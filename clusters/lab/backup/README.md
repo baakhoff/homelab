@@ -106,11 +106,12 @@ kubectl -n kured annotate ds kured --resource-version="$rv" \
   weave.works/kured-node-lock='{"nodeID":"manual"}'
 ```
 
-If the second line refuses, because the annotation already has a value or
-because the DaemonSet changed in between (a conflict), kured holds the lock:
-a node is being rebooted, or was in the last two hours. Wait, and run both
-lines again. Never add `--overwrite`. Start the run only once the annotation
-is yours, and release it when the run has finished
+If the second line refuses, the lock is not yours. If it says the annotation
+already has a value, kured holds the lock: a node is being rebooted, or was
+in the last two hours. Wait, and run both lines again. If it reports a
+conflict, the DaemonSet changed between the two lines, by kured or by
+anything else. Run both lines again. Never add `--overwrite`. Start the run
+only once the annotation is yours, and release it when the run has finished
 (`clusters/lab/kured/README.md`, "To hold reboots for a while").
 
 A run that hangs would hold reboots with it, so the nightly Job has a
