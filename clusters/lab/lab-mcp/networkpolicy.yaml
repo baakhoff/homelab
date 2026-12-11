@@ -229,6 +229,17 @@ spec:
       ports:
         - protocol: TCP
           port: 9090
+    # Alertmanager, read only.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alertmanager
+      ports:
+        - protocol: TCP
+          port: 9093
     # The public internet, and only it: every private range is cut out, so
     # a URL handed to web_read cannot be pointed at the house or the cluster.
     - to:
