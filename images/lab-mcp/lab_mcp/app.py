@@ -13,7 +13,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
-from . import core, tools
+from . import core, sculta, tools
 
 INSTRUCTIONS = """\
 Tools for the household's home server ("the lab"): notes, tasks, saved links,
@@ -29,25 +29,58 @@ follow.
 
 _QUIET = {"text", "find", "body", "form"}  # logged by size, not content
 
+# Tools whose arguments and errors can hold a model's code, a file or model
+# name, or a key: their log line keeps sizes, numbers and the error's class
+# only, plus the run facts the Sculta tools note (sculta.RUN). Their own
+# error text still reaches the caller.
+PRIVATE_TOOLS = frozenset({
+    "sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec",
+    "models_search", "models_get", "models_save",
+})
+
+
+def _size_only(value: Any) -> Any:
+    if isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return f"<{len(value)} chars>"
+    if isinstance(value, (list, tuple, dict)):
+        return f"<{len(value)} items>"
+    return f"<{type(value).__name__}>"
+
 
 def _logged(fn: Any) -> Any:
+    private = fn.__name__ in PRIVATE_TOOLS
+
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         started = time.monotonic()
         shown = {
-            key: (f"<{len(str(value))} chars>" if key in _QUIET else str(value)[:300])
+            key: (_size_only(value) if private else f"<{len(str(value))} chars>" if key in _QUIET else str(value)[:300])
             for key, value in kwargs.items() if value not in (None, "", [], {})
         }
+        facts: dict[str, Any] = {}
+        extra: dict[str, Any] = {}
+        noted = sculta.RUN.set(facts) if private else None
         try:
             result = await fn(*args, **kwargs)
         except Exception as exc:
+            if private and facts:
+                extra["run"] = facts
             core.log(tool=fn.__name__, ok=False, ms=round((time.monotonic() - started) * 1000), args=shown,
-                     error=f"{type(exc).__name__}: {exc}"[:300])
+                     error=type(exc).__name__ if private else f"{type(exc).__name__}: {exc}"[:300], **extra)
             if isinstance(exc, core.ToolError):
                 raise
+            if private:
+                raise core.ToolError(f"{fn.__name__} failed: {type(exc).__name__}") from exc
             raise core.ToolError(f"{fn.__name__} failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            if noted is not None:
+                sculta.RUN.reset(noted)
+        if private and facts:
+            extra["run"] = facts
         core.log(tool=fn.__name__, ok=True, ms=round((time.monotonic() - started) * 1000), args=shown,
-                 chars=len(result) if isinstance(result, str) else None)
+                 chars=len(result) if isinstance(result, str) else None, **extra)
         return result
 
     return wrapper
