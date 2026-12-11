@@ -510,31 +510,108 @@ async def notes_write(title: str = "", text: str = "", id: str = "", collection:
 _NO_DATE = "0001-01-01"
 
 
-def _task_line(task: dict[str, Any]) -> str:
+def _vikunja_total_pages(reply: core.Reply) -> int | None:
+    try:
+        total = int(reply.headers.get("x-pagination-total-pages", ""))
+    except ValueError:
+        return None
+    return total if total >= 0 else None
+
+
+async def _task_projects(svc: services.Service) -> list[dict[str, Any]]:
+    projects: dict[int, dict[str, Any]] = {}
+    for page in range(1, 11):
+        reply = await services.call(svc, "GET", "/projects", params={"per_page": 200, "page": page})
+        if not reply.ok:
+            raise ToolError(f"Vikunja answered HTTP {reply.status}: {(reply.text or '')[:300]}")
+        batch = reply.json() or []
+        if not isinstance(batch, list) or any(
+            not isinstance(p, dict) or type(p.get("id")) is not int or not isinstance(p.get("title"), str)
+            for p in batch
+        ):
+            raise ToolError("Vikunja did not return a list of projects with ids and titles")
+        projects.update((p["id"], p) for p in batch)
+        total = _vikunja_total_pages(reply)
+        if not batch or (total is not None and page >= total):
+            break
+    return list(projects.values())
+
+
+def _task_line(task: dict[str, Any], project_name: str = "") -> str:
     due = str(task.get("due_date") or "")
     parts = [f"#{task.get('id')}", "[done]" if task.get("done") else "[open]", str(task.get("title"))]
     if due and not due.startswith(_NO_DATE):
         parts.append(f"due {due[:16].replace('T', ' ')}")
-    parts.append(f"(project {task.get('project_id')})")
+    project = f"project {task.get('project_id')}"
+    parts.append(f"({project_name}, {project})" if project_name else f"({project})")
     return " ".join(parts)
 
 
 @tool
-async def tasks_list(search: str = "", include_done: bool = False, limit: int = 50) -> str:
-    """List tasks from the to-do app (Vikunja), open ones by default, soonest due first."""
-    params: dict[str, Any] = {"per_page": max(1, min(int(limit), 200)), "sort_by": "due_date", "order_by": "asc"}
+async def tasks_list(search: str = "", include_done: bool = False, limit: int = 50, project: str = "") -> str:
+    """List tasks from the to-do app (Vikunja), open ones by default, soonest due first.
+
+    Use `project` to list one project by name or id.
+    A notice says when more tasks exist or the request cap prevents checking for more.
+    """
+    limit = max(1, min(int(limit), 200))
+    params: dict[str, Any] = {"per_page": limit, "sort_by": "due_date", "order_by": "asc"}
     if search:
         params["s"] = search
-    if not include_done:
-        params["filter"] = "done = false"
     svc = services.get("tasks")
-    reply = await services.call(svc, "GET", "/tasks", params=params)
-    if reply.status == 404:  # older servers
-        reply = await services.call(svc, "GET", "/tasks/all", params=params)
-    if not reply.ok:
-        raise ToolError(f"Vikunja answered HTTP {reply.status}: {(reply.text or '')[:300]}")
-    tasks = reply.json() or []
-    return "\n".join(_task_line(t) for t in tasks) if tasks else "No tasks."
+    filters = [] if include_done else ["done = false"]
+    projects = None
+    if project:
+        projects = await _task_projects(svc)
+        wanted = project.strip().lower()
+        matches = [p for p in projects if wanted and wanted in (str(p["id"]), p["title"].lower())]
+        if not matches:
+            raise ToolError(f"no project {project!r}. Projects: {', '.join(repr(p['title']) for p in projects)}")
+        if len(matches) > 1:
+            options = ", ".join(f"{p['title']!r} (id {p['id']})" for p in matches)
+            raise ToolError(f"project {project!r} is ambiguous. Matches: {options}")
+        filters.append(f"project = {matches[0]['id']}")
+    if filters:
+        params["filter"] = " && ".join(filters)
+
+    path, page = "/tasks", 1
+    tasks: dict[int, dict[str, Any]] = {}
+    more = capped = False
+    for _ in range(8):
+        reply = await services.call(svc, "GET", path, params={**params, "page": page})
+        if reply.status == 404 and path == "/tasks" and page == 1:
+            path = "/tasks/all"  # older servers; retry this page within the request cap
+            continue
+        if not reply.ok:
+            raise ToolError(f"Vikunja answered HTTP {reply.status}: {(reply.text or '')[:300]}")
+        batch = reply.json() or []
+        for task in batch:
+            tasks.setdefault(task["id"], task)
+        more = len(tasks) > limit
+        total = _vikunja_total_pages(reply)
+        # At the exact limit, check for another unique task, not just another row.
+        if more or not batch or (total is not None and page >= total):
+            break
+        page += 1
+    else:
+        more = total is not None
+        capped = not more
+
+    if not tasks:
+        return "No tasks."
+    if projects is None:
+        try:
+            projects = await _task_projects(svc)
+        except ToolError:
+            projects = []
+    names = {p["id"]: p["title"] for p in projects}
+    shown = list(tasks.values())[:limit]
+    lines = [_task_line(t, names.get(t.get("project_id"), "")) for t in shown]
+    if more:
+        lines.append(f"[more tasks exist than the {len(shown)} shown: raise limit (at most 200), or narrow with search or project]")
+    elif capped:
+        lines.append("[stopped after 8 task requests: narrow with search or project to check for more tasks]")
+    return "\n".join(lines)
 
 
 @tool

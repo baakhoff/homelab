@@ -68,9 +68,11 @@ def lab(request: httpx.Request) -> httpx.Response:
     if host == "vikunja":
         if path == "/api/v1/tasks" and request.method == "GET":
             assert request.url.params["filter"] == "done = false"
-            return httpx.Response(200, json=[{"id": 7, "title": "Buy salt", "done": False, "due_date": "0001-01-01T00:00:00Z", "project_id": 1}])
+            return httpx.Response(200, json=[{"id": 7, "title": "Buy salt", "done": False, "due_date": "0001-01-01T00:00:00Z", "project_id": 1}],
+                                  headers={"x-pagination-total-pages": "1"})
         if path == "/api/v1/projects":
-            return httpx.Response(200, json=[{"id": 1, "title": "Inbox"}, {"id": 2, "title": "House"}])
+            return httpx.Response(200, json=[{"id": 1, "title": "Inbox"}, {"id": 2, "title": "House"}],
+                                  headers={"x-pagination-total-pages": "1"})
         if path == "/api/v1/projects/2/tasks" and request.method == "PUT":
             assert body == {"title": "Fix tap", "due_date": "2026-12-01T12:00:00Z"}
             return httpx.Response(201, json={"id": 8, "project_id": 2, "done": False, **body})
@@ -267,6 +269,21 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture
+def upstream():
+    def use(handler):
+        def dispatch(request):
+            response = handler(request)
+            if response is None:
+                return lab(request)
+            SEEN.append(request)
+            return response
+
+        core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(dispatch)))
+
+    return use
+
+
 def test_notes():
     assert "Boiler  [id d1]" in run(tools.notes_search("boiler")) and "the boiler manual" in run(tools.notes_search("boiler"))
     assert "Pressure 1.5 bar." in run(tools.notes_read("d1"))
@@ -310,7 +327,7 @@ def test_notes_read_links_outside_text_window(doc_id, base, start, expected, mon
 
 
 def test_tasks():
-    assert run(tools.tasks_list()) == "#7 [open] Buy salt (project 1)"
+    assert run(tools.tasks_list()) == "#7 [open] Buy salt (Inbox, project 1)"
     assert "Created #8 [open] Fix tap due 2026-12-01 12:00 (project 2) in 'House'" == run(tools.task_save(title="Fix tap", project="house", due="2026-12-01"))
     assert run(tools.task_save(id=7, done=True)).startswith("Updated #7 [done]")
     assert run(tools.task_done([7, 99])).splitlines()[0].startswith("#7 [done] Buy salt")
@@ -318,6 +335,127 @@ def test_tasks():
     assert run(tools.task_delete([7, 99])).splitlines() == ["#7 deleted", '#99 FAILED: HTTP 404 {"message":"The task does not exist."}']
     with pytest.raises(core.ToolError):
         run(tools.task_done([]))
+
+
+@pytest.mark.parametrize(("include_done", "project", "expected"), [
+    (False, "", {"filter": "done = false"}),
+    (True, "", {}),
+    (False, "House", {"filter": "done = false && project = 2"}),
+    (True, "hOuSe", {"filter": "project = 2"}),
+    (True, "2", {"filter": "project = 2"}),
+])
+def test_tasks_list_project_filter(upstream, include_done, project, expected):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            page = int(request.url.params["page"])
+            return httpx.Response(200, json=[{"id": page, "title": ["Inbox", "House"][page - 1]}],
+                                  headers={"x-pagination-total-pages": "2"})
+        assert request.method == "GET" and request.url.path == "/api/v1/tasks"
+        assert dict(request.url.params) == {
+            "sort_by": "due_date", "order_by": "asc", "per_page": "50", "page": "1", "s": "tap", **expected,
+        }
+        return httpx.Response(200, json=[{"id": 8, "title": "Fix tap", "project_id": 2}],
+                              headers={"x-pagination-total-pages": "1"})
+
+    upstream(reply)
+    assert run(tools.tasks_list(search="tap", include_done=include_done, project=project)) == (
+        "#8 [open] Fix tap (House, project 2)"
+    )
+    paths = [r.url.path for r in SEEN]
+    projects, tasks = ["/api/v1/projects"] * 2, ["/api/v1/tasks"]
+    assert paths == (projects + tasks if project else tasks + projects)
+
+
+@pytest.mark.parametrize(("wanted", "message"), [
+    ("Shed", "no project 'Shed'. Projects: 'House', 'HOUSE'"),
+    ("house", "project 'house' is ambiguous. Matches: 'House' (id 2), 'HOUSE' (id 3)"),
+])
+def test_tasks_list_rejects_unknown_or_ambiguous_project(upstream, wanted, message):
+    def reply(request):
+        assert request.method == "GET" and request.url.path == "/api/v1/projects"
+        return httpx.Response(200, json=[{"id": 2, "title": "House"}, {"id": 3, "title": "HOUSE"}],
+                              headers={"x-pagination-total-pages": "1"})
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.tasks_list(project=wanted))
+    assert str(error.value) == message
+    assert [r.url.path for r in SEEN] == ["/api/v1/projects"]
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_tasks_list_numbers_survive_missing_project_names(upstream, status):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(status, json=[{"id": 2, "title": "House"}],
+                                  headers={"x-pagination-total-pages": "1"})
+        return httpx.Response(200, json=[{"id": 7, "title": "Buy salt", "project_id": 1}],
+                              headers={"x-pagination-total-pages": "1"})
+
+    upstream(reply)
+    assert run(tools.tasks_list()) == "#7 [open] Buy salt (project 1)"
+    assert [r.url.path for r in SEEN] == ["/api/v1/tasks", "/api/v1/projects"]
+
+
+def test_tasks_list_empty_does_not_request_projects(upstream):
+    def reply(request):
+        assert request.url.path == "/api/v1/tasks"
+        return httpx.Response(200, json=[])
+
+    upstream(reply)
+    assert run(tools.tasks_list()) == "No tasks."
+    assert len(SEEN) == 1
+
+
+@pytest.mark.parametrize(("limit", "shown"), [(60, 53), (50, 50), (53, 53)])
+def test_tasks_list_follows_total_pages(upstream, limit, shown):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(200, json=[])
+        assert request.url.path == "/api/v1/tasks"
+        page = int(request.url.params["page"])
+        ids = {1: range(1, 51), 2: range(51, 54)}[page]
+        return httpx.Response(200, json=[{"id": n, "title": "Task", "project_id": 2} for n in ids],
+                              headers={"x-pagination-total-pages": "2"})
+
+    upstream(reply)
+    expected = [f"#{n} [open] Task (project 2)" for n in range(1, shown + 1)]
+    if shown < 53:
+        expected.append("[more tasks exist than the 50 shown: raise limit (at most 200), or narrow with search or project]")
+    assert run(tools.tasks_list(limit=limit)).splitlines() == expected
+    assert [r.url.params["page"] for r in SEEN if r.url.path == "/api/v1/tasks"] == ["1", "2"]
+
+
+@pytest.mark.parametrize("header", [{}, {"x-pagination-total-pages": "invalid"}])
+def test_tasks_list_reads_past_short_pages_and_deduplicates(upstream, header):
+    def reply(request):
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(200, json=[])
+        assert request.url.path == "/api/v1/tasks"
+        ids = {1: [7], 2: [7, 8], 3: [7], 4: []}[int(request.url.params["page"])]
+        return httpx.Response(200, json=[{"id": n, "title": "Task", "project_id": 2} for n in ids], headers=header)
+
+    upstream(reply)
+    assert run(tools.tasks_list(limit=2)).splitlines() == ["#7 [open] Task (project 2)", "#8 [open] Task (project 2)"]
+    assert [r.url.params["page"] for r in SEEN if r.url.path == "/api/v1/tasks"] == ["1", "2", "3", "4"]
+
+
+def test_tasks_list_falls_back_once_and_bounds_requests(upstream):
+    def reply(request):
+        if request.url.path == "/api/v1/tasks":
+            return httpx.Response(404)
+        page = int(request.url.params["page"])
+        if request.url.path == "/api/v1/projects":
+            return httpx.Response(200, json=[{"id": page, "title": "House"}])
+        assert request.url.path == "/api/v1/tasks/all"
+        return httpx.Response(200, json=[{"id": page, "title": "Task", "project_id": 10}])
+
+    upstream(reply)
+    assert run(tools.tasks_list()).splitlines() == [
+        *[f"#{n} [open] Task (House, project 10)" for n in range(1, 8)],
+        "[stopped after 8 task requests: narrow with search or project to check for more tasks]",
+    ]
+    assert [r.url.path for r in SEEN] == ["/api/v1/tasks"] + ["/api/v1/tasks/all"] * 7 + ["/api/v1/projects"] * 10
 
 
 def test_links_photos_documents(pretend_lab):
