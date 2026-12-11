@@ -18,6 +18,7 @@ because Garmin gives it out two ways:
 | `ods.garmin_fit_sessions` | session of an activity's FIT file, from the export, with the Garmin Connect activity it is |
 | `ods.garmin_fit_records` | second, or few, of an activity's recording: time, position, heart rate, speed, cadence, power, altitude, temperature |
 | `ods.garmin_records` | every other record as it came: the minute-by-minute stress, Body Battery, heart rate and steps, the snapshots, the export's JSON, the FIT files' laps, lengths, sets and HRV (`endpoint` says which) |
+| `ods.garmin_firmware_history` | device and firmware version: first and last seen by the import, and the number of snapshots reporting that version, from the first device snapshot kept in `raw` |
 
 ```sql
 SELECT endpoint, count() FROM ods.garmin_records GROUP BY endpoint ORDER BY endpoint
