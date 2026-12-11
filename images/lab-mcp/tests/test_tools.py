@@ -509,6 +509,52 @@ def test_notes_write_passage_does_not_retry_refusal(upstream, status, answer, me
     assert json.loads(SEEN[-1].content)["lastRevision"] == 7
 
 
+@pytest.mark.parametrize(("status", "message"), [
+    (400, "Outline refused the passage edit (HTTP 400); nothing was written. "
+          f"The edited page would be {len('Old passage (checked twice).')} characters long; Outline limits the length of a page."),
+    (429, "Outline refused the passage edit (HTTP 429); nothing was written"),
+    *[(status, f"Outline answered HTTP {status} and did not confirm the passage edit; "
+               "read the page again before repeating it") for status in (500, 502, 504)],
+])
+def test_notes_write_passage_reports_update_status(upstream, status, message):
+    _passage_routes(upstream, {"data": {"text": "Old passage.", "revision": 7}}, status=status,
+                    answer={"message": "private page content"})
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="Old passage", text="Old passage (checked twice)"))
+    assert str(error.value) == message
+    assert [r.url.path for r in SEEN] == ["/api/documents.info", "/api/documents.update"]
+    assert json.loads(SEEN[-1].content)["text"] == "Old passage (checked twice)."
+
+
+def test_notes_write_passage_does_not_retry_update_timeout(upstream):
+    def reply(request):
+        assert request.method == "POST"
+        if request.url.path == "/api/documents.info":
+            return httpx.Response(200, json={"data": {"text": "Old passage.", "revision": 7}})
+        assert request.url.path == "/api/documents.update"
+        SEEN.append(request)
+        raise httpx.ReadTimeout("private page content", request=request)
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="Old passage", text="Old passage (checked)"))
+    assert str(error.value) == "Outline did not confirm the passage edit; read the page again before repeating it"
+    assert [r.url.path for r in SEEN] == ["/api/documents.info", "/api/documents.update"]
+
+
+@pytest.mark.parametrize("status", [404, 403])
+def test_notes_write_passage_reports_read_status(upstream, status):
+    def reply(request):
+        assert request.method == "POST" and request.url.path == "/api/documents.info"
+        return httpx.Response(status, json={"message": "private page content"})
+
+    upstream(reply)
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="Old passage", text="New passage"))
+    assert str(error.value) == f"could not read the page from Outline (HTTP {status}); nothing was written"
+    assert [r.url.path for r in SEEN] == ["/api/documents.info"]
+
+
 @pytest.mark.parametrize(("kwargs", "message"), [
     ({"text": "replacement"}, "find needs a document id"),
     ({"id": "d1", "text": "replacement", "append": True}, "find cannot be combined with append, title or collection"),

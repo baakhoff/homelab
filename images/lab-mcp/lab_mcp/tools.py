@@ -501,16 +501,22 @@ def _notes_text_file(name: str) -> str:
 
 
 async def _replace_note_passage(id: str, find: str, text: str) -> str:
+    incomplete = "could not read a complete, valid page from Outline; nothing was written"
     try:
         svc = services.get("notes")
         reply = await services.call(svc, "POST", "/documents.info", json_body={"id": id})
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError(incomplete) from None
+    if not reply.ok:
+        raise ToolError(f"could not read the page from Outline (HTTP {reply.status}); nothing was written")
+    try:
         raw = reply.text or ""
         # The HTTP reader can stop at its size limit or replace undecodable bytes.
-        if not reply.ok or "\ufffd" in raw or len(raw.encode()) > core.MAX_TEXT_BYTES:
-            raise ToolError("unusable document response")
+        if "\ufffd" in raw or len(raw.encode()) > core.MAX_TEXT_BYTES:
+            raise ToolError(incomplete)
         snapshot = reply.json()
     except (ToolError, ValueError, RecursionError):
-        raise ToolError("could not read a complete, valid page from Outline; nothing was written") from None
+        raise ToolError(incomplete) from None
     doc = snapshot.get("data") if isinstance(snapshot, dict) else None
     before = doc.get("text") if isinstance(doc, dict) else None
     revision = doc.get("revision") if isinstance(doc, dict) else None
@@ -544,17 +550,23 @@ async def _replace_note_passage(id: str, find: str, text: str) -> str:
         if isinstance(error, dict) and error.get("error") == "document_conflict":
             raise ToolError("the page was changed by someone while it was being edited; nothing was written. "
                             "Please read the page again and repeat the edit.")
-    if not reply.ok:
-        raise ToolError(f"Outline refused the passage edit (HTTP {reply.status}); nothing was written")
-    try:
-        answer = reply.json()
-        doc = answer["data"]
-        title, doc_id = doc["title"], doc["id"]
-        if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id:
-            raise ValueError("missing title or id")
-    except (ToolError, ValueError, KeyError, TypeError, RecursionError):
-        raise ToolError("Outline did not confirm the edited document; read the page again before repeating the edit") from None
-    return f"Updated {title!r} [id {doc_id}]: replaced one passage ({len(before)} -> {len(after)} characters)"
+    if reply.ok:
+        try:
+            answer = reply.json()
+            doc = answer["data"]
+            title, doc_id = doc["title"], doc["id"]
+            if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id:
+                raise ValueError("missing title or id")
+        except (ToolError, ValueError, KeyError, TypeError, RecursionError):
+            raise ToolError("Outline did not confirm the edited document; read the page again before repeating the edit") from None
+        return f"Updated {title!r} [id {doc_id}]: replaced one passage ({len(before)} -> {len(after)} characters)"
+    if reply.status in {400, 401, 403, 404, 409, 422, 429}:
+        message = f"Outline refused the passage edit (HTTP {reply.status}); nothing was written"
+        if reply.status == 400:
+            message += f". The edited page would be {len(after)} characters long; Outline limits the length of a page."
+        raise ToolError(message)
+    raise ToolError(f"Outline answered HTTP {reply.status} and did not confirm the passage edit; "
+                    "read the page again before repeating it")
 
 
 @tool
