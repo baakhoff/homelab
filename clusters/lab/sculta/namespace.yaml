@@ -1,0 +1,10 @@
+# Pod Security restricted: the worker is one static binary running as uid
+# 10001 from the first instruction, and needs no capability, no volume and
+# no writable path at all.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sculta
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

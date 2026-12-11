@@ -1,0 +1,40 @@
+# Behind the admin gate (lab-admins only), and for reading only: the
+# worker's health and its language reference. Exactly two paths, /health and
+# /spec (with its ?dialect=, ?gbnf=1 and ?topic= queries); /v1/eval and
+# /v1/process are not routed, so everything else on this host is a 404.
+# Scripts reach the worker only from lab-mcp, over the Service. No tls:
+# block - the controller serves the lab wildcard as its default
+# certificate, like every other Ingress here.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sculta
+  namespace: sculta
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: http://oauth2-proxy.oauth2-proxy.svc.cluster.local/oauth2/auth?allowed_groups=lab-admins
+    nginx.ingress.kubernetes.io/auth-signin: https://auth.lab.baakhoff.com/oauth2/start?rd=$scheme://$host$request_uri
+    gethomepage.dev/enabled: "true"
+    gethomepage.dev/name: Sculta
+    gethomepage.dev/group: Tools
+    gethomepage.dev/icon: mdi-cube-outline
+    gethomepage.dev/description: 3D worker's language reference
+    gethomepage.dev/href: https://sculta.lab.baakhoff.com/spec
+spec:
+  rules:
+    - host: sculta.lab.baakhoff.com
+      http:
+        paths:
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: sculta
+                port:
+                  number: 80
+          - path: /spec
+            pathType: Exact
+            backend:
+              service:
+                name: sculta
+                port:
+                  number: 80

@@ -1,0 +1,87 @@
+# Sculta's HTTP worker (README.md): text in, geometry out, nothing kept.
+# The image is images/sculta, upstream's release binary and nothing else.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sculta
+  namespace: sculta
+spec:
+  # Stateless - every request is one script or mesh in and one answer out,
+  # and the worker writes no file - so one replica is a sizing decision,
+  # not a correctness one. A rollout starts the new pod before it stops
+  # the old one, so lab-mcp sees no gap.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sculta
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sculta
+    spec:
+      enableServiceLinks: false
+      # It calls nothing, least of all the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # The image's USER.
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sculta
+          # The tag is the upstream version, the Dockerfile's
+          # ARG SCULTA_VERSION; CI publishes it only after checking the
+          # image over HTTP. Until the new tag exists the old pod keeps
+          # serving, because the rollout waits for the new one to be ready.
+          image: ghcr.io/baakhoff/sculta:0.4.6
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            # Upstream binds 127.0.0.1 unless told otherwise. The image sets
+            # this too; it is here so the Service's target is visible.
+            - name: FORMA_BIND
+              value: 0.0.0.0:8080
+            # Requests handled at once. Up to eight per worker wait in its
+            # queue; past that it answers 503 at once rather than queueing.
+            # /health is answered from the same pool, so with two a long
+            # request still leaves one free for the probes. CI checks with
+            # this count.
+            - name: FORMA_WORKERS
+              value: "2"
+          ports:
+            - name: http
+              containerPort: 8080
+          # It starts in milliseconds, so no startup probe.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+          # The time limit. forma-server bounds how long it reads a request
+          # (15 s) but not how long a script runs. A pool so busy that
+          # /health goes unanswered for two minutes is restarted, which
+          # ends whatever held it.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              # One script cannot take the node: CPU is throttled at two
+              # cores, the two workers' worth, and a script that builds a
+              # mesh past the memory limit is killed and the pod restarted.
+              # Nothing is lost - nothing is kept here.
+              cpu: "2"
+              memory: 1Gi

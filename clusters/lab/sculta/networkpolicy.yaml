@@ -1,0 +1,44 @@
+# In: lab-mcp's pods, which evaluate scripts here for the agent tools, and
+# ingress-nginx, for the gated read-only paths (ingress.yaml). Nothing else
+# in the cluster.
+#
+# Out: nothing, not even DNS. The worker evaluates text it is handed and
+# answers with what it computed; it fetches no URL and reads no file
+# (filesystem imports are off in the server, and uploads arrive in the
+# request body). So a script cannot be pointed at the house, the cluster or
+# the internet, whatever it says. CI runs the same checks against the image
+# with no network at all (.github/workflows/sculta-image.yml).
+#
+# Egress is denied outright, so this namespace gets no networkpolicy-no-nas
+# (docs/network.md, "Pods and the LAN"). Policies are evaluated after
+# Service DNAT, so the port is the pod's 8080, not the Service's 80.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sculta
+  namespace: sculta
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # lab-mcp, the tools server for agents outside the cluster
+    # (clusters/lab/lab-mcp/). The other half of this door is the egress
+    # rule in its networkpolicy.yaml.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: lab-mcp
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lab-mcp
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress: []
