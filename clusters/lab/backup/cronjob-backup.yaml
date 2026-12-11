@@ -44,13 +44,20 @@ spec:
       # three newer failures push it out. Three days leaves the driver's log
       # to read; healthchecks.io has already reported the failure itself.
       ttlSecondsAfterFinished: 259200
-      # While a run is active it holds every reboot (alerts.yaml), and with
-      # concurrencyPolicy: Forbid a run that hung would also skip every night
-      # after it, with nothing to end it but a person. Twenty hours fails it
-      # before the next night's run is due, so that one can start; runs have
-      # taken up to three and a half so far. A restic Job it leaves behind
-      # ends at its own deadline (JOB_TIMEOUT_SECONDS), and the next run
-      # deletes what remains.
+      # While a run is active kured approves no new drain (alerts.yaml), and
+      # with concurrencyPolicy: Forbid a run that hung would also skip every
+      # night after it, with nothing to end it but a person. Twenty hours
+      # fails it before the next night's run is due, so that one can start;
+      # runs have taken up to three and a half hours so far.
+      #
+      # Expect no failure ping from the driver when the deadline ends it: its
+      # shell is the container's first process and traps only EXIT. The Job
+      # is marked failed (KubeJobFailed), and healthchecks.io notices the
+      # missing ping after its grace period. A restic Job left behind ends at
+      # its own deadline (JOB_TIMEOUT_SECONDS) and is removed an hour later
+      # by its own TTL. Its snapshot and clone stay until a later run reaches
+      # that target and deletes them by name, which only happens for a
+      # target still in BACKUP_TARGETS.
       activeDeadlineSeconds: 72000
       template:
         spec:

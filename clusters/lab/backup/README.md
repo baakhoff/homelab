@@ -59,26 +59,50 @@ own namespace. Only the orchestration is central.
 kured reboots nodes between 03:00 and 06:00 UTC and drains each one first
 (`clusters/lab/kured/`). The backup starts at 02:00 Copenhagen time - 01:00
 UTC in winter, 00:00 in summer - and has taken up to three and a half hours.
-A drain during a run evicts the driver or a restic pod on that node, and the
-run fails: on 2026-12-10 kured drained node02 at 03:02 UTC, took the driver
-with it, and that night's backup failed.
+A drain that evicts the driver fails the run, because the driver's Job
+allows no retry: on 2026-12-10 kured drained node02 at 03:02 UTC, took the
+driver with it, and that night's backup failed. An evicted restic pod does
+not fail the run by itself: its Job starts one more pod, and the driver
+tries every failed target once more after a pause.
 
 So while any Job in this namespace is active, the alert `BackupRunning`
-(`alerts.yaml`) fires, and kured, which waits while any alert outside its
-ignore list is firing, holds every node. It checks before it cordons, so a
-held node is not drained. The alert goes to Alertmanager's `null` receiver
-and sends no message. The Pi's rack display counts firing alerts as problems
-and leaves this one out by name (`hosts/exitnode/oled/`); anything new that
-counts them has to do the same. It reads the Job, not the clock, so summer
-time and a new schedule change nothing here.
+(`alerts.yaml`) fires. kured asks Prometheus for firing alerts on each pass,
+before it takes its lock and drains, and while one outside its ignore list
+is firing it approves no new drain, on any node. The alert goes to
+Alertmanager's `null` receiver and sends no message. The Pi's rack display
+counts firing alerts as problems and leaves this one out by name
+(`hosts/exitnode/oled/`); anything new that counts them has to do the same.
+It reads the Job, not the clock, so summer time and a new schedule change
+nothing here.
 
-Two limits. A run that hangs would hold reboots with it, so the nightly Job
-has a deadline of twenty hours (`activeDeadlineSeconds` in
-`cronjob-backup.yaml`): it fails before the next night's run is due, and
-`KubeJobFailed` says so. A failed run holds reboots in turn, through that
-alert, until its Job is deleted - by hand once its log is read, or after
-three days. And the hold reads the Job's state from kube-state-metrics:
-while that is down, the alert cannot fire and holds nothing.
+What the hold does not cover:
+
+- kured asks once per pass and not again while it drains (up to 30
+  minutes) or before it reboots. A drain it approved before the alert fired
+  goes on. A node that finds the lock taken asks again on its next pass.
+- The alert starts up to about a minute after a Job does:
+  kube-state-metrics is scraped, and the rule evaluated, every 30 seconds.
+  A run that starts inside the window - one started by hand, or the weekly
+  prune once it is resumed (Sundays 04:00 Copenhagen time, 03:00 UTC in
+  winter) - can start after kured has already asked.
+- It counts the Jobs in this namespace, so the driver, which stays active
+  from the first target to the last. The restic Jobs run in the services'
+  own namespaces and are not counted. If the driver fails or is killed, the
+  alert ends at once, while a restic Job it started can still be running
+  until its own deadline, and `KubeJobFailed` fires only after 15 minutes.
+  In between, nothing that belongs to the backup holds kured.
+- It reads the Job's state from kube-state-metrics. While that cannot be
+  scraped, the alert ends once its series go stale, and holds nothing.
+
+Before starting a run by hand inside the window, take kured's manual hold
+(`clusters/lab/kured/README.md`, "To hold reboots for a while"), and release
+it when the run has finished.
+
+A run that hangs would hold reboots with it, so the nightly Job has a
+deadline of twenty hours (`activeDeadlineSeconds` in `cronjob-backup.yaml`):
+it fails before the next night's run is due, and `KubeJobFailed` says so. A
+failed run holds reboots in turn, through that alert, until its Job is
+deleted - by hand once its log is read, or after three days.
 
 [ADR 0009](../../../docs/decisions/0009-reboots-wait-for-the-backup.md) has
 the alternatives.
