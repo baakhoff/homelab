@@ -365,6 +365,59 @@ def test_notes_write_rejects_invalid_text_file(pretend_lab, raw, text, message):
     assert SEEN == []
 
 
+@pytest.mark.parametrize("from_file", [False, True])
+def test_notes_write_refuses_explicit_empty_find(pretend_lab, from_file):
+    args = {"text": "short"}
+    if from_file:
+        (pretend_lab / "draft.md").write_text("short")
+        args = {"text_file": "draft.md"}
+    with pytest.raises(core.ToolError) as error:
+        run(tools.notes_write(id="d1", find="", **args))
+    assert str(error.value) == "find is empty; nothing changed. Leave find out to replace the whole page."
+    assert SEEN == []
+
+
+def test_notes_write_find_through_mcp(upstream):
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.types import CallToolResult, TextContent
+
+    from lab_mcp.app import _logged
+
+    def reply(request):
+        assert request.method == "POST" and request.url.path == "/api/documents.update"
+        assert json.loads(request.content) == {"id": "d1", "text": "short", "append": False}
+        return httpx.Response(200, json={"data": {"id": "d1", "title": "Boiler"}})
+
+    upstream(reply)
+    server = MCPServer("lab")
+    server.tool(structured_output=False)(_logged(tools.notes_write))
+
+    async def check():
+        published, = await server.list_tools()
+        assert published.name == "notes_write"
+        schema = published.input_schema
+        assert "find" not in schema.get("required", [])
+        find = schema["properties"]["find"]
+        assert find["default"] is None
+        assert {variant["type"] for variant in find["anyOf"]} == {"string", "null"}
+
+        args = {"id": "d1", "text": "short"}
+        for optional in ({}, {"find": None}):
+            result = await server.call_tool("notes_write", {**args, **optional})
+            assert isinstance(result, CallToolResult)
+            assert not result.is_error
+            item, = result.content
+            assert isinstance(item, TextContent) and item.text == "Updated 'Boiler' [id d1]"
+        assert len(SEEN) == 2
+
+        with pytest.raises(ToolError, match="find is empty; nothing changed"):
+            await server.call_tool("notes_write", {**args, "find": ""})
+        assert len(SEEN) == 2
+
+    run(check())
+
+
 def _passage_routes(upstream, snapshot, *, status=200, answer=None):
     def reply(request):
         assert request.method == "POST"

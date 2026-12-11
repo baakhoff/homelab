@@ -560,7 +560,7 @@ async def _replace_note_passage(id: str, find: str, text: str) -> str:
 @tool
 async def notes_write(
     title: str = "", text: str = "", id: str = "", collection: str = "", append: bool = False,
-    text_file: str = "", find: str = "",
+    text_file: str = "", find: str | None = None,
 ) -> str:
     """Create a wiki document with `title` and a `collection` name or id (omit it to list collections).
 
@@ -569,11 +569,13 @@ async def notes_write(
     Set `find` with `id` to replace one exact, unique passage with the supplied text.
     Use `text_file` instead of `text` to read UTF-8 text from a workspace file.
     """
+    if find == "":
+        raise ToolError("find is empty; nothing changed. Leave find out to replace the whole page.")
     if text_file:
         if text:
             raise ToolError("give text or text_file, not both")
         text = _notes_text_file(text_file)
-    if find:
+    if find is not None:
         if not id:
             raise ToolError("find needs a document id")
         if append or title or collection:
