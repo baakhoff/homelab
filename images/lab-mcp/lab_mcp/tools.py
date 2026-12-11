@@ -1,9 +1,9 @@
 """The tools. Each is a plain async function; app.py registers them all.
 
 Two kinds live here. The named tools (notes_search, task_save, ...) cover
-what gets asked every day, with small inputs and short text answers a small
-local model handles well. api_call reaches everything else a service's API
-offers, and api_find says what that is.
+what gets asked every day, with small inputs and short text answers.
+api_call reaches everything else a service's API offers, and api_find says
+what that is.
 """
 
 from __future__ import annotations
