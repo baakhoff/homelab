@@ -63,14 +63,15 @@ keeps UTC, so the gap between them changes by an hour twice a year.
 - It counts the Jobs in the `backup` namespace: the driver, which stays
   active from the first target to the last. The restic Jobs run in the
   services' own namespaces and are not counted. If the driver fails or is
-  killed, the alert ends at once, while a restic Job it started can still
-  be running until its own deadline; `KubeJobFailed` fires only after 15
-  minutes, and in between nothing that belongs to the backup holds kured.
+  killed, the alert ends within about a minute, while a restic Job it
+  started can still be running until its own deadline; `KubeJobFailed`
+  fires 15 minutes after Prometheus first sees the Job as failed, and in
+  between nothing from this run holds kured.
 - Evicting the driver is what fails a run outright, since its Job allows no
-  retry. An evicted restic pod does not by itself: its Job starts one more
-  pod, and the driver tries failed targets once more after a pause.
+  retry. An evicted restic pod does not by itself: the driver tries failed
+  targets once more after a pause.
 - On a night the backup runs late, kured gets fewer of its hourly checks in
-  the window, or none, and reboots wait for a later night.
+  the window; on a night with none left, reboots wait for the next night.
   `HostRebootRequired` says so after three days, as before.
 - The hold depends on kube-state-metrics. While it cannot be scraped, the
   alert ends once its series go stale, and holds nothing. If Prometheus is

@@ -20,7 +20,7 @@ source at once:
 
 | Source | A problem when |
 |---|---|
-| Alertmanager | any alert fires, critical first - except Watchdog, InfoInhibitor and BackupRunning (`QUIET_ALERTS`), which are not problems |
+| Prometheus | any alert fires, critical first - except Watchdog, InfoInhibitor and BackupRunning (`QUIET_ALERTS`), which are not problems |
 | nodes | one is down or at 85 °C |
 | network | the internet or Pi-hole is down |
 | backup | the last good run is over 26 h old |

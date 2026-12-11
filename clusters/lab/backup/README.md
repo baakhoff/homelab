@@ -56,14 +56,15 @@ own namespace. Only the orchestration is central.
 
 ## Reboots wait for it
 
-kured reboots nodes between 03:00 and 06:00 UTC and drains each one first
-(`clusters/lab/kured/`). The backup starts at 02:00 Copenhagen time - 01:00
-UTC in winter, 00:00 in summer - and has taken up to three and a half hours.
-A drain that evicts the driver fails the run, because the driver's Job
-allows no retry: on 2026-12-10 kured drained node02 at 03:02 UTC, took the
-driver with it, and that night's backup failed. An evicted restic pod does
-not fail the run by itself: its Job starts one more pod, and the driver
-tries every failed target once more after a pause.
+kured may start a node's reboot between 03:00 and 06:00 UTC, and drains the
+node first (`clusters/lab/kured/`); a drain approved late in that window
+ends after 06:00. The backup starts at 02:00 Copenhagen time - 01:00 UTC in
+winter, 00:00 in summer - and has taken about three and a half hours at the
+longest. A drain that evicts the driver fails the run, because the driver's
+Job allows no retry: on 2026-12-10 kured drained node02 at 03:02 UTC, took
+the driver with it, and that night's backup failed. An evicted restic pod
+does not fail the run by itself: the driver tries every failed target once
+more after a pause.
 
 So while any Job in this namespace is active, the alert `BackupRunning`
 (`alerts.yaml`) fires. kured asks Prometheus for firing alerts on each pass,
@@ -88,15 +89,18 @@ What the hold does not cover:
 - It counts the Jobs in this namespace, so the driver, which stays active
   from the first target to the last. The restic Jobs run in the services'
   own namespaces and are not counted. If the driver fails or is killed, the
-  alert ends at once, while a restic Job it started can still be running
-  until its own deadline, and `KubeJobFailed` fires only after 15 minutes.
-  In between, nothing that belongs to the backup holds kured.
+  alert ends within about a minute, while a restic Job it started can still
+  be running until its own deadline, and `KubeJobFailed` fires 15 minutes
+  after Prometheus first sees the Job as failed. In between, nothing from
+  this run holds kured.
 - It reads the Job's state from kube-state-metrics. While that cannot be
   scraped, the alert ends once its series go stale, and holds nothing.
 
 Before starting a run by hand inside the window, take kured's manual hold
 (`clusters/lab/kured/README.md`, "To hold reboots for a while"), and release
-it when the run has finished.
+it when the run has finished. If kubectl refuses because the annotation is
+already there, kured holds the lock for a node it is rebooting: wait, run
+the command again, and do not add `--overwrite`.
 
 A run that hangs would hold reboots with it, so the nightly Job has a
 deadline of twenty hours (`activeDeadlineSeconds` in `cronjob-backup.yaml`):

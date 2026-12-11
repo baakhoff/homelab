@@ -45,9 +45,9 @@ spec:
             # InfoInhibitor fire in its namespace, every night.
             severity: none
           annotations:
-            summary: "{{ $labels.job_name }} is running; kured holds reboots until it ends"
+            summary: "{{ $labels.job_name }} is running; kured approves no new drain while this fires"
             description: >-
-              Not a problem. This alert holds kured's reboots while a backup
-              Job runs and is sent nowhere; it ends with the Job. The
-              nightly run cannot hold them for longer than its
+              Not a problem. While this fires, kured approves no new drain.
+              It is sent nowhere, and it ends within about a minute after
+              the Job does. A nightly run that hangs is ended by its
               activeDeadlineSeconds (cronjob-backup.yaml).
