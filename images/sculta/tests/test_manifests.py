@@ -282,3 +282,24 @@ def test_the_workflow_runs_the_checks_on_the_real_worker_with_no_network():
     assert "worker_checks.py http://127.0.0.1:8080" in runs
     assert "--read-only" in runs and "--cap-drop ALL" in runs and "--user 10001:10001" in runs
     assert "pytest" in runs
+
+
+def test_the_workflow_runs_lab_mcps_tool_tests_on_the_real_worker_with_no_network():
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    on = wf.get("on", wf.get(True))
+    assert "images/lab-mcp/**" in on["pull_request"]["paths"]
+    runs = [s.get("run", "") for s in wf["jobs"]["test"]["steps"]]
+    started = next(i for i, run in enumerate(runs) if "--name sculta-worker" in run)
+    built = [i for i, run in enumerate(runs) if "docker build" in run and "lab-mcp:worker-tests" in run]
+    # The test image gets its packages while there is still a network; the tests then run without one.
+    assert built and built[0] < started
+    tested = [i for i, run in enumerate(runs) if "SCULTA_WORKER_URL=http://127.0.0.1:8080" in run]
+    assert len(tested) == 1 and tested[0] > started
+    run = runs[tested[0]]
+    assert "--network container:sculta-worker" in run and "lab-mcp:worker-tests" in run
+    assert "--read-only" in run and "--cap-drop ALL" in run
+    assert "pip" not in run
+    for test in ("tests/test_sculta_worker.py", "tests/test_revisions.py"):
+        assert test in run and (ROOT / "images/lab-mcp" / test).is_file(), test
+    # A test meant for the real worker that skips (no SCULTA_WORKER_URL) fails the step instead.
+    assert "grep -qi skipped" in run

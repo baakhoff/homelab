@@ -1,10 +1,11 @@
 # Builds images/sculta - Sculta's HTTP worker, from upstream's release
 # binary - and checks it over HTTP before publishing it to GHCR, tagged with
 # the upstream version in the Dockerfile's ARG line. Pull requests only
-# build and test, and also run when the worker's manifests or lab-mcp's
-# NetworkPolicy change, since the tests read those too. A push to main that
-# changes what goes into the image, or a manual run, also publishes and
-# scans the tested image.
+# build and test, and also run when the worker's manifests, lab-mcp's
+# NetworkPolicy or Deployment, or lab-mcp itself change, since the tests
+# read those or run against the worker. A push to main that changes what
+# goes into the image, or a manual run, also publishes and scans the
+# tested image.
 name: sculta image
 
 on:
@@ -20,6 +21,7 @@ on:
       - clusters/lab/sculta/**
       - clusters/lab/lab-mcp/networkpolicy.yaml
       - clusters/lab/lab-mcp/deployment.yaml
+      - images/lab-mcp/**
       - .github/workflows/sculta-image.yml
   workflow_dispatch:
 
@@ -75,6 +77,19 @@ jobs:
               python -m pytest -q -p no:cacheprovider images/sculta/tests
             '
 
+      # lab-mcp's image, as its own workflow builds it, plus pytest, made
+      # now: once the tests join the worker there is no network to install
+      # anything with. Test-only packages stay in this local image.
+      - name: Build lab-mcp's image and a test image on top
+        run: |
+          docker build --tag lab-mcp:tested images/lab-mcp
+          docker build --tag lab-mcp:worker-tests --file - images/lab-mcp <<'EOF'
+          FROM lab-mcp:tested
+          USER root
+          RUN python -m pip install --no-cache-dir --quiet --constraint requirements.txt pytest==9.2.0
+          USER 10001:10001
+          EOF
+
       # The real worker, started the way the Deployment starts it: its own
       # user, read-only root, no capabilities, the cluster's worker count -
       # and no network at all, which is the NetworkPolicy's egress. The
@@ -103,6 +118,28 @@ jobs:
             "$PYTHON_IMAGE" \
             python /tests/worker_checks.py http://127.0.0.1:8080 \
               --version "$version" --workers 2 --startup-timeout 30 --timeout 60
+
+      # lab-mcp's Sculta tools against the same worker, from inside its
+      # network namespace: test_sculta_worker.py (each tool on its own) and
+      # test_revisions.py (all nine over MCP; a revision saved to and read
+      # back from a stand-in Manyfold on loopback, with this worker making
+      # the 3MF and the preview). Everything stays on loopback. The tests
+      # skip without SCULTA_WORKER_URL, so a skip fails the step here.
+      - name: Run lab-mcp's tests against the worker
+        run: |
+          docker run --rm \
+            --network container:sculta-worker \
+            --read-only \
+            --tmpfs /tmp:rw,size=256m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --mount "type=bind,src=$PWD/images/lab-mcp/tests,dst=/app/tests,readonly" \
+            --env SCULTA_WORKER_URL=http://127.0.0.1:8080 \
+            lab-mcp:worker-tests sh -ec '
+              python -m pytest -q -p no:cacheprovider -rs tests/test_sculta_worker.py tests/test_revisions.py > /tmp/pytest.txt || { cat /tmp/pytest.txt; exit 1; }
+              cat /tmp/pytest.txt
+              if grep -qi skipped /tmp/pytest.txt; then echo "a test meant for the real worker was skipped"; exit 1; fi
+            '
 
       # forma-server logs its start line and, if a request panics, the
       # method, the path and the panic message. It never logs a request
