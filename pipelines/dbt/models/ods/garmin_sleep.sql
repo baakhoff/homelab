@@ -1,8 +1,9 @@
 -- Garmin Connect's nights, one row per day the night ended on: when it
 -- began and ended, deep, light, REM and awake time, the score, breathing,
--- overnight HRV and stress. From ingest_garmin's daily/sleep; each night's
--- newest copy. `record` is the whole answer, the sleep movement and stages
--- minute by minute included.
+-- overnight HRV and stress, resting heart rate, average heart rate while
+-- asleep, awakenings and restless moments. From ingest_garmin's daily/sleep;
+-- each night's newest copy. `record` is the whole answer, the sleep movement
+-- and stages minute by minute included.
 with nights as (
   select id as day_text, record, extracted_at
   from ({{ accumulated_records('garmin', ['daily/sleep']) }})
@@ -23,6 +24,9 @@ select
   JSONExtract(record, 'dailySleepDTO', 'avgSleepStress', 'Nullable(Float64)') as stress_avg,
   JSONExtract(record, 'avgOvernightHrv', 'Nullable(Float64)') as hrv_avg,
   JSONExtract(record, 'restingHeartRate', 'Nullable(Int64)') as resting_heart_rate,
+  JSONExtract(record, 'dailySleepDTO', 'avgHeartRate', 'Nullable(Float64)') as sleep_heart_rate_avg,
+  JSONExtract(record, 'dailySleepDTO', 'awakeCount', 'Nullable(Int64)') as awakenings,
+  JSONExtract(record, 'restlessMomentsCount', 'Nullable(Int64)') as restless_moments,
   record,
   extracted_at
 from nights

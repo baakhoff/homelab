@@ -71,6 +71,38 @@ models:
     columns:
       - name: tag_id
         tests: [not_null, unique]
+  - name: bmm_audit
+    columns:
+      - name: event_id
+        tests: [not_null, unique]
+  - name: bmm_profiles
+    columns:
+      - name: profile_id
+        tests: [not_null, unique]
+  - name: bmm_accounts
+    columns:
+      - name: account_id
+        tests: [not_null, unique]
+  - name: bmm_posts
+    columns:
+      - name: post_id
+        tests: [not_null, unique]
+  - name: bmm_post_targets
+    columns:
+      - name: target_id
+        tests: [not_null, unique]
+  - name: bmm_tokens
+    columns:
+      - name: token_id
+        tests: [not_null, unique]
+  - name: forgejo_repos
+    columns:
+      - name: repo_id
+        tests: [not_null, unique]
+  - name: forgejo_commits
+    columns:
+      - name: commit_key
+        tests: [not_null, unique]
   - name: manyfold_models
     columns:
       - name: model_id
@@ -251,6 +283,12 @@ models:
     columns:
       - name: day
         tests: [not_null, unique]
+      - name: sleep_heart_rate_avg
+        description: Average heart rate while asleep, not resting heart rate. NULL on nights the watch did not report it.
+      - name: awakenings
+        description: Number of awakenings. NULL on nights the watch did not report it.
+      - name: restless_moments
+        description: Number of restless moments. NULL on nights the watch did not report it.
   - name: garmin_activities
     columns:
       - name: activity_id
@@ -271,6 +309,29 @@ models:
     columns:
       - name: record_key
         tests: [not_null]
+  - name: garmin_firmware_history
+    description: >-
+      One row per device and firmware version, starting with the first device snapshot kept in raw.
+      The times show when the import first and last saw the version, not when it was installed.
+      The import runs four times a day. When runs are on schedule, it sees a new version within
+      about six hours of Garmin Connect first reporting it, which happens after the watch syncs.
+      Returning to an earlier version extends that version's row rather than adding one.
+    columns:
+      - name: firmware_key
+        description: Device ID and firmware version joined by a colon.
+        tests: [not_null, unique]
+      - name: device_id
+        description: Numeric device identifier from the snapshot.
+      - name: product_name
+        description: Most recent product display name reported for this version, or NULL if none was reported.
+      - name: firmware_version
+        description: Firmware version as reported by Garmin, kept as a string.
+      - name: first_seen_at
+        description: Earliest time the import saw this version on the device, in UTC, with Kafka time as a fallback.
+      - name: last_seen_at
+        description: Latest time the import saw this version on the device, in UTC, with Kafka time as a fallback.
+      - name: snapshots
+        description: Number of stored device snapshots reporting this version.
   - name: steam_games
     columns:
       - name: appid

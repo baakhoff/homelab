@@ -389,3 +389,54 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: backup-driver
+---
+# BMM: its Postgres - the profiles, accounts, posts and schedule, the API
+# tokens and the audit log - and the volume of uploaded images. Two
+# targets, one namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: backup-driver
+  namespace: bmm
+subjects:
+  - kind: ServiceAccount
+    name: backup-driver
+    namespace: backup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: backup-driver
+---
+# Termix: the hosts, their saved passwords and SSH keys (encrypted with the
+# key in its Secret), the users and the audit log, all in SQLite on one
+# volume.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: backup-driver
+  namespace: termix
+subjects:
+  - kind: ServiceAccount
+    name: backup-driver
+    namespace: backup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: backup-driver
+---
+# Forgejo: the git repositories - the mirrors of GitHub and any that live
+# only here - and its SQLite database, on one volume. Its restic pod runs as
+# uid 1000 (RESTIC_NONROOT_NAMESPACES): the namespace is `restricted`.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: backup-driver
+  namespace: forgejo
+subjects:
+  - kind: ServiceAccount
+    name: backup-driver
+    namespace: backup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: backup-driver

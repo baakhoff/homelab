@@ -45,6 +45,10 @@ spec:
       # reboot completes: rebooting a node of a lab already in trouble turns
       # one problem into two. A reboot held for days shows up as
       # HostRebootRequired, which then says why to look.
+      #
+      # BackupRunning stays off this list on purpose: it fires while the
+      # nightly backup runs, and holding reboots then is all it is for
+      # (clusters/lab/backup/alerts.yaml).
       prometheusUrl: http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090
       alertFiringOnly: true
       alertFilterRegexp: ^(Watchdog|InfoInhibitor|HostRebootRequired|HostSecurityUpdatesPending|PiholeUpdatePending|ContainerImageCriticalCVE|ContainerImageOSEndOfLife)$

@@ -24,7 +24,7 @@ rebuilds it in about an hour.
 |---|---|
 | LAN | `192.168.68.0/22`, router `192.168.68.1`, DHCP from the router — [the network](../network.md) |
 | The Pi | `192.168.68.65`, a DHCP reservation on its **wired** interface |
-| Upstream DNS | Quad9 filtered with DNSSEC — `9.9.9.9`, `149.112.112.112` |
+| Upstream DNS | Cloudflare's malware-filtering resolver first — `1.1.1.2`, `1.0.0.2` — then Quad9 filtered as the backup — `9.9.9.9`, `149.112.112.112` (section 5) |
 
 The Pi was built on Wi-Fi and moved to ethernet once the switch went in.
 Sections 1–7 are unchanged by that; section 8 is the Wi-Fi chapter, kept as
@@ -116,8 +116,15 @@ maintainer's repository (azlux), where the suite name is the Debian codename:
 echo "deb [signed-by=/usr/share/keyrings/azlux-archive-keyring.gpg] http://packages.azlux.fr/debian/ trixie main" | sudo tee /etc/apt/sources.list.d/azlux.list
 sudo wget -O /usr/share/keyrings/azlux-archive-keyring.gpg https://azlux.fr/repo.gpg
 sudo apt update && sudo apt install log2ram
+sudo sed -i 's/^SIZE=.*/SIZE=256M/' /etc/log2ram.conf
 sudo reboot
 ```
+
+256 MiB, not the package's 128: Pi-hole's query log lives here too, and on
+a busy day it took `/var/log` to 77% of 128 MiB before the nightly rotation
+(2026-12-01), close to the 80% disk alert. The Pi has 1 GiB of RAM. To
+change it later, the same `sed`, then `sudo systemctl restart log2ram`,
+which writes the logs to the card and mounts the new size.
 
 After the reboot:
 
@@ -126,7 +133,7 @@ systemctl status log2ram
 df -h /var/log
 ```
 
-Expected: `active`, and `/var/log` on a 128 MB tmpfs.
+Expected: `active`, and `/var/log` on a 256 MB tmpfs.
 
 ## 5. Pi-hole
 
@@ -135,7 +142,7 @@ curl -sSL https://install.pi-hole.net -o pihole-install.sh && sudo bash pihole-i
 ```
 
 Choices made in the installer: interface `wlan0` — `eth0` on a rebuild, and see
-section 9; upstream Quad9 (filtered, DNSSEC); the default blocklist; web
+section 9; upstream Quad9 (filtered, DNSSEC), changed after the install, below; the default blocklist; web
 interface and query logging on. Then set the admin password:
 
 ```
@@ -151,6 +158,35 @@ sudo pihole-FTL --config dns.listeningMode ALL
 
 This is safe **only because the Pi sits behind NAT with nothing forwarded**.
 Port 53 open to the internet is an amplification relay; never forward it.
+
+**Upstreams and room for bursts** (2026-12-01). Two providers, in order, so
+one provider's bad minutes do not take the house's DNS down; and room for
+more queries waiting on them than dnsmasq's default 150:
+
+```
+sudo pihole-FTL --config dns.upstreams '["1.1.1.2", "1.0.0.2", "9.9.9.9", "149.112.112.112"]'
+sudo pihole-FTL --config misc.dnsmasq_lines '["dns-forward-max=1000", "strict-order"]'
+```
+
+- `strict-order` makes the list an order: Cloudflare first, Quad9 only when
+  Cloudflare does not answer. Without it dnsmasq sends each query to
+  whichever server has been fastest, and the backup would be a co-primary.
+  The cost of the order: while Cloudflare is down, a lookup waits for it to
+  time out before Quad9 is asked.
+- Cloudflare first for speed (about 25 ms against Quad9's 35 from here),
+  with `1.1.1.2`, the resolver that blocks malware, as Quad9's filtered one
+  does. Cloudflare's published, audited policy: no client
+  addresses written to disk, and its query logs deleted within 25 hours.
+  Quad9, a Swiss non-profit, keeps no client addresses at all.
+- `dns-forward-max=1000`: on 2026-12-01 at 06:01, in kured's reboot window,
+  more than 150 queries were waiting on the upstream at once - pods
+  restarting together look names up together - and dnsmasq refused the
+  rest for a quarter of a minute. `/var/log/pihole/FTL.log` says so:
+  `Maximum number of concurrent DNS queries reached`.
+
+`dns-metrics` (`hosts/exitnode/`) checks every minute that Pi-hole and the
+upstream answer, and counts that warning; the alerts are in
+`clusters/lab/monitoring/exitnode-rules.yaml`.
 
 Blocklists were added in the admin UI (Lists), both in adblock format via
 jsDelivr, then gravity rebuilt:
@@ -246,8 +282,14 @@ In the Tailscale admin console:
    with **Use with exit node** on. Without it, a device that selects the Pi as
    its exit node hands DNS to the Pi's own resolver — the router — and loses
    blocking exactly when it routes through home.
-4. DNS → **Override DNS servers** on, so every tailnet device uses this
-   nameserver instead of whatever network it is sitting on.
+4. DNS → Add nameserver → **Cloudflare** (`1.1.1.1`), below the Pi. The
+   backup: Tailscale gives the first nameserver a head start and takes the
+   first answer, so the Pi answers while it can be reached and blocking holds.
+   When a device's path to the Pi is down - a laptop waking from sleep on
+   another network while Tailscale reconnects - Cloudflare answers instead of
+   nothing. Added 2026-12-02, after exactly that blanked a MacBook's DNS.
+5. DNS → **Override DNS servers** on, so every tailnet device uses these
+   nameservers instead of whatever network it is sitting on.
 
 Then take the servers out of that dependency. On `node02`, `node03` and
 `node04`:

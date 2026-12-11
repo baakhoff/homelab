@@ -31,6 +31,12 @@ curl -s 'http://searxng.searxng.svc.cluster.local/search?q=kubernetes+networkpol
 The door is a NetworkPolicy on each side: `egress-searxng` in
 `clusters/lab/agents/networkpolicy.yaml`, and this namespace's policy.
 
+## From a program outside the cluster
+
+Through the tools server only (`clusters/lab/lab-mcp/`): its `web_search`
+tool calls the JSON API from inside the cluster, and the server has its own
+token. SearXNG itself has no address that skips the gate.
+
 ## Login
 
 Pocket ID through oauth2-proxy, the household gate. SearXNG has no accounts.
@@ -103,8 +109,8 @@ how long it took.
 
 **Who** is `user_email`, the Pocket ID address of the person signed in at
 the gate. ingress-nginx passes it on as `X-Auth-Request-Email`, and the
-access log records it. It is empty for the agent pods, which come in
-without the gate.
+access log records it. It is empty for the agent pods and the tools
+server, which come in without the gate.
 SearXNG keeps no history of its own. Its web server logs each request with
 its query string, the collectors carry that line to `raw.logs` like any
 other, and the model keeps the searches past `ods.logs`'s 90 days. That is

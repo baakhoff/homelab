@@ -1,0 +1,9 @@
+# Runs dns-metrics; started by dns-metrics.timer.
+[Unit]
+Description=Pi-hole and upstream DNS checks, for node-exporter
+After=pihole-FTL.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dns-metrics
+Nice=10

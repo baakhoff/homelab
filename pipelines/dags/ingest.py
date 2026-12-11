@@ -313,6 +313,26 @@ def _karakeep_pages(session: requests.Session, url: str):
         params["cursor"] = cursor
 
 
+def _bmm_pages(session: requests.Session, url: str):
+    """BMM's API: a list answers {"items": [...]}. The audit log and the
+    posts come newest first, a page at a time, with "nextBefore" naming
+    where the next page starts and null on the last one; the other lists
+    come whole. A post carries its images' details and, per account, how
+    publishing went.
+    """
+    limits = {"audit": 200, "posts": 100}
+    key = url.rsplit("/", 1)[-1]
+    params = {"limit": limits[key]} if key in limits else None
+    while True:
+        r = session.get(url, params=params, timeout=TIMEOUT)
+        body = _json(r, "items", url)
+        yield from body["items"]
+        before = body.get("nextBefore")
+        if params is None or not before:
+            return
+        params["before"] = before
+
+
 def _manyfold_pages(session: requests.Session, url: str):
     """Manyfold's API (v0, JSON-LD): a list answers {"member": [...]} with
     only each item's "@id" and name, paged by ?page= and a "view.next"
@@ -368,6 +388,42 @@ def _manyfold_pages(session: requests.Session, url: str):
                 yield whole(part["@id"])
     else:
         yield from listed(key)
+
+
+def _forgejo_pages(session: requests.Session, url: str):
+    """Forgejo (Gitea's API): a bare list per page, `page` and `limit`, at
+    most 50 to a page. "repos" is every repository the token's account
+    has, the mirrors of GitHub among them. "commits" is not a list of its
+    own: it is every commit on each repository's default branch, read repo
+    by repo. A commit's "html_url" names its repository, and a fork shares
+    its commits with the original, so that is the commit's id here
+    (SOURCES' "ids"), not its sha. An empty repository - a mirror whose
+    first pull has not finished - answers 409, and has no commits yet.
+    """
+    base, key = url.rsplit("/", 1)
+    limit = 50
+
+    def listed(what: str, params: dict):
+        page = 1
+        while True:
+            r = session.get(f"{base}/{what}", params={**params, "page": page, "limit": limit}, timeout=TIMEOUT)
+            if r.status_code == 409:
+                return
+            batch = _json(r, None, f"{base}/{what}")
+            yield from batch
+            if len(batch) < limit:
+                return
+            page += 1
+
+    repos = listed("user/repos", {})
+    if key == "repos":
+        yield from repos
+        return
+    for repo in list(repos):
+        yield from listed(
+            f"repos/{repo['full_name']}/commits",
+            {"stat": "false", "verification": "false", "files": "false"},
+        )
 
 
 # Per source: where its API is, how it authenticates, how it pages, and the
@@ -498,6 +554,32 @@ SOURCES = {
         "endpoints": ["models", "model_files", "creators", "collections"],
         "ids": {e: "@id" for e in ("models", "model_files", "creators", "collections")},
         "schedule": "10 4 * * *",
+    },
+    # BMM: the profiles, the accounts connected to them (never their
+    # access tokens), every post with what each network answered, the
+    # audit log - every sign-in and change, saying whether a person or a
+    # token did it - and the API tokens that exist, without their secrets.
+    # A token with only the read scopes for these -
+    # clusters/lab/bmm/README.md, step 5.
+    "bmm": {
+        "base": "http://bmm.bmm.svc.cluster.local/api/v1",
+        "auth": ("Bearer", "BMM_API_TOKEN"),
+        "pages": _bmm_pages,
+        "endpoints": ["profiles", "accounts", "posts", "audit", "tokens"],
+        "schedule": "45 */6 * * *",
+    },
+    # Forgejo: every repository - the GitHub mirrors and the ones that live
+    # only there - and every commit on each one's default branch. A token
+    # of the owner's with repository read only -
+    # clusters/lab/forgejo/README.md, step 5. Once a day, after the night's
+    # mirror job.
+    "forgejo": {
+        "base": "http://forgejo.forgejo.svc.cluster.local/api/v1",
+        "auth": ("token", "FORGEJO_TOKEN"),
+        "pages": _forgejo_pages,
+        "endpoints": ["repos", "commits"],
+        "ids": {"commits": "html_url"},
+        "schedule": "15 5 * * *",
     },
 }
 

@@ -44,6 +44,18 @@ with three roles:
 Pi-hole was picked over AdGuard Home; the two are equivalent for these
 purposes and the choice was taste.
 
+**Update, 2026-12-01:** the upstream is now Cloudflare's malware-filtering
+resolver first and Quad9 as the backup, in strict order, so one provider's
+outage does not take the house's DNS down. Why, and the settings:
+[the Pi runbook](../runbooks/pi-exitnode.md#5-pi-hole).
+
+**Update, 2026-12-02:** the tailnet's global nameservers are the Pi and then
+Cloudflare. A tailnet device whose path to the Pi drops - a laptop waking on
+another network - lost all DNS until Tailscale reconnected; now Cloudflare
+answers meanwhile. Tailscale races its nameservers with a head start for the
+first, so the Pi still answers, and blocks, whenever it can be reached. The
+router's rule below is unchanged: house clients have no such head start.
+
 The Pi is the **only** resolver the router hands out. Router-as-secondary was
 rejected: clients round-robin across resolvers, so half the queries would skip
 blocking, and a DNS outage would become intermittent instead of obvious.

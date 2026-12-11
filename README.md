@@ -48,6 +48,7 @@ accounts, the only login its TV apps know.
 | [Stirling-PDF](https://www.stirlingpdf.com) | Merges, splits, reorders and edits PDFs, and turns a stack of images into one PDF. |
 | [cobalt](https://github.com/imputnet/cobalt) | Saves video and audio from a link, streamed straight to the device with nothing kept on the server. |
 | [SearXNG](https://github.com/searxng/searxng) | Private web search: one query to dozens of engines, results merged, nothing tracked; the agents search through it too. |
+| [lab-mcp](images/lab-mcp/README.md) | The lab's own [MCP](https://modelcontextprotocol.io) server: notes, tasks, photos, documents, the house and the warehouse as tools for an AI agent running on a local model. |
 | [IT-Tools](https://github.com/CorentinTh/it-tools) | About eighty small browser-side tools: encoders, formatters, generators and converters. |
 | [Firefly III](https://github.com/firefly-iii/firefly-iii) | Household finances: accounts in any currency, budgets, recurring bills and reports. |
 | [n8n](https://n8n.io) | Visual automations: schedules, emails and webhooks wired to any service in or outside the lab. |
@@ -57,10 +58,13 @@ accounts, the only login its TV apps know.
 | [Apache Airflow](https://airflow.apache.org) | Runs the data pipelines: API snapshots into Kafka, and the dbt models. |
 | [dbt](https://www.getdbt.com) | The SQL models that build the warehouse's layers from the raw data. |
 | [CloudBeaver](https://github.com/dbeaver/cloudbeaver) | DBeaver in the browser: every database in the lab, read-only, with an SQL editor and result grids. |
+| [Termix](https://github.com/Termix-SSH/Termix) | Every server in one browser page: an SSH terminal, each host's CPU, memory and disk, files over SFTP, Docker containers and tunnels. |
+| [Forgejo](https://forgejo.org) | A git server of our own: a copy of every GitHub repository, kept in step, with a web view, issues and pull requests. |
 | [Mealie](https://mealie.io) | Recipes imported from any site by link, meal plans and shared shopping lists. |
 | [SparkyFitness](https://github.com/CodeWithCJ/SparkyFitness) | Calorie and macro tracking with an AI that logs meals from a photo, plus exercise and weight, with a phone app. |
 | [Outline](https://www.getoutline.com) | Notes and documents in a polished web editor, organised in collections, with every edit kept in its history; an agent reads and writes them too. |
 | [Karakeep](https://karakeep.app) | Links, notes and files saved from the browser or the phone's share menu, with a copy of each page kept, AI tags and summaries, and full-text search. |
+| [BMM](https://github.com/baakhoff/bmm) | Social media management: profiles with their X and Instagram accounts, posts drafted, scheduled and published, and an API and MCP server for everything its web app does. |
 | [Dawarich](https://github.com/Freika/dawarich) | Location history from the phone on a map: trips, visits, countries and stats, a self-hosted Google Timeline. |
 | [Photon](https://github.com/komoot/photon) | Turns Dawarich's coordinates into streets, cities and places, from OpenStreetMap, without sending them out of the lab. |
 | [Immich](https://immich.app) | The family's photos and videos: phones back up to it, with faces, places and search in any language, and the library on the NAS. |
@@ -124,13 +128,16 @@ accounts, the only login its TV apps know.
   ([how](clusters/lab/plex/README.md)), and
   Outline for notes and documents ([how](clusters/lab/notes/README.md)), and
   Karakeep keeping saved links with a copy of each page ([how](clusters/lab/karakeep/README.md)), and
-  Manyfold for the 3D models ([how](clusters/lab/manyfold/README.md)), and n8n for
+  Manyfold for the 3D models ([how](clusters/lab/manyfold/README.md)), and
+  BMM for social media ([how](clusters/lab/bmm/README.md)), and n8n for
   automations between all of it ([how](clusters/lab/n8n/README.md)), and Kafka
   feeding ClickHouse, where every source's raw data is kept for querying
   ([how](clusters/lab/data/README.md)), and Airflow running the pipelines
   that pull the services' data in and the dbt models that shape it
   ([how](clusters/lab/airflow/README.md)), and CloudBeaver reading every
-  database in the lab from the browser ([how](clusters/lab/cloudbeaver/README.md)). Nightly restic backup of its volumes
+  database in the lab from the browser ([how](clusters/lab/cloudbeaver/README.md)), and Termix
+  opening a terminal on every server ([how](clusters/lab/termix/README.md)), and Forgejo
+  keeping a copy of every git repository ([how](clusters/lab/forgejo/README.md)). Nightly restic backup of its volumes
   to object storage, taken from CSI snapshots so each one is atomic rather than
   crash-consistent ([how](clusters/lab/backup/README.md)).
 - **exitnode** — Pi-hole answering DNS for the house (through the router's DHCP)

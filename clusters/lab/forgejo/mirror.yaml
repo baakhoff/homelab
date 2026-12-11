@@ -1,0 +1,171 @@
+# The GitHub mirrors: once a night, every repository the GitHub account owns
+# - private ones and forks included - that Forgejo does not mirror yet
+# becomes a pull mirror in Forgejo, with the same name and visibility.
+# Forgejo keeps each one in step by itself after that (every 8 hours,
+# deployment.yaml); this job only adds the new ones, so a repository made on
+# GitHub today is here tomorrow.
+#
+# It never deletes. A repository renamed, archived or deleted on GitHub
+# keeps its mirror here: that is the point of a backup. The run's log says
+# which ones GitHub no longer has.
+#
+# The two tokens are in the Secret forgejo-mirror (README, step 5): a
+# read-only GitHub one, which Forgejo also keeps with each mirror to pull
+# with, and a Forgejo one of the owner's, to create the mirrors under that
+# account.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: forgejo-mirror
+  namespace: forgejo
+data:
+  mirror.py: |
+    import json
+    import os
+    import sys
+    import urllib.error
+    import urllib.request
+
+    FORGEJO = os.environ["FORGEJO_URL"].rstrip("/")
+    GH_TOKEN = os.environ["GH_TOKEN"].strip()
+    FJ_TOKEN = os.environ["FORGEJO_TOKEN"].strip()
+
+
+    def call(method, url, token, scheme, body=None, timeout=60):
+        req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body else None)
+        req.add_header("Authorization", f"{scheme} {token}")
+        req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", "lab-forgejo-mirror")
+        if body:
+            req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"null")
+
+
+    def github_repos():
+        page, found = 1, []
+        while True:
+            batch = call("GET", f"https://api.github.com/user/repos?affiliation=owner&per_page=100&page={page}",
+                         GH_TOKEN, "Bearer")
+            found += batch
+            if len(batch) < 100:
+                return found
+            page += 1
+
+
+    def forgejo_repos(owner):
+        page, found = 1, set()
+        while True:
+            batch = call("GET", f"{FORGEJO}/user/repos?limit=50&page={page}", FJ_TOKEN, "token")
+            found |= {r["name"].lower() for r in batch if r["owner"]["login"] == owner}
+            if len(batch) < 50:
+                return found
+            page += 1
+
+
+    # A new pod's address reaches the cluster's NetworkPolicy rules a few
+    # seconds after it starts, and until then its connections are refused -
+    # which failed the first run. So the first call waits for that.
+    import time
+    for attempt in range(30):
+        try:
+            me = call("GET", f"{FORGEJO}/user", FJ_TOKEN, "token")["login"]
+            break
+        except urllib.error.URLError as e:
+            if isinstance(e, urllib.error.HTTPError) or attempt == 29:
+                raise
+            time.sleep(2)
+    gh = github_repos()
+    have = forgejo_repos(me)
+    print(f"GitHub: {len(gh)} repositories; Forgejo ({me}): {len(have)}")
+
+    failed = 0
+    for repo in gh:
+        name = repo["name"]
+        if name.lower() in have:
+            continue
+        print(f"mirroring {repo['full_name']} ({'private' if repo['private'] else 'public'})", flush=True)
+        try:
+            # The first clone happens inside this call, so a large repository
+            # takes a while.
+            call("POST", f"{FORGEJO}/repos/migrate", FJ_TOKEN, "token", {
+                "clone_addr": repo["clone_url"],
+                "service": "github",
+                "auth_token": GH_TOKEN,
+                "mirror": True,
+                "mirror_interval": "8h",
+                "private": repo["private"],
+                "repo_owner": me,
+                "repo_name": name,
+                "description": (repo.get("description") or "")[:255],
+            }, timeout=1800)
+        except urllib.error.HTTPError as e:
+            failed += 1
+            print(f"  failed: HTTP {e.code} {e.read()[:300]!r}")
+
+    gone = sorted(have - {r["name"].lower() for r in gh})
+    if gone:
+        print(f"kept here, no longer on GitHub under this name: {', '.join(gone)}")
+    sys.exit(1 if failed else 0)
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: forgejo-mirror
+  namespace: forgejo
+spec:
+  schedule: "30 2 * * *"
+  timeZone: Europe/Copenhagen
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: forgejo-mirror
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: mirror
+              image: docker.io/library/python:3.14.10-slim
+              command: ["python", "-u", "/script/mirror.py"]
+              env:
+                - name: FORGEJO_URL
+                  value: http://forgejo.forgejo.svc.cluster.local/api/v1
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              # GH_TOKEN and FORGEJO_TOKEN.
+              envFrom:
+                - secretRef:
+                    name: forgejo-mirror
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /script
+                  readOnly: true
+          volumes:
+            - name: script
+              configMap:
+                name: forgejo-mirror

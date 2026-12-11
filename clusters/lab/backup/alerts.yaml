@@ -1,0 +1,53 @@
+# Holds kured's reboots while a backup runs. No message is sent about it:
+# the route in clusters/lab/monitoring/helmrelease.yaml sends it nowhere.
+# What reads firing alerts still sees it: kured, which is what it is for;
+# the Pi's display (hosts/exitnode/oled/oled-status), which leaves it out by
+# name; and the Prometheus and Alertmanager pages, which show it. Anything
+# new that counts firing alerts as problems has to leave this one out too.
+#
+# kured asks Prometheus for firing alerts on each pass, before it takes its
+# lock and drains, and waits while any alert outside its short ignore list
+# is firing (clusters/lab/kured/helmrelease.yaml). So while this one fires,
+# kured approves no new drain, on any node. A drain is what ended the run of
+# 2026-12-10: kured drained node02 at 03:02 UTC and evicted the driver,
+# whose Job allows no retry.
+#
+# Every node, not only the ones the backup's pods are on. The driver, the
+# restic pod and the Ceph pods that take the snapshot and the clone can each
+# be on a different node, and a reboot of any of them can disturb a run.
+#
+# What it does not cover is in clusters/lab/backup/README.md: it starts up
+# to about a minute after a Job does, a drain kured approved before that
+# goes on, it ends with the driver even while a restic Job the driver
+# started still runs, and it ends when kube-state-metrics cannot be scraped.
+#
+# It reads the Job, not the clock, so it needs no change when the schedule
+# moves or Copenhagen goes to summer time. Every Job in this namespace
+# counts: the nightly run, one started by hand, and the weekly prune.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: backup-running
+  namespace: backup
+spec:
+  groups:
+    - name: backup-running
+      rules:
+        # No `for`: it fires on the first evaluation that sees the Job
+        # active, up to about a minute after it starts (kube-state-metrics
+        # is scraped, and this rule evaluated, every 30 seconds).
+        # max by keeps one alert per Job with only the labels that say
+        # which, whichever kube-state-metrics pod reported it.
+        - alert: BackupRunning
+          expr: max by (namespace, job_name) (kube_job_status_active{namespace="backup"}) > 0
+          labels:
+            # none, like Watchdog. Not info: an info alert on its own makes
+            # InfoInhibitor fire in its namespace, every night.
+            severity: none
+          annotations:
+            summary: "{{ $labels.job_name }} is running; kured approves no new drain while this fires"
+            description: >-
+              Not a problem. While this fires, kured approves no new drain.
+              It is sent nowhere, and it ends within about a minute after
+              the Job does. A nightly run that hangs is ended by its
+              activeDeadlineSeconds (cronjob-backup.yaml).

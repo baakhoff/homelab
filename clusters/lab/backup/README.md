@@ -54,6 +54,81 @@ namespace, because a `VolumeSnapshot` must share a namespace with its PVC, a
 clone must share one with its snapshot, and a pod can only mount a PVC in its
 own namespace. Only the orchestration is central.
 
+## Reboots wait for it
+
+kured may start a node's reboot between 03:00 and 06:00 UTC, and drains the
+node first (`clusters/lab/kured/`); a drain approved late in that window
+can end after 06:00. The backup starts at 02:00 Copenhagen time - 01:00 UTC in
+winter, 00:00 in summer - and has taken about three and a half hours at the
+longest. A drain that evicts the driver fails the run, because the driver's
+Job allows no retry: on 2026-12-10 kured drained node02 at 03:02 UTC, took
+the driver with it, and that night's backup failed. An evicted restic pod
+does not fail the run by itself: the driver tries every failed target once
+more after a pause.
+
+So while any Job in this namespace is active, the alert `BackupRunning`
+(`alerts.yaml`) fires. kured asks Prometheus for firing alerts on each pass,
+before it takes its lock and drains, and while one outside its ignore list
+is firing it approves no new drain, on any node. The alert goes to
+Alertmanager's `null` receiver and sends no message. The Pi's rack display
+counts firing alerts as problems and leaves this one out by name
+(`hosts/exitnode/oled/`); anything new that counts them has to do the same.
+It reads the Job, not the clock, so summer time and a new schedule change
+nothing here.
+
+What the hold does not cover:
+
+- kured asks once per pass and not again while it drains (up to 30
+  minutes) or before it reboots. A drain it approved before the alert fired
+  goes on. A node that finds the lock taken asks again on its next pass.
+- The alert starts up to about a minute after a Job does:
+  kube-state-metrics is scraped, and the rule evaluated, every 30 seconds.
+  A run that starts inside the window - one started by hand, or the weekly
+  prune once it is resumed (Sundays 04:00 Copenhagen time, 03:00 UTC in
+  winter) - can start after kured has already asked.
+- It counts the Jobs in this namespace, so the driver, which stays active
+  from the first target to the last. The restic Jobs run in the services'
+  own namespaces and are not counted. If the driver fails or is killed, the
+  alert ends within about a minute, while a restic Job it started can still
+  be running until its own deadline, and `KubeJobFailed` fires 15 minutes
+  after Prometheus first sees the Job as failed. In between, nothing from
+  this run holds kured.
+- It reads the Job's state from kube-state-metrics. While that cannot be
+  scraped, the alert ends once its series go stale, and holds nothing.
+
+Before starting a run by hand inside the window, take kured's lock yourself,
+with the DaemonSet's version in the request, so that kubectl cannot
+overwrite a lock kured takes in the same moment:
+
+```sh
+rv=$(kubectl -n kured get ds kured -o jsonpath='{.metadata.resourceVersion}') &&
+  kubectl -n kured annotate ds kured --resource-version="${rv:?no version read}" \
+    weave.works/kured-node-lock='{"nodeID":"manual"}'
+```
+
+Paste it whole. Without a version kubectl sends the request unguarded; the
+`&&` and the `:?` keep the second part from running when the first fails or
+prints nothing.
+
+If it refuses, you have not taken the lock. If it says the annotation
+already has a value, the lock is held, and the message shows the value.
+kured writes the node's name into it, and keeps the lock from before that
+node's drain until at least two hours after the node is back or the drain
+was given up. Wait, and run the command again. If it reports a conflict, the
+DaemonSet changed in between, by kured or by anything else. Run the command
+again. Never add `--overwrite`. Start the run only once the command has
+printed `annotated`, and release the lock when the run has finished
+(`clusters/lab/kured/README.md`, "To hold reboots for a while").
+
+A run that hangs would hold reboots with it, so the nightly Job has a
+deadline of twenty hours (`activeDeadlineSeconds` in `cronjob-backup.yaml`):
+it fails before the next night's run is due, and `KubeJobFailed` says so. A
+failed run holds reboots in turn, through that alert, until its Job is
+deleted - by hand once its log is read, or after three days.
+
+[ADR 0009](../../../docs/decisions/0009-reboots-wait-for-the-backup.md) has
+the alternatives.
+
 ## What is backed up
 
 In this order - the driver works through them one at a time, so the volumes
@@ -78,13 +153,17 @@ whose loss would hurt most are written first:
 | 15 | `notes/outline-data` | the images and attachments in those documents |
 | 16 | `karakeep/karakeep-data` | saved links and the copies of their pages, which outlive the sites |
 | 17 | `manyfold/data-manyfold-postgres-0` | the 3D models' tags, creators and collections; the files themselves are on the NAS, each model's details beside them in `datapackage.json` |
-| 18-19 | Grafana, Alertmanager | dashboards and silences; convenient, not critical |
-| 20 | `minecraft/minecraft-data` | the world |
-| 21 | `plex/plex-config` | Plex's library database, watch history and settings; the films themselves are on the NAS |
-| 22 | `cloudbeaver/data-cloudbeaver-postgres-0` | CloudBeaver's users and sessions; the shared connections are in git |
-| 23 | `cloudbeaver/cloudbeaver-workspace` | the SQL scripts and own connections saved in CloudBeaver |
-| 24 | `data/data-clickhouse-0` | the warehouse's history |
-| 25-32 | the eight `agents/*` volumes | session transcripts and unpushed work |
+| 18 | `bmm/data-bmm-postgres-0` | BMM's profiles, connected accounts (their access tokens encrypted), posts and schedule, API tokens and audit log |
+| 19 | `bmm/bmm-data` | the images uploaded to BMM for posts |
+| 20-21 | Grafana, Alertmanager | dashboards and silences; convenient, not critical |
+| 22 | `minecraft/minecraft-data` | the world |
+| 23 | `plex/plex-config` | Plex's library database, watch history and settings; the films themselves are on the NAS |
+| 24 | `cloudbeaver/data-cloudbeaver-postgres-0` | CloudBeaver's users and sessions; the shared connections are in git |
+| 25 | `cloudbeaver/cloudbeaver-workspace` | the SQL scripts and own connections saved in CloudBeaver |
+| 26 | `termix/termix-data` | the servers saved in Termix and their passwords and SSH keys, encrypted with the key in its Secret |
+| 27 | `forgejo/forgejo-data` | the git server: the repositories that live only there, users and issues; the GitHub mirrors could be pulled again |
+| 28 | `data/data-clickhouse-0` | the warehouse's history |
+| 29-36 | the eight `agents/*` volumes | session transcripts and unpushed work |
 
 Firefly is second because the household's books are the next thing that
 cannot be rebuilt, and because an agent can now delete through the Firefly
@@ -103,6 +182,7 @@ enforces the `restricted` Pod Security profile, which refuses a root pod, so
 the driver runs restic there as uid 1000 under that profile
 (`RESTIC_NONROOT_NAMESPACES`) - enough to read every file, since the agents
 write everything as that uid. The agents quota keeps one pod's room for it.
+`forgejo` is the same: `restricted`, and every file is uid 1000's.
 
 The `data` namespace allows no internet by default, so the restic pod gets
 its way to the bucket from a policy of its own there

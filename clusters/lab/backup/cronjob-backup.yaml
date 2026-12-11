@@ -44,6 +44,22 @@ spec:
       # three newer failures push it out. Three days leaves the driver's log
       # to read; healthchecks.io has already reported the failure itself.
       ttlSecondsAfterFinished: 259200
+      # BackupRunning fires while a run is active and holds kured
+      # (alerts.yaml), and with concurrencyPolicy: Forbid a run that hung
+      # would also skip every night after it, with nothing to end it but a
+      # person. Twenty hours fails it before the next night's run is due, so
+      # that one can start; runs have taken about three and a half hours at
+      # the longest.
+      #
+      # Expect no failure ping from the driver when the deadline ends it: its
+      # shell is the container's first process and traps only EXIT. The Job
+      # is marked failed (KubeJobFailed), and healthchecks.io notices the
+      # missing ping after its grace period. A restic Job left behind ends at
+      # its own deadline (JOB_TIMEOUT_SECONDS), and its own TTL removes it
+      # about an hour after that. Its snapshot and clone stay until a later
+      # run gets as far as that target, which only happens for a target
+      # still in BACKUP_TARGETS.
+      activeDeadlineSeconds: 72000
       template:
         spec:
           restartPolicy: Never
@@ -110,12 +126,16 @@ spec:
                     notes/outline-data
                     karakeep/karakeep-data
                     manyfold/data-manyfold-postgres-0
+                    bmm/data-bmm-postgres-0
+                    bmm/bmm-data
                     monitoring/kube-prometheus-stack-grafana
                     monitoring/alertmanager-kube-prometheus-stack-alertmanager-db-alertmanager-kube-prometheus-stack-alertmanager-0
                     minecraft/minecraft-data
                     plex/plex-config
                     cloudbeaver/data-cloudbeaver-postgres-0
                     cloudbeaver/cloudbeaver-workspace
+                    termix/termix-data
+                    forgejo/forgejo-data
                     data/data-clickhouse-0
                     agents/homelab
                     agents/brand
@@ -137,10 +157,10 @@ spec:
                       optional: true
                 # Namespaces whose restic pod runs as this uid under the
                 # `restricted` Pod Security profile instead of as root - see
-                # the driver. agents enforces `restricted` and refuses root
-                # pods; every file on an agent volume is uid 1000's.
+                # the driver. agents and forgejo enforce `restricted` and
+                # refuse root pods; every file on their volumes is uid 1000's.
                 - name: RESTIC_NONROOT_NAMESPACES
-                  value: agents
+                  value: agents forgejo
                 - name: RESTIC_NONROOT_UID
                   value: "1000"
                 - name: SNAPSHOT_CLASS

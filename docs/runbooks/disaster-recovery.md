@@ -246,6 +246,11 @@ cert-manager requests a fresh wildcard via DNS-01 automatically. Let's Encrypt
 rate-limits duplicate certificates to five per week for an identical name set,
 so repeated rebuilds hit that before anything else.
 
+Inside the cluster, k3s's CoreDNS starts with one pod. Scale it to two, or the
+first kured reboot takes the cluster's DNS down with it
+([`clusters/lab/coredns/`](../../clusters/lab/coredns/README.md)):
+`kubectl -n kube-system scale deploy coredns --replicas=2`.
+
 ---
 
 ## Scenario B — one node is gone
@@ -332,9 +337,8 @@ otherwise fine — every device, at once.
 1. **Give the house its names back first.** Router → DHCP → DNS: set the
    field back to automatic. Clients pick it up at the next lease renewal;
    toggling Wi-Fi forces one. Two minutes, no lab needed.
-2. **Tailnet devices** using the global nameserver override lose DNS wherever
-   they are. Tailscale console → DNS → switch **Override DNS servers** off
-   until the Pi is back.
+2. **Tailnet devices** fall back to Cloudflare, the second global nameserver,
+   so they keep resolving, without blocking. Nothing to do.
 3. **Rebuild** from a blank card with the [Pi runbook](pi-exitnode.md).
    Nothing is restored; the router's DHCP reservation keeps the address, and
    the allowlist is recreated from the query log as things break.
