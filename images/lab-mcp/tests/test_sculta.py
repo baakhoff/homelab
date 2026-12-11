@@ -550,6 +550,17 @@ def test_process_sends_the_file_and_each_option(worker, tmp_path):
     assert saved.endswith(".stl") and "100 vertices, 196 faces" in text and "GLB is in metres" in text
 
 
+def test_process_logs_the_workers_check_as_whole_numbers(worker, tmp_path, capsys):
+    (tmp_path / "scan.stl").write_bytes(b"solid")
+    worker.replies.append(mesh_file("stl", verts=100, faces=196, watertight=False, nm=2))
+    run(_logged(sculta.sculta_process)(file="scan.stl", output_format="stl"))
+    facts = json.loads(capsys.readouterr().out)["run"]
+    assert {key: facts[key] for key in ("verts", "faces", "watertight", "non_manifold_edges")} == {
+        "verts": 100, "faces": 196, "watertight": False, "non_manifold_edges": 2}
+    assert all(type(facts[key]) is int for key in ("verts", "faces", "non_manifold_edges"))
+    assert facts["input_format"] == "stl" and facts["input_bytes"] == 5 and "size_x" not in facts
+
+
 def test_process_with_defaults_sends_only_what_is_needed(worker, tmp_path):
     (tmp_path / "part.stl").write_bytes(b"solid")
     worker.replies.append(mesh_file("3mf"))

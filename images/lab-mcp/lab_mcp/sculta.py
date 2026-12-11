@@ -268,6 +268,13 @@ def _size(count: int) -> str:
     return f"{count >> 20} MB" if count >= 1 << 20 else f"{count} bytes"
 
 
+def _whole(raw: Any) -> int | None:
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _number(raw: Any) -> float | None:
     try:
         value = float(raw)
@@ -549,9 +556,9 @@ async def sculta_process(file: str, output_format: str = "3mf", unit: str = "mm"
     _note(format=out)
     answer = await _call("POST", "/v1/process", payload=body, limit=MAX_RESULT_BYTES)
     _check_file(out, answer.body, answer.headers)
-    _note(verts=_number(answer.headers.get("x-forma-verts")), faces=_number(answer.headers.get("x-forma-faces")),
+    _note(verts=_whole(answer.headers.get("x-forma-verts")), faces=_whole(answer.headers.get("x-forma-faces")),
           watertight=answer.headers.get("x-forma-watertight") == "true",
-          non_manifold_edges=_number(answer.headers.get("x-forma-nonmanifold")))
+          non_manifold_edges=_whole(answer.headers.get("x-forma-nonmanifold")))
     path = await _save(out, answer.body, save_as)
     read_as = ("GLB is in metres and was converted to " + unit + "." if kind == "glb"
                else f"STL and OBJ carry no unit; its numbers were read as {unit}.")
