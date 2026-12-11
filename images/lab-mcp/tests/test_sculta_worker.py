@@ -65,7 +65,7 @@ def test_script_errors_and_several_parts():
     with pytest.raises(core.ToolError, match="could not run the code"):
         run(sculta.sculta_eval("body = boxx(1, 1, 1)\n"))
     with pytest.raises(core.ToolError, match="made 2 parts"):
-        run(sculta.sculta_export(BOX + "lid = box(40, 20, 2, at=(0, 0, 6))\n"))
+        run(sculta.sculta_export(BOX + "lid = box(10, 10, 2)\n"))
 
 
 def test_export_every_format(tmp_path):
