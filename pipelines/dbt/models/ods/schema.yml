@@ -313,9 +313,9 @@ models:
     description: >-
       One row per device and firmware version, starting with the first device snapshot kept in raw.
       The times show when the import first and last saw the version, not when it was installed.
-      The import runs four times a day, so a newly seen update is dated to within about six hours
-      when runs are on schedule. Returning to an earlier version extends that version's row
-      rather than adding one.
+      The import runs four times a day. When runs are on schedule, it sees a new version within
+      about six hours of Garmin Connect first reporting it, which happens after the watch syncs.
+      Returning to an earlier version extends that version's row rather than adding one.
     columns:
       - name: firmware_key
         description: Device ID and firmware version joined by a colon.
