@@ -44,9 +44,11 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | warehouse | ClickHouse | the `labmcp` user | `SELECT` on `ods`, `ads`, `dm` |
 | web | SearXNG, cobalt, the public internet | nothing | search, read a page, download a file or a video |
 
-Through `api_call`, both monitoring services are GET-only. The egress
-policy allows the pod to reach Prometheus on TCP 9090 and Alertmanager on
-TCP 9093 in `monitoring`.
+Through `api_call`, both monitoring services are GET-only. For `alerts`,
+GET reaches all of `/api/v2`, including `/status`, which returns
+Alertmanager's configuration, cluster peers, version and uptime. The
+egress policy allows the pod to reach Prometheus on TCP 9090 and
+Alertmanager on TCP 9093 in `monitoring`.
 
 A service whose required key is not in the Secret is listed to the agent
 as "not set up yet" and its tools answer with that. So the keys can be
