@@ -16,7 +16,6 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
 
 from . import core, services
 from .core import ToolError, clip
@@ -448,10 +447,11 @@ async def media_download(url: str, audio_only: bool = False, save_as: str = "") 
 
 
 def _notes_link(doc: dict[str, Any]) -> str:
-    path = doc.get("url") or ""
-    public_url = env("NOTES_PUBLIC_URL")
-    if path and public_url and not urlsplit(path).scheme:
-        return urljoin(public_url.rstrip("/") + "/", path)
+    path = doc.get("url")
+    if not isinstance(path, str):
+        return ""
+    if path.startswith("/") and not path.startswith("//"):
+        return env("NOTES_PUBLIC_URL").rstrip("/") + path
     return path
 
 

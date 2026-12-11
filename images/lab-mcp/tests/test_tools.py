@@ -44,12 +44,14 @@ def lab(request: httpx.Request) -> httpx.Response:
         other_docs = [
             {"id": "d2", "title": "Unlinked", "updatedAt": doc["updatedAt"]},
             {"id": "d3", "title": "Absolute", "updatedAt": doc["updatedAt"], "url": "https://wiki.example/doc/absolute"},
+            {"id": "d4", "title": "Not a URL", "updatedAt": doc["updatedAt"], "url": 5},
+            {"id": "d5", "title": "Network path", "updatedAt": doc["updatedAt"], "url": "//wiki.example/x"},
         ]
         if path == "/api/documents.search" and request.method == "POST":
             assert body is not None
             hits = [{"context": "the <b>boiler</b> manual", "document": doc}]
             if body["query"] == "link cases":
-                hits += [{"document": other} for other in other_docs]
+                hits.extend({"context": "", "document": other} for other in other_docs)
             return httpx.Response(200, json={"data": hits})
         if path == "/api/documents.info" and request.method == "POST":
             assert body is not None
@@ -270,7 +272,7 @@ def test_notes():
         run(tools.notes_write(title="Pump"))
 
 
-@pytest.mark.parametrize("base", ["", "https://notes.example/"])
+@pytest.mark.parametrize("base", ["", "https://notes.example/", "https://notes.example/wiki/"])
 def test_notes_search_links(base, monkeypatch):
     if base:
         monkeypatch.setenv("NOTES_PUBLIC_URL", base)
@@ -280,6 +282,8 @@ def test_notes_search_links(base, monkeypatch):
         f"Boiler  [id d1]  updated 2026-11-01  {base.rstrip('/')}/doc/boiler-Ab12Cd34",
         "Unlinked  [id d2]  updated 2026-11-01",
         "Absolute  [id d3]  updated 2026-11-01  https://wiki.example/doc/absolute",
+        "Not a URL  [id d4]  updated 2026-11-01",
+        "Network path  [id d5]  updated 2026-11-01  //wiki.example/x",
     ]
     assert [request.url.path for request in SEEN] == ["/api/documents.search"]
 
@@ -289,6 +293,8 @@ def test_notes_search_links(base, monkeypatch):
     ("d1", "", 0, "Link: /doc/boiler-Ab12Cd34\n# Boiler\n\nPressure 1.5 bar."),
     ("d2", "https://notes.example", 0, "# Unlinked\n\nPressure 1.5 bar."),
     ("d3", "https://notes.example", 0, "Link: https://wiki.example/doc/absolute\n# Absolute\n\nPressure 1.5 bar."),
+    ("d4", "https://notes.example", 0, "# Not a URL\n\nPressure 1.5 bar."),
+    ("d5", "https://notes.example", 0, "Link: //wiki.example/x\n# Network path\n\nPressure 1.5 bar."),
 ])
 def test_notes_read_links_outside_text_window(doc_id, base, start, expected, monkeypatch):
     if base:
