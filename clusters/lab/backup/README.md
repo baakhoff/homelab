@@ -67,8 +67,10 @@ So while any Job in this namespace is active, the alert `BackupRunning`
 (`alerts.yaml`) fires, and kured, which waits while any alert outside its
 ignore list is firing, holds every node. It checks before it cordons, so a
 held node is not drained. The alert goes to Alertmanager's `null` receiver
-and sends no message. It reads the Job, not the clock, so summer time and a
-new schedule change nothing here.
+and sends no message. The Pi's rack display counts firing alerts as problems
+and leaves this one out by name (`hosts/exitnode/oled/`); anything new that
+counts them has to do the same. It reads the Job, not the clock, so summer
+time and a new schedule change nothing here.
 
 Two limits. A run that hangs would hold reboots with it, so the nightly Job
 has a deadline of twenty hours (`activeDeadlineSeconds` in

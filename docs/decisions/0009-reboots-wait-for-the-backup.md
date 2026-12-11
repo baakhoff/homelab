@@ -65,4 +65,6 @@ keeps UTC, so the gap between them changes by an hour twice a year.
   `KubeJobFailed` for as long as the Job is kept, as any failed run does.
 - There is a new alert that fires every night and is sent nowhere. It shows
   in Prometheus and Alertmanager while a backup runs, which is also the
-  simplest way to see the hold.
+  simplest way to see the hold. The Pi's display counts firing alerts as
+  problems and leaves this one out by name; anything new that counts them
+  has to do the same.

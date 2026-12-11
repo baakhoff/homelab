@@ -1,6 +1,9 @@
-# Holds kured's reboots while a backup runs. Nobody is told about this
-# alert: the route in clusters/lab/monitoring/helmrelease.yaml sends it
-# nowhere, and kured is the only thing that reads it.
+# Holds kured's reboots while a backup runs. No message is sent about it:
+# the route in clusters/lab/monitoring/helmrelease.yaml sends it nowhere.
+# What reads firing alerts still sees it: kured, which is what it is for;
+# the Pi's display (hosts/exitnode/oled/oled-status), which leaves it out by
+# name; and the Prometheus and Alertmanager pages, which show it. Anything
+# new that counts firing alerts as problems has to leave this one out too.
 #
 # kured already waits while any alert outside its short ignore list is
 # firing (clusters/lab/kured/helmrelease.yaml), so an alert that fires for
