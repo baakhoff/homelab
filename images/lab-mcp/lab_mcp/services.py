@@ -130,6 +130,10 @@ SERVICES: dict[str, Service] = {
             "metrics", "Prometheus", "the cluster's metrics and firing alerts (read only)",
             _svc("kube-prometheus-stack-prometheus", "monitoring", "/api/v1", ":9090"), read_only=True,
         ),
+        Service(
+            "alerts", "Alertmanager", "alert groups, receivers and silences",
+            _svc("kube-prometheus-stack-alertmanager", "monitoring", "/api/v2", ":9093"), read_only=True,
+        ),
     ]
 }
 
