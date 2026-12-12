@@ -82,9 +82,12 @@ pod's.
 ## Rolling it out
 
 The Deployment names `ghcr.io/baakhoff/sculta:0.4.6`. The workflow
-`.github/workflows/sculta-image.yml` publishes that tag when the image
-changes on `main`, after checking it over HTTP; until it exists, the first
-pod waits in `ImagePullBackOff` and pulls it on its own retry.
+`.github/workflows/sculta-image.yml` can publish a new tag only from
+`main`, after the exact image passes the HTTP tests and Trivy scan. Until
+it exists, the first pod waits in `ImagePullBackOff` and retries. If
+publication fails, check CI before retrying the rollout: rerun on `main`
+after fixing a transient registry or scan error, or revert the Deployment
+to a known-good published tag. The workflow never overwrites an existing tag.
 
 After the first publish, check the package's visibility once: GitHub →
 Packages → `sculta`. The cluster pulls without a secret, so it must be

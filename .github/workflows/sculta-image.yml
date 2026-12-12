@@ -4,8 +4,8 @@
 # build and test, and also run when the worker's manifests, lab-mcp's
 # NetworkPolicy or Deployment, or lab-mcp itself change, since the tests
 # read those or run against the worker. A push to main that changes what
-# goes into the image, or a manual run, also publishes and scans the
-# tested image.
+# goes into the image, or a manual run on main, also scans and may publish
+# the tested image. Production tags are write-once through this workflow.
 name: sculta image
 
 on:
@@ -14,6 +14,7 @@ on:
     paths:
       - images/sculta/Dockerfile
       - images/sculta/THIRD-PARTY-NOTICES
+      - images/sculta/check_ghcr_tag.py
       - .github/workflows/sculta-image.yml
   pull_request:
     paths:
@@ -153,10 +154,10 @@ jobs:
       # The publish job can only get the image after the checks pass. It
       # pushes this image rather than building a different one.
       - name: Save the tested image
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: docker save --output "$RUNNER_TEMP/sculta.tar" sculta:tested
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         with:
           name: sculta-image
           path: ${{ runner.temp }}/sculta.tar
@@ -164,9 +165,13 @@ jobs:
           retention-days: 1
 
   publish:
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: test
+    concurrency:
+      group: sculta-production-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -185,31 +190,36 @@ jobs:
           name: sculta-image
           path: ${{ runner.temp }}
 
+      - name: Check whether the production tag already exists
+        id: release_tag
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SCULTA_VERSION: ${{ steps.version.outputs.version }}
+        run: python3 images/sculta/check_ghcr_tag.py
+
+      # A critical CVE with a fix blocks a new tag. Scan the Docker archive
+      # from the test job, mounted explicitly from the runner's temp path.
+      - name: Scan for critical CVEs with a fix
+        if: steps.release_tag.outputs.absent == 'true'
+        run: |
+          docker run --rm \
+            --mount "type=bind,src=$RUNNER_TEMP/sculta.tar,dst=/scan/sculta.tar,readonly" \
+            mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+            image --input /scan/sculta.tar --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+
       - uses: docker/login-action@v4
+        if: steps.release_tag.outputs.absent == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the tested image
+        if: steps.release_tag.outputs.absent == 'true'
         env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/sculta:${{ steps.version.outputs.version }}
+          SCULTA_VERSION: ${{ steps.version.outputs.version }}
         run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sculta:$SCULTA_VERSION"
           docker load --input "$RUNNER_TEMP/sculta.tar"
-          docker tag sculta:tested "$IMAGE"
-          docker push "$IMAGE"
-
-      # The image just pushed, checked for critical CVEs that a newer package
-      # fixes - the same bar as the cluster's alert
-      # (clusters/lab/monitoring/trivy-rules.yaml). There are no OS packages
-      # in it, so this looks at the binary alone. A red run here means do
-      # not move the cluster to this tag yet; the image is already pushed,
-      # so the check is a warning, not a gate. Trivy's own image, pinned by
-      # digest, as in the other image workflows.
-      - name: Scan for critical CVEs with a fix
-        uses: docker://mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
-        env:
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          args: image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress ghcr.io/${{ github.repository_owner }}/sculta:${{ steps.version.outputs.version }}
+          docker tag sculta:tested "$image"
+          docker push "$image"

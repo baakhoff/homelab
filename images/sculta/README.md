@@ -78,16 +78,20 @@ capabilities and two workers, passes `worker_checks.py` over HTTP. Then
 lab-mcp's image, with pytest added while there is still a network, runs
 lab-mcp's real-worker tests from inside the worker's network namespace
 (`images/lab-mcp/README.md`, "Testing"). Pull requests also run the
-workflow when lab-mcp's code changes. On a
-push to `main` that changes what goes into the image (the Dockerfile, the
-notices or the workflow), or a manual run, it then pushes that same tested
-image, not a rebuild, to
-`ghcr.io/baakhoff/sculta:<version>`, the version being the Dockerfile's
-`ARG SCULTA_VERSION`. Only the publish job can write packages, and it never
-runs for a pull request. A Trivy scan of the pushed image follows, as a
-warning.
+workflow when lab-mcp's code changes. A qualifying push to `main` or a
+manual run on `main` can publish `ghcr.io/baakhoff/sculta:<version>` (the
+Dockerfile's `ARG SCULTA_VERSION`). Other refs never publish. The workflow
+serializes publishers, checks the tag with GHCR credentials, and skips an
+existing tag with a message. If the lookup cannot confirm whether the tag
+exists, it stops. For a new tag, the pinned Trivy image scans the Docker
+archive from the test job; a fixable critical CVE or scan error stops the
+push. The publish job loads and pushes that same archive, not a rebuild.
 
-Nothing is built locally and nothing is pushed by hand.
+Nothing is built locally and nothing is pushed by hand. For a transient
+registry or scanner failure, rerun from `main` after it clears. Never
+replace or delete a published tag to ship different bytes; an image-only
+fix for the same upstream release needs a distinct tag and a matching
+Deployment update.
 
 ## Visibility
 

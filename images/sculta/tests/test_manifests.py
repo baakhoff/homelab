@@ -254,10 +254,30 @@ def test_the_workflow_publishes_only_from_main_and_only_after_the_test():
     test, publish = wf["jobs"]["test"], wf["jobs"]["publish"]
     assert "permissions" not in test
     assert publish["needs"] == "test"
-    assert publish["if"] == "github.event_name != 'pull_request'"
+    gate = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+    assert publish["if"] == gate
+    assert publish["concurrency"] == {"group": "sculta-production-publish", "cancel-in-progress": False}
     assert publish["permissions"] == {"contents": "read", "packages": "write"}
-    pushes = [s for s in publish["steps"] if "docker push" in s.get("run", "")]
-    assert len(pushes) == 1 and "docker build" not in str(publish["steps"])
+    steps = publish["steps"]
+    pushes = [s for s in steps if "docker push" in s.get("run", "")]
+    assert len(pushes) == 1 and "docker build" not in str(steps)
+    upload = next(s for s in test["steps"] if "upload-artifact" in s.get("uses", ""))
+    save = next(s for s in test["steps"] if "docker save" in s.get("run", ""))
+    assert upload["if"] == save["if"] == gate
+    assert '"$RUNNER_TEMP/sculta.tar" sculta:tested' in save["run"]
+    download = next(s for s in steps if "download-artifact" in s.get("uses", ""))
+    assert download["with"]["name"] == upload["with"]["name"]
+    assert download["with"]["path"] == "${{ runner.temp }}"
+    check = next(s for s in steps if "check_ghcr_tag.py" in s.get("run", ""))
+    scan = next(s for s in steps if "aquasec/trivy:" in s.get("run", ""))
+    push, = pushes
+    assert steps.index(download) < steps.index(check) < steps.index(scan) < steps.index(push)
+    assert scan["if"] == push["if"] == f"steps.{check['id']}.outputs.absent == 'true'"
+    assert '$RUNNER_TEMP/sculta.tar,dst=/scan/sculta.tar,readonly' in scan["run"]
+    assert "image --input /scan/sculta.tar" in scan["run"] and "--exit-code 1" in scan["run"]
+    assert "0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c" in scan["run"]
+    assert "continue-on-error" not in scan
+    assert 'docker load --input "$RUNNER_TEMP/sculta.tar"' in push["run"]
 
 
 def test_a_change_to_what_goes_into_the_image_publishes_it():
@@ -269,9 +289,10 @@ def test_a_change_to_what_goes_into_the_image_publishes_it():
     for src in copied:
         assert (DOCKERFILE.parent / src).is_file(), src
         assert f"images/sculta/{src}" in push, src
-    assert {"images/sculta/Dockerfile", ".github/workflows/sculta-image.yml"} <= push
+    assert {"images/sculta/Dockerfile", "images/sculta/check_ghcr_tag.py", ".github/workflows/sculta-image.yml"} <= push
     pr = set(on["pull_request"]["paths"])
-    assert {"images/sculta/**", "clusters/lab/sculta/**", "clusters/lab/lab-mcp/networkpolicy.yaml"} <= pr
+    assert {"images/sculta/**", "clusters/lab/sculta/**", "clusters/lab/lab-mcp/networkpolicy.yaml",
+            "clusters/lab/lab-mcp/deployment.yaml", ".github/workflows/sculta-image.yml"} <= pr
 
 
 def test_the_workflow_runs_the_checks_on_the_real_worker_with_no_network():
