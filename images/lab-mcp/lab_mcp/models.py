@@ -15,8 +15,10 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +32,9 @@ from .core import ToolError
 
 API = services.MANYFOLD_API
 SETUP = services.MANYFOLD_SETUP
-FILES_PER_PAGE = 50  # file details fetched per models_get call
+FILES_PER_PAGE = 50
+REVISIONS_PER_PAGE = 10
+_REVISION_DETAILS = 5  # per group; never guess completeness if it exceeds this
 MAX_COLLECTION_PAGES = 20  # pages of collections walked to find one by name
 MAX_INLINE_SOURCE = 100_000  # characters of Sculta source shown in the answer
 _PARALLEL = 8
@@ -45,6 +49,8 @@ _PUBLIC_ID = re.compile(r"[bcdfghjklmnpqrstvwxz0-9]{12}")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # A Sculta revision saved by models_save: <stem>.<rev>.<part>
 REVISION = re.compile(r"^(?P<stem>[^/]+)\.(?P<rev>r\d{8}T\d{6}Z-[0-9a-f]{8})\.(?P<part>sculta\.txt|3mf|png)$")
+# Manyfold's summary humanizes names (e.g. "Bracket.R20261211t090000z 1a1b1c1d").
+_REVISION_HINT = re.compile(r"\.((?:r\d{8}t\d{6}z))[- ]([0-9a-f]{8})(?=\.|$)", re.I)
 _PARTS = {"sculta.txt": "source", "3mf": "mesh", "png": "preview"}
 _UPLOAD_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
 _MESH_START = b"PK\x03\x04"  # a 3MF file is a zip
@@ -292,23 +298,48 @@ async def _file_details(model_id: str, entries: list[dict[str, Any]]) -> list[di
             row["problem"] = "file name not readable from Manyfold's answer"
         return row
 
-    return list(await asyncio.gather(*(one(entry) for entry in entries)))
+    # Wait for every detail request to finish or be cancelled before returning.
+    results = await asyncio.gather(*(one(entry) for entry in entries), return_exceptions=True)
+    rows = []
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        rows.append(result)
+    return rows
 
 
-def _revisions(rows: list[dict[str, Any]]) -> list[str]:
-    found: dict[str, dict[str, Any]] = {}
+def _revision_groups(entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Find candidate tags in the size-bounded model response, not just its current file page."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        matches = list(_REVISION_HINT.finditer(str(entry.get("name") or "")))
+        if matches:
+            stamp, suffix = matches[-1].groups()
+            rev = "r" + stamp[1:].upper() + "-" + suffix.lower()
+            group = groups.setdefault(rev, [])
+            if len(group) <= _REVISION_DETAILS:  # keep one extra to flag an ambiguous group
+                group.append(entry)
+    return groups
+
+
+def _revisions(rev: str, rows: list[dict[str, Any]]) -> list[str]:
+    found: dict[str, dict[str, str]] = {}
+    unknown = False
     for row in rows:
-        match = REVISION.match(row["filename"])
-        if match:
-            entry = found.setdefault(match["rev"], {"stem": match["stem"], "parts": {}})
-            entry["parts"][_PARTS[match["part"]]] = row["id"]
+        match = REVISION.fullmatch(row["filename"])
+        if match and match["rev"] == rev and row["id"]:
+            found.setdefault(match["stem"], {})[_PARTS[match["part"]]] = row["id"]
+        elif not row["filename"]:
+            unknown = True
     lines = []
-    for rev in sorted(found, reverse=True):
-        parts = found[rev]["parts"]
+    for stem, parts in sorted(found.items()):
         shown = ", ".join(
-            f"{role} [file {parts[role]}]" if role in parts else f"{role} missing" for role in ("source", "mesh", "preview")
+            f"{role} [file {parts[role]}]" if role in parts else f"{role} {'unconfirmed' if unknown else 'missing'}"
+            for role in ("source", "mesh", "preview")
         )
-        lines.append(f"- {rev}  {found[rev]['stem']}: {shown}")
+        lines.append(f"- {rev}  {stem}: {shown}")
+    if unknown and not lines:
+        lines.append(f"- {rev}: file details unavailable; revision not confirmed")
     return lines
 
 
@@ -317,8 +348,10 @@ async def _download(model_id: str, filename: str) -> tuple[Path, str, bytes | No
     headers = {**await services._manyfold_headers(), "Accept": "*/*"}
     limit = core.MAX_FILE_BYTES
     core.sweep()
-    final = core.work_path(f"{model_id}-{Path(filename).name}")
-    part = final.with_name(final.name + ".part")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".glb", ".gltf", ".obj", ".stl", ".3mf", ".step", ".stp", ".png", ".svg", ".txt"}:
+        suffix = ".bin"
+    part = None
     keep_text = filename.endswith(".sculta.txt")
     text = bytearray()
     digest = hashlib.sha256()
@@ -337,8 +370,9 @@ async def _download(model_id: str, filename: str) -> tuple[Path, str, bytes | No
             if declared.isdigit() and int(declared) > limit:
                 raise ToolError(f"the file is larger than the {limit >> 20} MB limit")
             size = 0
-            with part.open("wb") as out:
-                async for chunk in response.aiter_bytes():
+            with tempfile.NamedTemporaryFile(dir=core.WORK, prefix=".manyfold-", suffix=".part", delete=False) as out:
+                part = Path(out.name)
+                async for chunk in response.aiter_bytes(chunk_size=64 << 10):
                     size += len(chunk)
                     if size > limit:
                         raise ToolError(f"the file is larger than the {limit >> 20} MB limit")
@@ -346,14 +380,23 @@ async def _download(model_id: str, filename: str) -> tuple[Path, str, bytes | No
                     digest.update(chunk)
                     if keep_text and size <= core.MAX_TEXT_BYTES:
                         text += chunk
-            part.replace(final)
+        for _ in range(3):
+            final = core.WORK / f"manyfold-{secrets.token_hex(16)}{suffix}"
+            try:
+                os.link(part, final)  # atomic publication, never replaces an existing name
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise ToolError("could not allocate a new workspace file name; try again")
     except httpx.TimeoutException:
         raise ToolError("Manyfold did not answer the download in time")
     except httpx.HTTPError as exc:
         raise ToolError(f"the download from Manyfold failed: {type(exc).__name__}")
     finally:
-        part.unlink(missing_ok=True)
-    source = bytes(text) if keep_text and final.stat().st_size <= core.MAX_TEXT_BYTES else None
+        if part is not None:
+            part.unlink(missing_ok=True)
+    source = bytes(text) if keep_text and size <= core.MAX_TEXT_BYTES else None
     return final, digest.hexdigest(), source
 
 
@@ -413,7 +456,17 @@ async def models_get(model_id: str, file: str = "", page: int = 1) -> str:
     entries = [part for part in model.get("hasPart") or [] if isinstance(part, dict)]
     pages = max(1, -(-len(entries) // FILES_PER_PAGE))
     shown = entries[(page - 1) * FILES_PER_PAGE : page * FILES_PER_PAGE]
-    rows = await _file_details(model_id, shown)
+    groups = _revision_groups(entries)
+    rev_pages = -(-len(groups) // REVISIONS_PER_PAGE)
+    tags = sorted(groups, reverse=True)[(page - 1) * REVISIONS_PER_PAGE : page * REVISIONS_PER_PAGE]
+
+    def key(entry: dict[str, Any]) -> str | int:
+        return _id_from(entry.get("@id"), "/model_files/") or id(entry)
+
+    candidates = (entry for tag in tags if len(groups[tag]) <= _REVISION_DETAILS for entry in groups[tag])
+    selected = {key(entry): entry for entry in (*shown, *candidates)}
+    details = dict(zip(selected, await _file_details(model_id, list(selected.values()))))
+    rows = [details[key(entry)] for entry in shown]
     lines = [f"{model.get('name') or '(no name)'}  [id {model_id}]"]
     if model.get("@id"):
         lines.append(f"Link: {model['@id']}")
@@ -425,10 +478,15 @@ async def models_get(model_id: str, file: str = "", page: int = 1) -> str:
     collections = [_id_from(ref.get("@id"), "/collections/") for ref in model.get("isPartOf") or [] if isinstance(ref, dict)]
     if any(collections):
         lines.append("Collections (ids): " + ", ".join(c for c in collections if c))
-    revisions = _revisions(rows)
-    if revisions:
-        lines.append("Sculta revisions on this page, newest first (open a source with models_get(model_id, file=<its file id>)):")
-        lines += revisions
+    if tags:
+        lines.append(f"Sculta revisions (page {page} of {rev_pages}, newest first; open a source with models_get(model_id, file=<its file id>)):")
+        for tag in tags:
+            if len(groups[tag]) > _REVISION_DETAILS:
+                lines.append(f"- {tag}: too many candidate files to confirm this revision")
+            else:
+                lines += _revisions(tag, [details[key(entry)] for entry in groups[tag]])
+        if page < rev_pages:
+            lines.append(f'More revisions: models_get(model_id="{model_id}", page={page + 1})')
     first = (page - 1) * FILES_PER_PAGE + 1
     if not entries:
         lines.append("Files: none yet.")
@@ -565,16 +623,35 @@ def _errors_of(body: bytes) -> str:
     return ("; ".join(shown))[:200]
 
 
-async def _verify(model_id: str, parts: list[_Part]) -> None:
-    """Read each file back until all match, one differs, or the wait is over."""
-    deadline = time.monotonic() + SAVE_WAIT_SECONDS
+async def _verify(model_id: str, parts: list[_Part], rev: str = "") -> tuple[str, str]:
+    """One absolute deadline for read-back, including authentication and optional metadata."""
+    deadline = asyncio.get_running_loop().time() + SAVE_WAIT_SECONDS
+    try:
+        async with asyncio.timeout_at(deadline):
+            await _poll_parts(model_id, parts, deadline)
+            if rev:
+                return await _model_facts(model_id, parts, rev)
+    except TimeoutError:
+        for part in parts:
+            if part.state == "pending":
+                last = f"; last check: {part.note}" if part.note else ""
+                part.note = f"verification deadline reached ({SAVE_WAIT_SECONDS:g} s){last}"
+    return "", ""
+
+
+async def _poll_parts(model_id: str, parts: list[_Part], deadline: float) -> None:
+    loop = asyncio.get_running_loop()
     while True:
         for part in parts:
             if part.state != "pending":
                 continue
             try:
                 headers = {**await services._manyfold_headers(), "Accept": "*/*"}
+                if loop.time() >= deadline:
+                    raise TimeoutError
                 status, _, data = await _request("GET", _raw_path(model_id, part.filename), headers, limit=len(part.data))
+                if loop.time() >= deadline:
+                    raise TimeoutError
             except ToolError as exc:
                 part.note = f"could not read it back: {exc}"
                 continue
@@ -594,7 +671,7 @@ async def _verify(model_id: str, parts: list[_Part]) -> None:
                 part.note = ""
             else:
                 part.note = f"reading it back answered HTTP {status}"
-        if all(part.state != "pending" for part in parts) or time.monotonic() >= deadline:
+        if all(part.state != "pending" for part in parts):
             return
         await asyncio.sleep(SAVE_POLL_SECONDS)
 
@@ -736,8 +813,7 @@ async def models_save(name: str, code: str, model_id: str = "", tags: list[str] 
             )
         new = True
 
-    await _verify(model_id, parts)
-    link, model_name = await _model_facts(model_id, parts, rev)
+    link, model_name = await _verify(model_id, parts, rev)
     shown = f"{(model_name or name)!r} [id {model_id}]"
     where = "as a new model" if new else "added to the existing model"
     verified = sum(part.state == "verified" for part in parts)

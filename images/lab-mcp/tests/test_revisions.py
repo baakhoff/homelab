@@ -336,7 +336,12 @@ def test_a_revision_is_saved_found_read_back_and_followed_by_the_next(lab, worke
     assert not failed and source_in(text) == V1
     for role, filename in (("mesh", files1[1]), ("preview", files1[2])):
         failed, text = ask(lab, worker, "models_get", model_id=model_id, file=ids1[role])
-        copy = (tmp_path / f"{model_id}-{filename}").read_bytes()
+        workspace_name = text.split("/files/", 1)[1].splitlines()[0]
+        assert re.fullmatch(r"manyfold-[0-9a-f]{32}\.(?:3mf|png)", workspace_name)
+        assert workspace_name.endswith("." + filename.rsplit(".", 1)[1])
+        copy = (tmp_path / workspace_name).read_bytes()
+        got = lab.http.get(f"/files/{workspace_name}", headers=HEADERS)
+        assert got.status_code == 200 and got.content == copy
         assert not failed and copy == stored[filename] and hashlib.sha256(copy).hexdigest() in text
 
     # The next revision goes into the same model under new names; the first stays as it was.
@@ -367,7 +372,7 @@ def test_a_revision_is_saved_found_read_back_and_followed_by_the_next(lab, worke
     # The log has one line per call with sizes and outcomes; no code, name, search or file name anywhere.
     out, err = capfd.readouterr()
     lines = [json.loads(line) for line in out.splitlines() if line.startswith('{"event": "lab-mcp"')]
-    assert [(line["tool"], line["ok"]) for line in lines] == [
+    assert [(line["tool"], line["ok"]) for line in lines if line["tool"] != "http_get_file"] == [
         ("models_save", True), ("models_search", True), ("models_get", True), ("models_get", True),
         ("models_get", True), ("models_get", True), ("models_save", True), ("models_get", True),
         ("models_get", True), ("models_get", True), ("sculta_eval", False),

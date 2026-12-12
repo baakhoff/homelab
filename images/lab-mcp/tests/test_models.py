@@ -564,6 +564,24 @@ def test_get_lists_real_file_names_sizes_and_revisions_newest_first(manyfold):
     assert all(e["method"] == "GET" and "/raw/" not in e["path"] for e in manyfold.log)
 
 
+def test_revision_view_groups_across_file_pages_before_sorting_and_stays_bounded(manyfold):
+    # Newest revision ends on page three of the ordinary files; no page contains the whole group.
+    files = [(f"bracket.{OLD}.sculta.txt", b"old"), (f"bracket.{OLD}.3mf", MESH), (f"bracket.{OLD}.png", PNG)]
+    files += [(f"other-{i}.stl", b"") for i in range(46)]
+    files += [(f"bracket.{NEWER}.sculta.txt", b"new"), (f"bracket.{NEWER}.3mf", MESH)]
+    files += [(f"more-{i}.obj", b"") for i in range(100)]
+    files += [(f"bracket.{NEWER}.png", PNG)]
+    mid = manyfold.add_model("Bracket", files=files)
+    text = run(lambda: models.models_get(mid))
+    newer, older = text.index(f"- {NEWER}"), text.index(f"- {OLD}")
+    for suffix in ("sculta.txt", "3mf", "png"):
+        assert f"[file {manyfold.file_id(mid, f'bracket.{NEWER}.{suffix}')}]" in text[newer:older]
+    assert "missing" not in text[newer:older]
+    assert "Files 1-50" in text and "more-0.obj" not in text
+    requests = manyfold.requests("GET", f"/models/{mid}/model_files/")
+    assert 1 <= len(requests) <= 100 and len({r["path"] for r in requests}) == len(requests)
+
+
 def test_get_gives_the_exact_source_and_a_workspace_copy(manyfold, tmp_path):
     mid = manyfold.add_model("Bracket", files=[(f"bracket.{NEWER}.sculta.txt", SOURCE.encode())])
     fid = manyfold.file_id(mid, f"bracket.{NEWER}.sculta.txt")
@@ -592,6 +610,66 @@ def test_get_fetches_a_file_by_name_with_spaces_and_hash_safely(manyfold, tmp_pa
     assert saved.read_bytes() == b"solid synthetic\n"
     assert "/files/" in text and saved.name in text
     assert sha(b"solid synthetic\n") in text
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_same_basename_sources_keep_independent_links_and_hashes(tmp_path, monkeypatch, overlap):
+    from starlette.testclient import TestClient
+    from lab_mcp import app
+
+    names = ["first/design.sculta.txt", "second/design.sculta.txt"]
+    payload = [b"body = box(1, 2, 3)\n", b"body = box(4, 5, 6)\n"]
+    mid = "aaaa0000bbbb"
+
+    async def go():
+        ready = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+
+        class Stream(httpx.AsyncByteStream):
+            def __init__(self, i):
+                self.i = i
+
+            async def __aiter__(self):
+                ready[self.i].set()
+                await release[self.i].wait()
+                yield payload[self.i]
+
+        async def reply(request):
+            assert request.url.host == "127.0.0.1"
+            i = 0 if request.url.path.endswith(names[0]) else 1
+            return httpx.Response(200, stream=Stream(i))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+            monkeypatch.setattr(core, "client", lambda: client)
+            first = asyncio.create_task(models.models_get(mid, names[0]))
+            await asyncio.wait_for(ready[0].wait(), 2)
+            if overlap:
+                second = asyncio.create_task(models.models_get(mid, names[1]))
+                await asyncio.wait_for(ready[1].wait(), 2)
+            release[0].set()
+            a = await asyncio.wait_for(first, 2)
+            release[1].set()
+            b = await asyncio.wait_for(second if overlap else models.models_get(mid, names[1]), 2)
+            return a, b
+
+    async def headers():
+        return {}
+
+    monkeypatch.setattr(core, "WORK", tmp_path)
+    monkeypatch.setattr(models, "_origin", lambda: "http://127.0.0.1")
+    monkeypatch.setattr(services, "_manyfold_headers", headers)
+    token = "fixture-transfer-token-123456"
+    monkeypatch.setenv("MCP_TOKEN", token)
+    answers = asyncio.run(go())
+    paths = [answer.split("/files/", 1)[1].splitlines()[0] for answer in answers]
+    assert len(set(paths)) == 2
+    with TestClient(app.build_app()) as client:
+        for path, answer, source, original in zip(paths, answers, payload, names):
+            assert path.endswith(".txt") and mid not in path and "design" not in path
+            assert original in answer and source.decode() in answer and sha(source) in answer
+            read = client.get(f"/files/{path}", headers={"Authorization": f"Bearer {token}"})
+            assert read.status_code == 200 and read.content == source
+    assert {p.name for p in tmp_path.iterdir()} == set(paths)
 
 
 def test_get_refuses_a_file_over_the_limit_and_keeps_no_part(manyfold, tmp_path, monkeypatch):
@@ -780,6 +858,61 @@ def test_repeated_and_concurrent_saves_add_separate_revisions(manyfold, sculta, 
 def test_a_late_import_is_waited_for(manyfold, sculta, saving):
     manyfold.delay = 0.5
     assert run(lambda: models.models_save(name="Bracket", code=SOURCE)).startswith("Saved revision")
+
+
+@pytest.mark.parametrize("phase", ["auth", "read"])
+def test_verify_deadline_cancels_the_stalled_step_and_preserves_verified_files(monkeypatch, phase):
+    parts = [models._Part(role, name, body) for role, name, body in (
+        ("source", "bracket.sculta.txt", b"source"), ("mesh", "bracket.3mf", MESH), ("preview", "bracket.png", PNG),
+    )]
+    requests, cancelled = [], []
+    monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 0.02)
+
+    async def stall():
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            cancelled.append(phase)
+            raise
+
+    async def auth():
+        if phase == "auth" and requests:
+            await stall()
+        return {}
+
+    async def read(method, path, headers, **kwargs):
+        requests.append(path)
+        if path.endswith(".sculta.txt"):
+            return 200, httpx.Headers(), parts[0].data
+        await stall()
+        return 404, httpx.Headers(), b""
+
+    monkeypatch.setattr(services, "_manyfold_headers", auth)
+    monkeypatch.setattr(models, "_request", read)
+    asyncio.run(models._verify("aaaa0000bbbb", parts))
+    assert cancelled == [phase]
+    assert len(requests) == (1 if phase == "auth" else 2)
+    assert [part.state for part in parts] == ["verified", "pending", "pending"]
+    assert all("deadline" in part.note for part in parts[1:])
+
+
+def test_verified_save_does_not_wait_for_optional_model_facts(manyfold, sculta, saving, monkeypatch):
+    cancelled = []
+    monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 0.3)
+
+    async def stall(*args):
+        try:
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        return "unused", "wrong name"
+
+    monkeypatch.setattr(models, "_model_facts", stall)
+    text = run(lambda: models.models_save("Bracket", SOURCE))
+    assert cancelled == [True]
+    assert "as a new model 'Bracket'" in text and text.count(": verified,") == 3
+    assert "wrong name" not in text
 
 
 def test_an_import_that_does_not_finish_is_pending_not_saved(manyfold, sculta, saving, monkeypatch):
