@@ -748,12 +748,51 @@ def test_a_failed_sculta_call_logs_its_kind_not_its_text(worker, capsys):
     assert line["run"]["worker_status"] == 422
 
 
+@pytest.mark.parametrize("sent", [False, True])
+def test_worker_timeout_counts_dispatch_not_gate_wait(monkeypatch, capsys, sent):
+    seen = []
+
+    async def reply(request):
+        seen.append(request.url.path)
+        raise httpx.ReadTimeout("synthetic timeout before headers", request=request)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+            monkeypatch.setattr(core, "client", lambda: http)
+            monkeypatch.setattr(sculta, "SCULTA_URL", "http://127.0.0.1")
+            monkeypatch.setattr(sculta, "TIMEOUT", 0.02)
+            gate = asyncio.Semaphore(int(sent))
+            monkeypatch.setattr(sculta, "_gate", lambda: gate)
+            with pytest.raises(core.ToolError, match="did not finish in time"):
+                await _logged(sculta.sculta_eval)(code=CODE)
+
+    run(go())
+    event = json.loads(capsys.readouterr().out)
+    assert event["run"]["failure_kind"] == "timeout"
+    assert "worker_status" not in event["run"]
+    assert event["run"].get("requests", 0) == len(seen) == int(sent)
+
+
 def test_each_call_has_its_own_run_id_so_the_warehouse_counts_it_once(worker, capsys):
     worker.replies += [observation(), observation()]
     run(_logged(sculta.sculta_eval)(code=CODE))
     run(_logged(sculta.sculta_eval)(code=CODE))
     first, second = (json.loads(line)["run"]["run_id"] for line in capsys.readouterr().out.splitlines())
     assert first != second
+
+
+def test_a_saved_revision_refuses_an_oversized_3mf_model_entry(worker, monkeypatch):
+    monkeypatch.setattr(sculta, "MAX_RESULT_BYTES", 4096)
+    blob = io.BytesIO()
+    with zipfile.ZipFile(blob, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(io.BytesIO(threemf())) as valid:
+            model = valid.read("3D/3dmodel.model")
+        archive.writestr("3D/3dmodel.model", model + b" " * 4096)
+    assert len(blob.getvalue()) < sculta.MAX_RESULT_BYTES
+    worker.replies += [observation(), mesh_file("3mf", body=blob.getvalue()), mesh_file("png")]
+    with pytest.raises(core.ToolError, match="3MF model entry is too large"):
+        run(sculta.revision_outputs(CODE))
+    assert len(worker.seen) == 2
 
 
 def test_models_save_logs_the_revision_run_it_made(worker, capsys):

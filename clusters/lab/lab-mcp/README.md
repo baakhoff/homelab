@@ -124,13 +124,22 @@ like cobalt, never through `api_call`.
 - **Limits.** Code up to 100,000 characters; an input file up to 12 MiB
   (the worker takes 16 MiB per request, and base64 grows a file by a
   third); an answer up to 64 MiB; 120 s per worker request; two worker
-  requests at a time from this pod. The worker answers 503 when its queue
-  is full; the tool says so.
+  requests at a time from this pod. To bound memory in the 1 GiB pod,
+  inspect, preview, export, process and save share one slot for their
+  entire call, including save read-back. If that slot is taken, retry
+  after the active tool finishes. The worker also returns 503 when its
+  own queue is full.
 
 The model tools (`models_search`, `models_get`, `models_save`) work with the
 Sculta source kept beside each design in Manyfold: `models_get` gives the
 code back for the six tools above, and `models_save` stores a new revision
-as the code, a 3MF and a preview, made from one strict millimetre run.
+as the code, a 3MF and a preview. The worker evaluates the same source
+three times, all strict and in millimetres: inspect the part, export the
+3MF, then render the PNG. lab-mcp compares the exports' reported vertex
+and face counts and closed/manifold status to the inspection. It also
+checks the 3MF's declared unit and its vertex and triangle counts. It
+does not compare every coordinate or the preview pixels. After upload,
+`models_save` checks that Manyfold returns the exact bytes of all three files.
 `models_save` is off until `MANYFOLD_SAVE_ENABLED=true` is in the Secret;
 the steps, and the scopes the Manyfold key needs for it, are in
 [`clusters/lab/manyfold/README.md`](../manyfold/README.md#sculta-revisions).
@@ -211,14 +220,22 @@ about the work, with no code, no names and no file names:
 A failed call has `failure_kind` in `run` (`invalid_input`, `rejected`,
 `script_error`, `unit_changed`, `ambiguous_part`, `not_printable`,
 `too_large`, `timeout`, `busy`, `unreachable`, `worker_error`, `bad_answer`,
-`exists`) in place of the error text. `ods.sculta_runs` keeps these lines as one typed row per
-call, for good (`pipelines/README.md`).
+`exists`, `disabled`, `tool_error`) in place of the error text. The worker
+request count includes attempts that timed out before headers arrived,
+not time waiting for a slot. If the last attempt got no headers, its
+status is absent. `ods.sculta_runs` keeps one typed row per call to the
+six Sculta tools and `models_save`, including a disabled save
+(`pipelines/README.md`).
 
 The libraries under the server write lines of their own: the HTTP
 client's for each request it makes, with the address, and the MCP
 library's for a failed call, with the error. While one of these nine
 tools runs, both are dropped, since they would carry search words, file
-names or code. For every other tool they stay.
+names or code. For every other tool they stay. The inherited `/files`
+route and HTTP access logs can still record caller-chosen Sculta output
+names on download; use generated names if the name is private. Files
+copied by `models_get` use an opaque workspace name with a safe extension,
+not the Manyfold name or model ID.
 
 ```sql
 SELECT ts, JSONExtractString(body, 'tool') AS tool, JSONExtractRaw(body, 'args') AS args

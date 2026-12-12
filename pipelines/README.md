@@ -98,9 +98,13 @@ Seven patterns cover the sources:
 - **Streams** (Home Assistant, logs, Kubernetes events) - incremental: each
   run appends what arrived since the last. `ods.searxng_searches` and
   `ods.sculta_runs` read their lines out of `ods.logs` and keep them past
-  its 90 days. `ods.sculta_runs` is one row per Sculta call in lab-mcp,
-  kept once by its `run_id`: units, formats, sizes and checks, never the
-  code or any name (`clusters/lab/lab-mcp/README.md`).
+  its 90 days. `ods.sculta_runs` keeps one row per Sculta tool call or
+  `models_save`, including a disabled save, deduplicated by `run_id`. It
+  stores units, formats, sizes and checks, never the code or any name
+  (`clusters/lab/lab-mcp/README.md`). Its `full_refresh: false` keeps dbt
+  from replacing the archive on `--full-refresh`. If the table is lost or
+  dropped, runs that have expired from `ods.logs` cannot be rebuilt from
+  it; recover them from a warehouse backup that contains the archive.
 
 Money stays in its own currency everywhere: nothing sums dinars and euros
 into one number (`dm.household_daily` carries a currency -> amount map).

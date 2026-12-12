@@ -13,6 +13,7 @@ The "real worker" cases are skipped unless SCULTA_WORKER_URL is set; the
 sculta image workflow sets it, with the pinned worker on loopback.
 """
 
+import asyncio
 import hashlib
 import inspect
 import io
@@ -29,7 +30,7 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 from test_models import manyfold, saving  # noqa: F401  (fixtures: the fake Manyfold, and saving switched on)
-from test_sculta import Worker, invariants, mesh_file, observation, png, refused
+from test_sculta import Worker, invariants, mesh_file, observation, png, refused, worker as fixture_worker
 
 from lab_mcp import app, core, models, sculta, tools
 
@@ -306,7 +307,7 @@ def test_a_revision_is_saved_found_read_back_and_followed_by_the_next(lab, worke
                                                                       capfd, caplog):
     caplog.set_level(logging.INFO)
 
-    # The first revision makes a new model: exact source, 3MF and preview, from one strict mm run.
+    # The first revision makes a new model: exact source, 3MF and preview, with three strict mm evaluations.
     failed, saved = ask(lab, worker, "models_save", name=NAME, code=V1)
     assert not failed, saved
     first = re.search(rf"Saved revision ({REV}) as a new model '{NAME}' \[id ([a-z0-9]{{12}})\]", saved)
@@ -393,3 +394,80 @@ def test_the_other_tools_still_log_each_request_and_failure(lab, manyfold, caplo
     assert f"HTTP Request: GET {manyfold.url}/models" in caplog.text
     failed, text = lab.call("api_call", service="no-such-service", method="GET", path="/")
     assert failed and "Tool 'api_call' failed" in caplog.text
+
+
+def test_disabled_save_has_a_private_run_before_contacting_either_service(lab, capsys, monkeypatch):
+    monkeypatch.delenv("MANYFOLD_SAVE_ENABLED", raising=False)
+    failed, message = lab.call("models_save", name=NAME, code=V1)
+    assert failed and "switched off" in message and not lab.sent
+    raw = capsys.readouterr().out
+    event, = [json.loads(line) for line in raw.splitlines() if line.startswith('{"event": "lab-mcp"')]
+    assert not event["ok"] and event["error"] == "ToolError"
+    assert re.fullmatch(r"[0-9a-f]{16}", event["run"]["run_id"])
+    assert event["run"]["failure_kind"] == "disabled" and not event["run"].get("requests")
+    assert not PRIVATE.search(raw)
+
+
+@pytest.mark.parametrize("active", ["process", "inspect", "save"])
+def test_heavy_admission_precedes_reads_and_holds_through_save_verification(
+    active, fixture_worker, manyfold, saving, tmp_path, monkeypatch, capsys,
+):
+    (tmp_path / "fixture.stl").write_bytes(mesh_file("stl")[3])
+    fixture_worker.replies[:] = [forma] * 10
+    original = sculta._input_file
+    reads = []
+
+    def read_mesh(name):
+        reads.append(name)
+        return original(name)
+
+    monkeypatch.setattr(sculta, "_input_file", read_mesh)
+    calls = {
+        "process": lambda: sculta.sculta_process(file="fixture.stl"),
+        "inspect": lambda: sculta.sculta_inspect(file="fixture.stl"),
+        "save": lambda: models.models_save(NAME, V1),
+    }
+
+    async def go():
+        arrived, release = asyncio.Event(), asyncio.Event()
+        blocked = False
+
+        async def stall(request):
+            nonlocal blocked
+            assert request.url.host == "127.0.0.1"
+            hold = ("/raw/" in request.url.path if active == "save"
+                    else request.url.path in ("/v1/process", "/v1/eval"))
+            if hold and not blocked:
+                blocked = True
+                arrived.set()
+                await release.wait()
+
+        async with httpx.AsyncClient(trust_env=False, event_hooks={"request": [stall]}) as http:
+            monkeypatch.setattr(core, "client", lambda: http)
+            first = asyncio.create_task(calls[active]())
+            others = []
+            try:
+                await asyncio.wait_for(arrived.wait(), 3)
+                if active == "save":
+                    assert len(fixture_worker.seen) == 3 and len(manyfold.models) == 1
+                others = [asyncio.create_task(app._logged(fn)(**args)) for fn, args in (
+                    (sculta.sculta_process, {"file": "fixture.stl"}),
+                    (sculta.sculta_inspect, {"file": "fixture.stl"}),
+                    (models.models_save, {"name": NAME, "code": V1}),
+                )]
+                done, waiting = await asyncio.wait(others, timeout=0.2)
+                assert reads == ([] if active == "save" else ["fixture.stl"])
+                assert not waiting
+                assert all(isinstance(task.exception(), core.ToolError) and "busy" in str(task.exception()) for task in done)
+            finally:
+                for task in others:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*others, return_exceptions=True)
+                release.set()
+                await asyncio.wait_for(first, 3)
+            assert "Saved" in await calls["process"]()
+
+    asyncio.run(go())
+    busy = [json.loads(line)["run"] for line in capsys.readouterr().out.splitlines() if line.startswith('{"event": "lab-mcp"')]
+    assert len(busy) == 3 and all(run["failure_kind"] == "busy" and not run.get("requests") for run in busy)

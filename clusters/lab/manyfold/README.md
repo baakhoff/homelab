@@ -215,6 +215,11 @@ writes to the NAS directly. A save counts only when every file, read back
 from Manyfold, matches what was sent. Otherwise the answer says which files
 are pending or differ, with their names, ids and sha256, and how to check.
 
+`models_get` groups revisions before paging by newest first, separately
+from the ordinary file list. It does not guess whether a group is complete
+if the file details could not be confirmed. Each download gets its own
+opaque workspace link, even if two library files have the same basename.
+
 **How it signs in.** With the same `lab-mcp` key (`MANYFOLD_CLIENT_ID`,
 `MANYFOLD_CLIENT_SECRET`), as two kinds of token:
 
@@ -293,8 +298,9 @@ on the test machine, with made-up data; on pull requests, CI also runs a
 save and its read-back against that stand-in with the real Sculta worker
 making the 3MF and the preview (`images/lab-mcp/README.md`, "Testing").
 Not checked against the lab's own server: signing in with these scopes;
-how long its background jobs take (a save waits up to two minutes, then
-reports the files still missing as pending); its page size; whether it
+how long its background jobs take (verification has one two-minute deadline,
+including authentication and optional model details; files not verified by
+then are reported as pending); its page size; whether it
 gives a new model's address as a path or a full URL (both are handled);
 the exact labels in its settings. A save that fails after uploading leaves
 the uploads in no model and not in the library; whether Manyfold ever

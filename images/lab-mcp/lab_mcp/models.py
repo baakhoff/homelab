@@ -29,6 +29,7 @@ import httpx
 
 from . import core, services
 from .core import ToolError
+from .sculta import MAX_CODE_CHARS, _note, heavy_call
 
 API = services.MANYFOLD_API
 SETUP = services.MANYFOLD_SETUP
@@ -625,13 +626,16 @@ def _errors_of(body: bytes) -> str:
 
 async def _verify(model_id: str, parts: list[_Part], rev: str = "") -> tuple[str, str]:
     """One absolute deadline for read-back, including authentication and optional metadata."""
-    deadline = asyncio.get_running_loop().time() + SAVE_WAIT_SECONDS
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SAVE_WAIT_SECONDS
     try:
         async with asyncio.timeout_at(deadline):
             await _poll_parts(model_id, parts, deadline)
-            if rev:
+            if rev and loop.time() < deadline:
                 return await _model_facts(model_id, parts, rev)
     except TimeoutError:
+        if any(part.state == "pending" for part in parts):
+            _note(failure_kind="timeout")
         for part in parts:
             if part.state == "pending":
                 last = f"; last check: {part.note}" if part.note else ""
@@ -645,6 +649,8 @@ async def _poll_parts(model_id: str, parts: list[_Part], deadline: float) -> Non
         for part in parts:
             if part.state != "pending":
                 continue
+            if loop.time() >= deadline:
+                raise TimeoutError
             try:
                 headers = {**await services._manyfold_headers(), "Accept": "*/*"}
                 if loop.time() >= deadline:
@@ -712,15 +718,21 @@ def _part_line(part: _Part) -> str:
 async def models_save(name: str, code: str, model_id: str = "", tags: list[str] | str | None = None) -> str:
     """Save Sculta source (self-contained, mm) into the 3D model library (Manyfold) as one revision: the exact source (.sculta.txt), a 3MF and a PNG preview, under new unique names. Without model_id it makes a new model called `name`; with model_id (from models_search or models_get) it adds the revision to that exact model and never replaces its files. Each file is read back and compared before the save counts as done. Off unless the server has MANYFOLD_SAVE_ENABLED=true."""
     if not _save_enabled():
+        _note(failure_kind="disabled")
         raise ToolError(
             "saving to Manyfold is switched off on this server: it needs MANYFOLD_SAVE_ENABLED=true and an API app "
             f"allowed read, write and upload; see {SETUP}. Nothing was saved."
         )
+    return await _save_revision(name, code, model_id, tags)
+
+
+@heavy_call
+async def _save_revision(name: str, code: str, model_id: str, tags: list[str] | str | None) -> str:
     name = str(name or "").strip()
     if not name or len(name) > 200 or any(ord(ch) < 32 for ch in name):
         raise ToolError("name must be one line of 1 to 200 characters")
-    if not isinstance(code, str) or not code.strip():
-        raise ToolError("code must be the whole Sculta source to save")
+    if not isinstance(code, str) or len(code) > MAX_CODE_CHARS or not code.strip():
+        raise ToolError(f"code must be the whole Sculta source to save, up to {MAX_CODE_CHARS} characters")
     try:
         source = code.encode("utf-8")
     except UnicodeEncodeError:

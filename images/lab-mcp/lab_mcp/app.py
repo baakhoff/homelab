@@ -6,6 +6,7 @@ import functools
 import hmac
 import logging
 import os
+import secrets
 import time
 from typing import Any
 
@@ -38,6 +39,7 @@ PRIVATE_TOOLS = frozenset({
     "sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec",
     "models_search", "models_get", "models_save",
 })
+PROJECTED_TOOLS = PRIVATE_TOOLS - {"models_search", "models_get"}
 
 
 class _QuietForPrivateTools(logging.Filter):
@@ -69,20 +71,23 @@ def _size_only(value: Any) -> Any:
 
 def _logged(fn: Any) -> Any:
     private = fn.__name__ in PRIVATE_TOOLS
+    projected = fn.__name__ in PROJECTED_TOOLS
 
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         started = time.monotonic()
+        facts: dict[str, Any] = {"run_id": secrets.token_hex(8)} if projected else {}
         shown = {
             key: (_size_only(value) if private else f"<{len(str(value))} chars>" if key in _QUIET else str(value)[:300])
             for key, value in kwargs.items() if value not in (None, "", [], {})
         }
-        facts: dict[str, Any] = {}
         extra: dict[str, Any] = {}
         noted = sculta.RUN.set(facts) if private else None
         try:
             result = await fn(*args, **kwargs)
         except Exception as exc:
+            if projected:
+                facts.setdefault("failure_kind", "tool_error")
             if private and facts:
                 extra["run"] = facts
             core.log(tool=fn.__name__, ok=False, ms=round((time.monotonic() - started) * 1000), args=shown,

@@ -565,7 +565,7 @@ def test_get_lists_real_file_names_sizes_and_revisions_newest_first(manyfold):
 
 
 def test_revision_view_groups_across_file_pages_before_sorting_and_stays_bounded(manyfold):
-    # Newest revision ends on page three of the ordinary files; no page contains the whole group.
+    # The newest revision spans three different ordinary file pages.
     files = [(f"bracket.{OLD}.sculta.txt", b"old"), (f"bracket.{OLD}.3mf", MESH), (f"bracket.{OLD}.png", PNG)]
     files += [(f"other-{i}.stl", b"") for i in range(46)]
     files += [(f"bracket.{NEWER}.sculta.txt", b"new"), (f"bracket.{NEWER}.3mf", MESH)]
@@ -842,11 +842,13 @@ def test_save_appends_a_revision_and_leaves_the_model_s_files_alone(manyfold, sc
 
 def test_repeated_and_concurrent_saves_add_separate_revisions(manyfold, sculta, saving):
     mid = manyfold.add_model("Bracket")
-    first, second = run(lambda: asyncio.gather(
-        models.models_save(name="Bracket", code=SOURCE, model_id=mid),
-        models.models_save(name="Bracket", code=SOURCE, model_id=mid),
-    ))
-    third = run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid))
+    async def save():
+        return await models.models_save(name="Bracket", code=SOURCE, model_id=mid)
+
+    first, busy = run(lambda: asyncio.gather(save(), save(), return_exceptions=True))
+    assert isinstance(busy, core.ToolError) and "busy" in str(busy)
+    assert len(manyfold.names(mid)) == 3
+    second, third = run(save), run(save)
     names = manyfold.names(mid)
     assert len(names) == 9 == len(set(names))
     assert len({REV.search(n).group() for n in names}) == 3

@@ -18,19 +18,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import io
 import json
 import math
 import os
 import re
 import secrets
+import threading
 import time
 import weakref
 import zipfile
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, ParamSpec, TypeVar
 
 import httpx
 
@@ -91,23 +94,14 @@ _PNG = b"\x89PNG\r\n\x1a\n"
 _GATES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
 
 
-def _run() -> dict[str, Any] | None:
-    """This call's facts, given a run_id on first use: the warehouse
-    counts each call once by it (ods.sculta_runs)."""
-    run = RUN.get()
-    if run is not None and "run_id" not in run:
-        run["run_id"] = secrets.token_hex(8)
-    return run
-
-
 def _note(**facts: Any) -> None:
-    run = _run()
+    run = RUN.get()
     if run is not None:
         run.update({key: value for key, value in facts.items() if value is not None})
 
 
 def _count(key: str, amount: float) -> None:
-    run = _run()
+    run = RUN.get()
     if run is not None:
         run[key] = round(run.get(key, 0) + amount, 2)
 
@@ -124,6 +118,27 @@ def _gate() -> asyncio.Semaphore:
     if gate is None:
         gate = _GATES[loop] = asyncio.Semaphore(CONCURRENCY)
     return gate
+
+
+# Separate from the worker request gate: a save can hold two outputs plus
+# read-back copies across several requests. Budget for just one large chain
+# in the 1 GiB process, with no waiting queue of prepared meshes or bodies.
+_HEAVY = threading.Lock()
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def heavy_call(fn: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitable[_T]]:
+    @functools.wraps(fn)
+    async def admitted(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        if not _HEAVY.acquire(blocking=False):
+            _fail("busy", "Sculta tools are busy with another file or revision; try again when it finishes")
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _HEAVY.release()
+
+    return admitted
 
 
 # --- checking what comes in ---------------------------------------------------------
@@ -172,7 +187,10 @@ def _input_file(file: str) -> tuple[bytes, str]:
     size = path.stat().st_size
     if size > MAX_INPUT_BYTES:
         _fail("too_large", f"{file} is {size} bytes, too large for Sculta: it takes files up to {MAX_INPUT_BYTES} bytes")
-    data = path.read_bytes()
+    with path.open("rb") as stream:
+        data = stream.read(MAX_INPUT_BYTES + 1)
+    if len(data) > MAX_INPUT_BYTES:
+        _fail("too_large", f"{file} is too large for Sculta: it takes files up to {MAX_INPUT_BYTES} bytes")
     _note(input_bytes=len(data), input_format=kind)
     return data, kind
 
@@ -214,9 +232,9 @@ def _error_text(body: bytes) -> str:
 async def _read(response: httpx.Response, limit: int) -> bytes:
     body = bytearray()
     async for chunk in response.aiter_bytes():
-        body += chunk
-        if len(body) > limit:
+        if len(body) + len(chunk) > limit:
             _fail("too_large", f"Sculta's answer is larger than {_size(limit)}; lower the detail or the size")
+        body += chunk
     return bytes(body)
 
 
@@ -234,10 +252,14 @@ async def _call(method: str, path: str, *, payload: dict[str, Any] | None = None
         headers["Content-Type"] = "application/json"
     try:
         async with asyncio.timeout(TIMEOUT), _gate():
-            async with core.client().stream(method, SCULTA_URL + path, content=content, params=params,
-                                            headers=headers, timeout=httpx.Timeout(TIMEOUT, connect=10)) as response:
+            client = core.client()
+            run = RUN.get()
+            if run is not None:
+                run.pop("worker_status", None)
+                run["requests"] = run.get("requests", 0) + 1
+            async with client.stream(method, SCULTA_URL + path, content=content, params=params,
+                                     headers=headers, timeout=httpx.Timeout(TIMEOUT, connect=10)) as response:
                 _note(worker_status=response.status_code)
-                _count("requests", 1)
                 ok = response.is_success
                 body = await _read(response, limit if ok else MAX_ERROR_BYTES)
                 answer = _Answer(response.status_code, response.headers, body)
@@ -455,6 +477,7 @@ async def sculta_eval(code: str, unit: str = "mm") -> str:
     return "\n".join(lines)
 
 
+@heavy_call
 async def sculta_inspect(code: str = "", file: str = "", unit: str = "mm") -> str:
     """Measure a model: each part's size, volume, area, watertightness, open and non-manifold edges, shells, genus. Pass either code (a Sculta script, strict mode) or file (a .glb, .obj or .stl in the workspace, checked as it is). Millimetres unless unit= says otherwise."""
     unit = _unit(unit)
@@ -480,6 +503,7 @@ async def sculta_inspect(code: str = "", file: str = "", unit: str = "mm") -> st
     return "\n".join(lines + notes)
 
 
+@heavy_call
 async def sculta_preview(code: str, unit: str = "mm", part: str = "", size: int = PREVIEW_SIZE, save_as: str = "") -> str:
     """Render a Sculta script to a PNG with four views (front, right, top, iso) into the workspace. One part: pass part= when the code makes several. size: 128 to 2048 pixels. Millimetres unless unit= says otherwise."""
     unit = _unit(unit)
@@ -502,6 +526,7 @@ async def sculta_preview(code: str, unit: str = "mm", part: str = "", size: int 
     return "\n".join(lines + [_lifetime()])
 
 
+@heavy_call
 async def sculta_export(code: str, format: str = "3mf", unit: str = "mm", part: str = "", save_as: str = "") -> str:
     """Export a Sculta script's part as a file in the workspace: 3mf (default, carries the unit), stl, step, glb (always metres inside), obj or svg (a dimensioned drawing). One part: pass part= when the code makes several. Millimetres unless unit= says otherwise. For a picture use sculta_preview."""
     unit = _unit(unit)
@@ -524,6 +549,7 @@ async def sculta_export(code: str, format: str = "3mf", unit: str = "mm", part: 
     return "\n".join(lines + [_lifetime()])
 
 
+@heavy_call
 async def sculta_process(file: str, output_format: str = "3mf", unit: str = "mm", scale: float | list[float] | None = None,
                          center: bool = False, decimate: float = 0.0, target_faces: int = 0, size: int = PREVIEW_SIZE,
                          save_as: str = "") -> str:
@@ -595,9 +621,10 @@ SCULTA_TOOLS = [sculta_eval, sculta_preview, sculta_export, sculta_process, scul
 
 
 async def revision_outputs(code: str) -> tuple[bytes, bytes]:
-    """The 3MF and the PNG preview of one saved revision, made from the same
-    strict millimetre run of `code` and checked to match. Nothing is written
-    anywhere; any doubt raises ToolError before the caller writes."""
+    """The 3MF and PNG of one revision, made from the same source.
+    Run three strict millimetre evaluations: inspection, 3MF and PNG.
+    Compare the reported topology and check the 3MF's units and counts.
+    Nothing is written here; a failed check raises before the caller writes."""
     code = _code(code)
     unit = _unit("mm")
     seen = await _observe(code, unit)
@@ -638,7 +665,11 @@ def _check_matches(what: str, headers: httpx.Headers, inv: dict[str, Any]) -> No
 def _check_3mf(body: bytes, inv: dict[str, Any], unit: str) -> None:
     try:
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
-            model = archive.read("3D/3dmodel.model").decode("utf-8")
+            info = archive.getinfo("3D/3dmodel.model")
+            if info.file_size > MAX_RESULT_BYTES:
+                _fail("too_large", "the 3MF model entry is too large; lower the detail and try again")
+            with archive.open(info) as xml:
+                model = xml.read(MAX_RESULT_BYTES + 1).decode("utf-8")
     except (zipfile.BadZipFile, KeyError, UnicodeDecodeError, OSError):
         _fail("bad_answer", "Sculta's answer is not a 3mf file")
     declared = re.search(r'<model\b[^>]*\bunit="([^"]+)"', model)

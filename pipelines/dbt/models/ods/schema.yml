@@ -383,8 +383,8 @@ models:
               arguments:
                 values: [mm, cm, m, um, in, ft]
       - name: failure_kind
-        description: The kind of failure lab-mcp named. NULL for a call that succeeded or failed in a way it did not expect.
+        description: The safe failure category; NULL for a successful call or an older line without a category.
         tests:
           - accepted_values:
               arguments:
-                values: [invalid_input, rejected, script_error, unit_changed, ambiguous_part, not_printable, too_large, timeout, busy, unreachable, worker_error, bad_answer, exists]
+                values: [invalid_input, rejected, script_error, unit_changed, ambiguous_part, not_printable, too_large, timeout, busy, unreachable, worker_error, bad_answer, exists, disabled, tool_error]

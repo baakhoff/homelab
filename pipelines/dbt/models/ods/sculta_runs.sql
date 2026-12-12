@@ -1,10 +1,11 @@
-{{ config(materialized='incremental', incremental_strategy='append', order_by='(ts, run_id)', partition_by='toYYYYMM(ts)') }}
+{{ config(materialized='incremental', incremental_strategy='append', full_refresh=false, order_by='(ts, run_id)', partition_by='toYYYYMM(ts)') }}
 
 -- Every call to a Sculta tool in lab-mcp, and every models_save, which runs
 -- Sculta to make the revision it stores: one row per call. lab-mcp logs one
 -- JSON line per tool call (images/lab-mcp/lab_mcp/app.py), the collectors
 -- carry it to raw.logs, and ods.logs keeps it 90 days. This keeps the runs
--- for good.
+-- past that TTL. Run it regularly so log expiry doesn't leave a gap; a full
+-- refresh is disabled because older rows can't be rebuilt from the source.
 --
 -- The line of these tools holds no code, no part, model or file names and
 -- no error text: arguments as their lengths, and under "run" the facts of
@@ -12,9 +13,9 @@
 -- So a row says how a call went, never what was modelled.
 --
 -- run_id is drawn by lab-mcp for each call. A line that reached raw.logs
--- twice is kept once, here and against the rows already in the table. A
--- call that failed before any check (an unexpected crash) has no run and
--- no row.
+-- twice is kept once, here and against the rows already in the table.
+-- Disabled saves also have a run and are recorded as failures. Earlier
+-- lines without a run ID are not recoverable from this projection.
 --
 -- Sizes, volume and area are in the row's unit (mm unless the call asked
 -- for another): compare rows of different units only after converting.
@@ -26,8 +27,8 @@
 --
 -- failure_kind is the kind of failure lab-mcp named: invalid_input,
 -- rejected, script_error, unit_changed, ambiguous_part, not_printable,
--- too_large, timeout, busy, unreachable, worker_error, bad_answer or
--- exists.
+-- too_large, timeout, busy, unreachable, worker_error, bad_answer,
+-- exists, disabled or tool_error.
 with lines as (
   select
     ts,
