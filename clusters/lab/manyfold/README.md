@@ -335,8 +335,26 @@ agent's `brand` user.
 - **When the NAS is away, Manyfold waits.** The share is mounted `hard`:
   anything touching the library blocks until the NAS answers again. A pod
   started meanwhile waits in ContainerCreating.
-- **A restart loses queued jobs.** Redis keeps no data. A scan from the
-  library's menu queues what is missing again.
+- **Upload reliability.** Keep one replica and one default worker thread.
+  On 0.154.1 the same worker takes file promotion (`critical`) and metadata
+  parsing (`scan`). If they overlap, the database can point back at the
+  temporary upload after the file has moved into the library
+  ([upstream issue](https://github.com/manyfold3d/manyfold/issues/6869)).
+  Serializing these jobs trades background throughput for correctness.
+  The performance worker remains separate. Recheck both queue assignments
+  when upgrading, before increasing concurrency or adding a worker.
+- **Changing worker settings.** Wait for Flux to apply the ConfigMap, pause
+  uploads, and check for active, queued, scheduled and retry jobs before
+  replacing the app pod as described in `deployment.yaml`. Redis and the
+  temporary upload and ZIP directories do not survive pod replacement.
+  Do not restart to repair a missing upload. Confirm the new worker has
+  concurrency 1. On the next upload, verify the source, mesh and preview
+  by checksum after processing finishes, then download and inspect the ZIP.
+  An initial redirect queues a ZIP if none exists; it is not a successful
+  download. If a file still returns 500, check its library copy before
+  repairing any stale cache reference. Do not re-upload automatically.
+  To roll back, restore the previous default concurrency in Git and repeat
+  the same drain and replacement steps.
 - **Upgrades only go forward.** Manyfold migrates its database at every
   start. Renovate opens a PR for each release - often, every week or two;
   read the release notes before merging. The nightly backup is the undo.
