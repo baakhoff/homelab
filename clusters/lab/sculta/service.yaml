@@ -1,0 +1,15 @@
+# lab-mcp calls http://sculta.sculta.svc.cluster.local, on port 80, straight
+# to the pod - not through the Ingress, whose gate would send a script to a
+# login page.
+apiVersion: v1
+kind: Service
+metadata:
+  name: sculta
+  namespace: sculta
+spec:
+  selector:
+    app.kubernetes.io/name: sculta
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

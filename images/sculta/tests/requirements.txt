@@ -1,0 +1,5 @@
+# Test-only packages for images/sculta/tests. Nothing here goes into the
+# image: the HTTP checks themselves (worker_checks.py) need only the
+# standard library.
+pytest==9.2.0
+PyYAML==6.0.4

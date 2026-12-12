@@ -240,6 +240,17 @@ spec:
       ports:
         - protocol: TCP
           port: 9093
+    # Sculta's worker, which evaluates the 3D tools' scripts.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: sculta
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sculta
+      ports:
+        - protocol: TCP
+          port: 8080
     # The public internet, and only it: every private range is cut out, so
     # a URL handed to web_read cannot be pointed at the house or the cluster.
     - to:

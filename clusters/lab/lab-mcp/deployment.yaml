@@ -34,7 +34,7 @@ spec:
           # The tag is images/lab-mcp/VERSION. A code change bumps both in
           # one commit; until the new image is built the old pod keeps
           # serving, because the rollout waits for the new one to be ready.
-          image: ghcr.io/baakhoff/lab-mcp:0.1.8
+          image: ghcr.io/baakhoff/lab-mcp:0.2.0
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -54,6 +54,8 @@ spec:
           # MCP_TOKEN, the warehouse password and one key per service, all
           # made by hand (README.md). A service whose key is missing is
           # simply not offered; only MCP_TOKEN is required to start.
+          # MANYFOLD_SAVE_ENABLED=true in the same Secret turns models_save
+          # on; it is off without it (README.md, "Sculta").
           envFrom:
             - secretRef:
                 name: lab-mcp

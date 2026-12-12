@@ -66,6 +66,12 @@ async def lab_services() -> str:
         "Also: warehouse_* tools read the data warehouse (ClickHouse) that collects every service's data; "
         "web_search, web_read and web_download reach the internet; media_download saves video or audio from a link.",
         "",
+        "3D models: sculta_spec reads the modeling language; sculta_eval runs a script and reports each part; "
+        "sculta_inspect measures a script or a .glb/.obj/.stl file; sculta_preview renders a PNG; sculta_export "
+        "writes 3MF, STL, STEP, GLB, OBJ or SVG; sculta_process converts, scales, centers or decimates a mesh file. "
+        "Everything is in mm unless unit= says otherwise. The model library (Manyfold): models_search and models_get "
+        "find a saved design and its source code, models_save saves a new revision as source, 3MF and preview.",
+        "",
         "Files: tools that produce a file save it in a scratch workspace on the server (files_list shows it). "
         f"The person downloads one with GET {core.PUBLIC_URL}/files/NAME and uploads one with "
         f"PUT {core.PUBLIC_URL}/files/NAME, both with the same Authorization header as this server. "
@@ -1378,3 +1384,12 @@ async def pdf_ocr(file: str, languages: str = "eng+rus", save_as: str = "") -> s
         detail = (reply.text or "")[:300]
         raise ToolError(f"Stirling-PDF answered HTTP {reply.status}: {detail}")
     return f"Saved {core.describe(reply.saved)}"
+
+
+# --- 3D models: the model library (Manyfold), then Sculta -------------------------
+
+from .models import MODEL_TOOLS  # noqa: E402
+from .sculta import SCULTA_TOOLS  # noqa: E402
+
+TOOLS.extend(MODEL_TOOLS)
+TOOLS.extend(SCULTA_TOOLS)

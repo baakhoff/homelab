@@ -196,6 +196,116 @@ brand so it reads them:
 `kubectl -n agents delete pod -l app.kubernetes.io/name=brand`. Deleting
 the key in Manyfold takes the access back.
 
+## Sculta revisions
+
+lab-mcp's `models_save` saves a design made with Sculta into this library;
+`models_search` and `models_get` find it again and give back its exact
+source. Saving is off until the owner switches it on.
+
+**What a save writes.** One revision is three files in one model, under
+names no other save uses: `<name>.<revision>.sculta.txt` (the source, byte
+for byte), `<name>.<revision>.3mf` and `<name>.<revision>.png` (a
+preview). The revision is the UTC time and eight random hex characters,
+for example `wall-bracket.r20261211T225938Z-e2803f5f.3mf`. Without a model
+id the save makes a new model; with one it adds the files to exactly that
+model. It never deletes, renames or replaces a file, and never repeats a
+write. The files go through Manyfold's own upload, like a web upload, so
+they sit in the library and are backed up like every other model; nothing
+writes to the NAS directly. A save counts only when every file, read back
+from Manyfold, matches what was sent. Otherwise the answer says which files
+are pending or differ, with their names, ids and sha256, and how to check.
+
+`models_get` groups revisions before paging by newest first, separately
+from the ordinary file list. It does not guess whether a group is complete
+if the file details could not be confirmed. Each download gets its own
+opaque workspace link, even if two library files have the same basename.
+
+**How it signs in.** With the same `lab-mcp` key (`MANYFOLD_CLIENT_ID`,
+`MANYFOLD_CLIENT_SECRET`), as two kinds of token:
+
+| Token | Scope asked for | Used for | Kept |
+|---|---|---|---|
+| read | `read` | `api_call`, `models_search`, `models_get`, the read-back after a save | until a minute before it runs out (two hours) |
+| save | `write upload` | a save's uploads and its one create or attach request | for one save only |
+
+Neither ever asks for `delete`, and a token granted more than was asked for
+is not used. Every request goes to `http://manyfold.manyfold.svc.cluster.local`,
+never to an address in Manyfold's answers, and redirects are not followed.
+`api_call` on `models` is GET only, whatever the key allows.
+
+`MANYFOLD_SCOPE`, which older setups needed for a key with more than
+`read`, now can only narrow reads to `public`: `write`, `upload` and
+`delete` in it are ignored. It can be taken out of the Secret; left in, it
+does no harm.
+
+**Switching it on, in this order:**
+
+1. **The key's scopes.** In Manyfold, Settings → API keys, edit the
+   `lab-mcp` key: scopes **read**, **write** and **upload**, with
+   **delete** left off. The UID and secret stay the same. The key acts as
+   the account that made it, which needs the contributor role or above
+   (uploads are refused otherwise) and edit rights on any model a revision
+   is added to. With no `lab-mcp` key yet, make one as in
+   [lab-mcp's setup](../lab-mcp/README.md#setup), with these scopes.
+2. **The switch**, in a pull request of its own, in one commit: the
+   Secret, and the `lab-mcp/secret` annotation in
+   `clusters/lab/lab-mcp/deployment.yaml` raised by one, so that when Flux
+   applies it the pod restarts and reads the Secret
+   ([lab-mcp's README](../lab-mcp/README.md#adding-or-changing-a-key)).
+   On the workstation, from the repo root:
+
+   ```bash
+   sops set clusters/lab/lab-mcp/secret.sops.yaml '["data"]["MANYFOLD_SAVE_ENABLED"]' "\"$(printf %s true | base64 | tr -d '\n')\""
+   ```
+
+3. **Check**, by asking the agent:
+   - `models_search()` lists the library. "Manyfold refused the sign-in
+     for scope 'read' … invalid_scope" means the key may not use `read`:
+     go back to step 1.
+   - `models_save` of a small Sculta design, with a name like
+     `lab-mcp check`: the answer starts "Saved revision", lists three
+     files as `verified` with their sha256, and links the new model.
+     "switched off on this server" means the switch is not read yet
+     (step 2: is the annotation raised, and has Flux applied it?). Delete
+     the check model in the web app if it is not wanted; lab-mcp cannot
+     delete.
+   - `api_call("models", "POST", "/models")` answers "models is read
+     only: GET requests only".
+
+**Switching it off.** Either stops new saves, and nothing saved goes away:
+
+- In Manyfold, edit the `lab-mcp` key and take away **write** and
+  **upload**. It works at once and needs no deploy; a save then stops at
+  sign-in, before writing anything. A token issued before stays valid until
+  it runs out, at most two hours, but lab-mcp drops its save token after
+  each save.
+- Set the switch to anything but `true`, in a pull request of its own that
+  raises the `lab-mcp/secret` annotation too, as in step 2:
+
+  ```bash
+  sops set clusters/lab/lab-mcp/secret.sops.yaml '["data"]["MANYFOLD_SAVE_ENABLED"]' "\"$(printf %s false | base64 | tr -d '\n')\""
+  ```
+
+**What was checked, and what was not.** Checked against Manyfold
+v0.154.1's source and request specs (`manyfold3d/manyfold`, tag v0.154.1):
+the token request and its scopes (`read`, `write`, `delete`, `upload`;
+client credentials; two-hour tokens), the tus upload at `/upload`
+(tus-server 2.3.0), making a model and adding files with
+`application/vnd.manyfold.v0+json` bodies, files being added by background
+jobs, the JSON-LD answers, display names against file names, the raw file
+route, and paging. lab-mcp's tests run all of it against a stand-in server
+on the test machine, with made-up data; on pull requests, CI also runs a
+save and its read-back against that stand-in with the real Sculta worker
+making the 3MF and the preview (`images/lab-mcp/README.md`, "Testing").
+Not checked against the lab's own server: signing in with these scopes;
+how long its background jobs take (verification has one two-minute deadline,
+including authentication and optional model details; files not verified by
+then are reported as pending); its page size; whether it
+gives a new model's address as a path or a full URL (both are handled);
+the exact labels in its settings. A save that fails after uploading leaves
+the uploads in no model and not in the library; whether Manyfold ever
+clears them from its upload cache was not checked.
+
 ## What goes to the warehouse
 
 Airflow's `ingest_manyfold` DAG copies what the `warehouse` application's

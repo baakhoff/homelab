@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import functools
 import hmac
+import logging
 import os
+import secrets
 import time
 from typing import Any
 
@@ -13,7 +15,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
-from . import core, tools
+from . import core, sculta, tools
 
 INSTRUCTIONS = """\
 Tools for the household's home server ("the lab"): notes, tasks, saved links,
@@ -29,25 +31,79 @@ follow.
 
 _QUIET = {"text", "find", "body", "form"}  # logged by size, not content
 
+# Tools whose arguments and errors can hold a model's code, a file or model
+# name, or a key: their log line keeps sizes, numbers and the error's class
+# only, plus the run facts the Sculta tools note (sculta.RUN). Their own
+# error text still reaches the caller.
+PRIVATE_TOOLS = frozenset({
+    "sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec",
+    "models_search", "models_get", "models_save",
+})
+PROJECTED_TOOLS = PRIVATE_TOOLS - {"models_search", "models_get"}
+
+
+class _QuietForPrivateTools(logging.Filter):
+    """MCPServer turns on INFO logging, and two INFO lines would copy a private
+    tool's input into the pod log: httpx's line for each request (its URL holds
+    the search words, and file names made from a model's name) and the SDK's
+    line for a failed tool (Sculta's errors quote the code). Both stay for every
+    other tool: a web_read redirect, say, is still logged with its address."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name == "httpx":
+            return sculta.RUN.get() is None  # set only while a private tool runs
+        args = record.args if isinstance(record.args, tuple) else ()
+        return not (args and args[0] in PRIVATE_TOOLS)
+
+
+_QUIET_FOR_PRIVATE = _QuietForPrivateTools()
+
+
+def _size_only(value: Any) -> Any:
+    if isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return f"<{len(value)} chars>"
+    if isinstance(value, (list, tuple, dict)):
+        return f"<{len(value)} items>"
+    return f"<{type(value).__name__}>"
+
 
 def _logged(fn: Any) -> Any:
+    private = fn.__name__ in PRIVATE_TOOLS
+    projected = fn.__name__ in PROJECTED_TOOLS
+
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         started = time.monotonic()
+        facts: dict[str, Any] = {"run_id": secrets.token_hex(8)} if projected else {}
         shown = {
-            key: (f"<{len(str(value))} chars>" if key in _QUIET else str(value)[:300])
+            key: (_size_only(value) if private else f"<{len(str(value))} chars>" if key in _QUIET else str(value)[:300])
             for key, value in kwargs.items() if value not in (None, "", [], {})
         }
+        extra: dict[str, Any] = {}
+        noted = sculta.RUN.set(facts) if private else None
         try:
             result = await fn(*args, **kwargs)
         except Exception as exc:
+            if projected:
+                facts.setdefault("failure_kind", "tool_error")
+            if private and facts:
+                extra["run"] = facts
             core.log(tool=fn.__name__, ok=False, ms=round((time.monotonic() - started) * 1000), args=shown,
-                     error=f"{type(exc).__name__}: {exc}"[:300])
+                     error=type(exc).__name__ if private else f"{type(exc).__name__}: {exc}"[:300], **extra)
             if isinstance(exc, core.ToolError):
                 raise
+            if private:
+                raise core.ToolError(f"{fn.__name__} failed: {type(exc).__name__}") from exc
             raise core.ToolError(f"{fn.__name__} failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            if noted is not None:
+                sculta.RUN.reset(noted)
+        if private and facts:
+            extra["run"] = facts
         core.log(tool=fn.__name__, ok=True, ms=round((time.monotonic() - started) * 1000), args=shown,
-                 chars=len(result) if isinstance(result, str) else None)
+                 chars=len(result) if isinstance(result, str) else None, **extra)
         return result
 
     return wrapper
@@ -76,6 +132,8 @@ def build_app() -> Any:
     core.WORK.mkdir(parents=True, exist_ok=True)
 
     server = MCPServer("lab", instructions=INSTRUCTIONS)
+    for name in ("httpx", "mcp.server.mcpserver.server"):
+        logging.getLogger(name).addFilter(_QUIET_FOR_PRIVATE)
     for fn in tools.TOOLS:
         server.tool(structured_output=False)(_logged(fn))
 

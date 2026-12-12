@@ -110,7 +110,7 @@ SERVICES: dict[str, Service] = {
         ),
         Service(
             "models", "Manyfold", "the 3D model library",
-            _svc("manyfold", "manyfold"), ("MANYFOLD_CLIENT_ID", "MANYFOLD_CLIENT_SECRET"),
+            _svc("manyfold", "manyfold"), ("MANYFOLD_CLIENT_ID", "MANYFOLD_CLIENT_SECRET"), read_only=True,
         ),
         Service(
             "location", "Dawarich", "location history: points, visits, trips",
@@ -154,26 +154,77 @@ def get(name: str) -> Service:
 
 # --- Manyfold signs in with a short-lived token ------------------------------
 
+MANYFOLD_API = "application/vnd.manyfold.v0+json"
+MANYFOLD_SETUP = "clusters/lab/manyfold/README.md#sculta-revisions"
+# Reads never ask for more than these. MANYFOLD_SCOPE (older setups) can
+# only narrow them; write, upload and delete in it are ignored.
+_MANYFOLD_READ_SCOPES = ("public", "read")
+
 _manyfold: tuple[float, str] | None = None
 
 
-async def _manyfold_headers() -> dict[str, str]:
-    global _manyfold
-    if _manyfold is None or _manyfold[0] < time.time():
+def manyfold_read_scope() -> str:
+    asked = [scope for scope in env("MANYFOLD_SCOPE").split() if scope in _MANYFOLD_READ_SCOPES]
+    return " ".join(dict.fromkeys(asked)) or "read"
+
+
+async def manyfold_token(scope: str) -> tuple[str, int]:
+    """A client-credentials token for exactly `scope`, and its lifetime in seconds.
+
+    Nothing from Manyfold's answer is repeated except its OAuth error code, and
+    a token granted more than was asked for is not used.
+    """
+    try:
         reply = await core.send(
             "POST", SERVICES["models"].url + "/oauth/token",
             data={
                 "grant_type": "client_credentials",
                 "client_id": env("MANYFOLD_CLIENT_ID"),
                 "client_secret": env("MANYFOLD_CLIENT_SECRET"),
-                "scope": env("MANYFOLD_SCOPE") or "read",
+                "scope": scope,
             },
         )
-        if not reply.ok:
-            raise ToolError(f"Manyfold refused the sign-in: HTTP {reply.status} {(reply.text or '')[:200]}")
-        token = reply.json()
-        _manyfold = (time.time() + int(token.get("expires_in", 3600)) - 60, token["access_token"])
-    return {"Authorization": f"Bearer {_manyfold[1]}", "Accept": "application/vnd.manyfold.v0+json"}
+    except ToolError:
+        raise ToolError(f"Manyfold did not answer the sign-in for scope {scope!r}")
+    try:
+        answer = json.loads(reply.text or "")
+    except ValueError:
+        answer = None
+    answer = answer if isinstance(answer, dict) else {}
+    if not reply.ok:
+        code = str(answer.get("error") or "")
+        code = code if code.replace("_", "").isalpha() and len(code) <= 40 else ""
+        hint = (
+            f"Manyfold says the API app may not use {scope!r}: allow that scope on the app in Manyfold"
+            if code == "invalid_scope"
+            else "check the API app's client ID and secret and the scopes it is allowed"
+        )
+        raise ToolError(
+            f"Manyfold refused the sign-in for scope {scope!r}: HTTP {reply.status}{' ' + code if code else ''}. "
+            f"{hint}; see {MANYFOLD_SETUP}."
+        )
+    granted = answer.get("scope")
+    if isinstance(granted, str) and set(granted.split()) - set(scope.split()):
+        raise ToolError(
+            f"Manyfold granted more than {scope!r} ({granted!r}), so the token was not used; see {MANYFOLD_SETUP}."
+        )
+    token = answer.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise ToolError("Manyfold's sign-in answer had no token")
+    try:
+        lifetime = int(answer.get("expires_in", 3600))
+    except (TypeError, ValueError):
+        lifetime = 3600
+    return token, lifetime
+
+
+async def _manyfold_headers() -> dict[str, str]:
+    """Headers with the shared read-only token, renewed a minute before it runs out."""
+    global _manyfold
+    if _manyfold is None or _manyfold[0] < time.time():
+        token, lifetime = await manyfold_token(manyfold_read_scope())
+        _manyfold = (time.time() + lifetime - 60, token)
+    return {"Authorization": f"Bearer {_manyfold[1]}", "Accept": MANYFOLD_API}
 
 
 async def call(

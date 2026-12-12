@@ -13,6 +13,8 @@ This page is about the code.
 | `lab_mcp/services.py` | the list of services: address, how a request is signed, where its API is described |
 | `lab_mcp/guides/<name>.md` | one page per service that the model reads through `api_find`: main endpoints, examples |
 | `lab_mcp/tools.py` | the tools, one function each |
+| `lab_mcp/sculta.py` | the six Sculta tools, and `revision_outputs`, the 3MF and preview `models_save` stores |
+| `lab_mcp/models.py` | the three model library tools (`models_search`, `models_get`, `models_save`) on Manyfold |
 | `lab_mcp/core.py` | the log line, the scratch file workspace, the HTTP client, the "public addresses only" check |
 | `lab_mcp/app.py` | the server: registers every tool, checks the token, serves `/files/<name>` |
 | `tests/` | every tool against a pretend lab |
@@ -29,6 +31,10 @@ This page is about the code.
 So a new feature of a service is usable the day it ships, through
 `api_call`, and gets a named tool only when it is used often enough to
 deserve one.
+
+Workers that make files, cobalt and Sculta, are the exception: they have
+named tools only and no `api_call` entry, so what reaches them and where
+their output goes stays fixed in the code.
 
 ## Adding a service
 
@@ -54,6 +60,37 @@ The tests answer for every upstream with made-up data, so they prove the
 tools' own logic and the shape of what they send. They do not prove a
 service still answers that shape after an upgrade: `api_call` on the real
 thing does.
+
+`tests/test_sculta.py` runs the Sculta tools against a pretend worker on a
+real loopback socket, in the shape of the 0.4.6 worker's own source
+(`crates/forma-server/src/main.rs` at tag `v0.4.6`): its routes, fields,
+`X-Forma-*` headers and error answers. `tests/test_models.py` runs the
+model tools against a stand-in Manyfold on loopback, in the shape of
+v0.154.1's source. `tests/test_revisions.py` joins the two through the
+server itself, as an MCP client calls it: all nine tools are listed once
+each and answer, and one design is saved, found, read back byte for byte,
+saved again as a second revision and read back again, with no input text
+in the log. Nothing between the tools and the two stand-ins is mocked.
+
+`tests/test_sculta_worker.py`, and the real-worker half of
+`tests/test_revisions.py`, run against the real worker instead and are
+skipped unless `SCULTA_WORKER_URL` names one, for example the release's
+Linux build:
+
+```
+forma-server --bind 127.0.0.1:8080 --workers 2 &
+SCULTA_WORKER_URL=http://127.0.0.1:8080 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider tests/test_sculta_worker.py tests/test_revisions.py
+```
+
+Which CI runs what:
+
+| Workflow | When | What |
+|---|---|---|
+| `lab-mcp-image.yml` | pull requests and pushes to main that change this directory | the whole suite inside the image, with no worker: the real-worker tests skip |
+| `sculta-image.yml` | pull requests that change this directory, `images/sculta/`, `clusters/lab/sculta/` or lab-mcp's NetworkPolicy or Deployment; pushes to main that change the worker image | `test_sculta_worker.py` and `test_revisions.py` against the pinned worker, started with no network, from inside its network namespace; a skipped test fails the step |
+
+In both, Manyfold is the stand-in. Nothing in CI reaches the lab's
+Manyfold or the cluster's worker.
 
 ## Build
 
