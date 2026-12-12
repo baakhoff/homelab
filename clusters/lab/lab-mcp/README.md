@@ -377,5 +377,7 @@ kubectl -n lab-mcp logs deploy/lab-mcp --tail=50
   permissions listed under "What it reaches".
 - **A Sculta tool says "cannot reach Sculta":** the worker is down or
   restarting (`kubectl -n sculta get pods`), or the egress rule to it is
-  missing. "Sculta is busy" is its full queue: try again.
+  missing. "Sculta is busy" means the worker's queue is full. "Sculta tools
+  are busy" means lab-mcp is still processing another file or revision.
+  In either case, try again when the other work finishes.
 - **Restart it:** `kubectl -n lab-mcp delete pod -l app.kubernetes.io/name=lab-mcp`

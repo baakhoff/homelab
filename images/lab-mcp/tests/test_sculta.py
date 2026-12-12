@@ -81,9 +81,10 @@ def threemf(unit="millimeter", verts=8, tris=12) -> bytes:
              + '</triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as archive:
-        archive.writestr("[Content_Types].xml", "<Types/>")
-        archive.writestr("_rels/.rels", "<Relationships/>")
-        archive.writestr("3D/3dmodel.model", model)
+        # Use ZipInfo's fixed timestamp: two fixture calls must match byte for byte.
+        archive.writestr(zipfile.ZipInfo("[Content_Types].xml"), "<Types/>")
+        archive.writestr(zipfile.ZipInfo("_rels/.rels"), "<Relationships/>")
+        archive.writestr(zipfile.ZipInfo("3D/3dmodel.model"), model)
     return out.getvalue()
 
 
