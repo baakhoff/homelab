@@ -211,10 +211,10 @@ data:
   OIDC_NAME: Pocket ID
 
   # --- Size of the work ------------------------------------------------
-  # One web process and two background jobs at a time, rather than
-  # upstream's four and four: one household, and renders are CPU-heavy.
+  # Keep file promotion and metadata parsing on a single default worker
+  # thread (manyfold3d/manyfold#6869). The performance queue is separate.
   WEB_CONCURRENCY: "1"
-  DEFAULT_WORKER_CONCURRENCY: "2"
+  DEFAULT_WORKER_CONCURRENCY: "1"
   PERFORMANCE_WORKER_CONCURRENCY: "1"
   # 1 GiB, upstream's default, written out because the Ingress's body
   # size and the app-tmp volume are sized to it.
