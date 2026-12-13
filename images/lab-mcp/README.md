@@ -114,7 +114,9 @@ Limits:
 - Inspect first with `models_preview(model_id)` (read-only even with writes
   off). For a selected PNG, use the returned `models_get` call to download
   and view it when available. View native renders on the Manyfold model page.
-- With no selected cover and no ambiguity, the tool can upload one PNG as
+- With no cover, or to switch from a mesh, JPEG or Sculta revision PNG,
+  the tool checks up to 12 other PNGs for a unique byte match without
+  overwriting the original. If no match or conflict exists, it can upload one PNG as
   `preview-<first 16 hex digits of sha256>.png`, attach it once and select it
   once. It can select an exact matching attachment without uploading it again.
   An eligible selected PNG with different bytes takes one replacement request

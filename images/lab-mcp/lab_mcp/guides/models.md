@@ -35,7 +35,9 @@ cover.
   selects an exact matching attachment without re-uploading, or replaces the
   selected standalone PNG under its existing filename and ID. Identical
   selected bytes need no write. Meshes, native renders and Sculta revision
-  files are not replacement targets. Full-list checks stop at 50 file details
+  files are not replacement targets. Switching from a mesh, JPEG or revision
+  PNG preserves that file; a search for a reusable PNG checks at most 12
+  other PNGs and requires a unique match for reuse. Full-list checks stop at 50 file details
   per listing, including any new attachment. Writes require
   MANYFOLD_SAVE_ENABLED=true and are not retried by the tool.
 

@@ -231,7 +231,9 @@ side; a blank value is invalid). The write requires
 it stops on an incomplete or ambiguous listing. A full check is limited to
 50 file details per listing, including any proposed new attachment.
 
-- With no selected cover and no conflicting files, it uses
+- With no cover or when switching from a mesh, JPEG or Sculta revision PNG,
+  it checks up to 12 other PNGs for a unique byte match. The original file
+  stays intact. Without a match or conflicting files, it uses
   `preview-<the first 16 hex digits of its sha256>.png`: at most one upload,
   one attach request, and one selection request. An exact matching attachment
   needs only selection; a name collision with different bytes is refused.
