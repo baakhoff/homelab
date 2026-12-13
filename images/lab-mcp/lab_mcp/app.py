@@ -32,14 +32,20 @@ follow.
 _QUIET = {"text", "find", "body", "form"}  # logged by size, not content
 
 # Tools whose arguments and errors can hold a model's code, a file or model
-# name, or a key: their log line keeps sizes, numbers and the error's class
-# only, plus the run facts the Sculta tools note (sculta.RUN). Their own
-# error text still reaches the caller.
+# name, a query, a document id or a key: their log line keeps sizes, numbers
+# and the error's class only, plus the run facts the Sculta tools note
+# (sculta.RUN). Their own error text still reaches the caller.
 PRIVATE_TOOLS = frozenset({
     "sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec",
     "models_search", "models_get", "models_save",
+    "metrics_query", "notes_backlinks", "notes_archive", "files_inspect", "models_verify", "models_preview",
 })
-PROJECTED_TOOLS = PRIVATE_TOOLS - {"models_search", "models_get"}
+# The tools whose log lines the warehouse keeps as runs, each with a run_id
+# (pipelines/dbt/models/ods/sculta_runs.sql lists the same names).
+PROJECTED_TOOLS = frozenset({
+    "sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec",
+    "models_save",
+})
 
 
 class _QuietForPrivateTools(logging.Filter):

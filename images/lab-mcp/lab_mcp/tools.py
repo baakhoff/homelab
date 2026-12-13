@@ -66,11 +66,19 @@ async def lab_services() -> str:
         "Also: warehouse_* tools read the data warehouse (ClickHouse) that collects every service's data; "
         "web_search, web_read and web_download reach the internet; media_download saves video or audio from a link.",
         "",
+        "metrics_query asks Prometheus (metrics) one instant or range query and gives compact rows. "
+        "notes_backlinks lists the wiki documents that link to one document; notes_archive previews an archive "
+        "and archives a document, with everything under it, only with its confirm phrase. files_inspect checks a "
+        "workspace file's size and SHA-256 and reads every member of a ZIP or 3MF without extracting anything.",
+        "",
         "3D models: sculta_spec reads the modeling language; sculta_eval runs a script and reports each part; "
         "sculta_inspect measures a script or a .glb/.obj/.stl file; sculta_preview renders a PNG; sculta_export "
         "writes 3MF, STL, STEP, GLB, OBJ or SVG; sculta_process converts, scales, centers or decimates a mesh file. "
         "Everything is in mm unless unit= says otherwise. The model library (Manyfold): models_search and models_get "
-        "find a saved design and its source code, models_save saves a new revision as source, 3MF and preview.",
+        "find a saved design and its source code; models_verify re-reads saved files and compares their sha256 "
+        "(read only, safe to repeat). Only models_save (a new revision as source, 3MF and preview) and models_preview "
+        "(one workspace PNG added to an existing model) write to the model library, and only when the server allows "
+        "saving; api_call on models stays read only.",
         "",
         "Files: tools that produce a file save it in a scratch workspace on the server (files_list shows it). "
         f"The person downloads one with GET {core.PUBLIC_URL}/files/NAME and uploads one with "
@@ -1390,8 +1398,14 @@ async def pdf_ocr(file: str, languages: str = "eng+rus", save_as: str = "") -> s
 
 # --- 3D models: the model library (Manyfold), then Sculta -------------------------
 
-from .models import MODEL_TOOLS  # noqa: E402
+from .inspection import files_inspect  # noqa: E402
+from .metrics import metrics_query  # noqa: E402
+from .models import MODEL_TOOLS, models_preview, models_verify  # noqa: E402
 from .sculta import SCULTA_TOOLS  # noqa: E402
+from .wiki import notes_archive, notes_backlinks  # noqa: E402
 
+# Kept in their own modules: metrics, the wiki's links and archive, file checks.
+TOOLS.extend([metrics_query, notes_backlinks, notes_archive, files_inspect])
 TOOLS.extend(MODEL_TOOLS)
+TOOLS.extend([models_verify, models_preview])
 TOOLS.extend(SCULTA_TOOLS)

@@ -24,7 +24,7 @@ import httpx
 import pytest
 
 from lab_mcp import core, sculta, tools
-from lab_mcp.app import PRIVATE_TOOLS, _logged
+from lab_mcp.app import PRIVATE_TOOLS, PROJECTED_TOOLS, _logged
 
 SIX = ["sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec"]
 WORKER_MAX_BODY = 16 * 1024 * 1024
@@ -192,7 +192,22 @@ def test_six_tools_are_exported_and_registered_last():
     assert [fn.__name__ for fn in sculta.SCULTA_TOOLS] == SIX
     assert [fn.__name__ for fn in tools.TOOLS[-6:]] == SIX
     assert set(SIX) <= PRIVATE_TOOLS
-    assert {"models_search", "models_get", "models_save"} <= PRIVATE_TOOLS and len(PRIVATE_TOOLS) == 9
+    assert {"models_search", "models_get", "models_save"} <= PRIVATE_TOOLS
+
+
+# The six tools added in 0.2.1 (tests/test_release_tools.py calls them over MCP).
+NEW = ["metrics_query", "notes_backlinks", "notes_archive", "files_inspect", "models_verify", "models_preview"]
+
+
+def test_the_private_tools_are_the_nine_and_the_six_new_ones_each_registered_once():
+    assert PRIVATE_TOOLS == {*SIX, "models_search", "models_get", "models_save", *NEW} and len(PRIVATE_TOOLS) == 15
+    names = [fn.__name__ for fn in tools.TOOLS]
+    assert len(names) == len(set(names)) and PRIVATE_TOOLS <= set(names)
+
+
+def test_only_the_sculta_tools_and_models_save_note_runs_for_the_warehouse():
+    # pipelines/dbt/models/ods/sculta_runs.sql keeps the log lines of exactly these tools.
+    assert PROJECTED_TOOLS == {*SIX, "models_save"}
 
 
 def test_lab_services_points_at_the_sculta_and_model_tools():
@@ -679,7 +694,7 @@ SECRETS = ("SECRET-CODE", "secret-name.stl", "My Private Model", "sk-live-123")
 
 
 @pytest.mark.parametrize("name", sorted(PRIVATE_TOOLS))
-def test_the_nine_log_sizes_and_kinds_only(name, capsys):
+def test_the_private_tools_log_sizes_and_kinds_only(name, capsys):
     async def failing(**kwargs):
         raise core.ToolError(f"no part named {kwargs['code']!r} in {kwargs['file']} for {kwargs['name']}")
 
@@ -696,7 +711,7 @@ def test_the_nine_log_sizes_and_kinds_only(name, capsys):
 
 
 @pytest.mark.parametrize("name", sorted(PRIVATE_TOOLS))
-def test_the_nine_hide_an_unexpected_errors_text(name, capsys):
+def test_the_private_tools_hide_an_unexpected_errors_text(name, capsys):
     async def crashing(**kwargs):
         raise ValueError("SECRET-CODE leaked from sk-live-123")
 
