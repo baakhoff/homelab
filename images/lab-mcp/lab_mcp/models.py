@@ -715,6 +715,12 @@ def _part_line(part: _Part) -> str:
     return f"- {part.role} {part.filename}: pending: {part.note or waited}; expected sha256 {part.sha}"
 
 
+def _verify_call(model_id: str, rev: str, parts: list[_Part]) -> str:
+    """The exact models_verify call that checks this save later."""
+    expected = ", ".join(f'"{part.role}": "{part.sha}"' for part in parts)
+    return f'models_verify(model_id="{model_id}", revision="{rev}", expected={{{expected}}})'
+
+
 async def models_save(name: str, code: str, model_id: str = "", tags: list[str] | str | None = None) -> str:
     """Save Sculta source (self-contained, mm) into the 3D model library (Manyfold) as one revision: the exact source (.sculta.txt), a 3MF and a PNG preview, under new unique names. Without model_id it makes a new model called `name`; with model_id (from models_search or models_get) it adds the revision to that exact model and never replaces its files. Each file is read back and compared before the save counts as done. Off unless the server has MANYFOLD_SAVE_ENABLED=true."""
     if not _save_enabled():
@@ -820,8 +826,9 @@ async def _save_revision(name: str, code: str, model_id: str, tags: list[str] | 
             raise ToolError(
                 f"UNKNOWN: Manyfold {unclear} when asked to create the model {name!r}, so it is not known whether it "
                 f"exists. It was not retried, to avoid a second copy. Its files would be named {stem}.{rev}.sculta.txt, "
-                f".3mf and .png. Look with models_search(query={name!r}) and models_get; if it is not there after a few "
-                "minutes, save again."
+                f".3mf and .png. Look with models_search(query={name!r}) and models_get; once you have its id, "
+                f'models_verify(model_id=<its id>, revision="{rev}") checks the files by reading only. If the model '
+                "is not there after a few minutes, save again."
             )
         new = True
 
@@ -835,8 +842,9 @@ async def _save_revision(name: str, code: str, model_id: str, tags: list[str] | 
             f"but only {verified} of {len(parts)} files were verified by reading them back:",
             *(_part_line(part) for part in parts),
             "Nothing was deleted or overwritten. Manyfold adds uploaded files in background jobs, so a pending file "
-            f'may still arrive: check with models_get(model_id="{model_id}") and models_get(model_id="{model_id}", '
-            "file=<name>), which shows each file's sha256. To try again, call models_save with "
+            "may still arrive. Check it in a few minutes, before saving again, with this call (it only reads and is "
+            f'safe to repeat): {_verify_call(model_id, rev, parts)}. models_get(model_id="{model_id}") lists the '
+            "model's files. Only if a file is still absent then, call models_save with "
             f'model_id="{model_id}": it adds a new revision under new names and leaves these files alone.',
         ]
         if attach_note:
@@ -855,6 +863,269 @@ async def _save_revision(name: str, code: str, model_id: str, tags: list[str] | 
         f'models_save(name={name!r}, code=<the whole edited source>, model_id="{model_id}") adds the next revision.'
     )
     return "\n".join(lines)
+
+
+# --- verifying what a model holds, by reading only -----------------------------------
+
+_ROLES = (("source", "sculta.txt"), ("mesh", "3mf"), ("preview", "png"))
+_VERIFY_DETAILS = 12  # files that look like one revision; more is unclear and never guessed
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_REVISION_TAG = re.compile(r"r(\d{8})t(\d{6})z-([0-9a-f]{8})", re.I)
+_REDIRECTS = (301, 302, 303, 307, 308)
+_SHOWN = {
+    "match": "match", "MISMATCH": "MISMATCH", "read": "no expected sha256", "absent": "absent",
+    "unreadable": "unreadable", "unconfirmed": "unconfirmed",
+}
+
+
+@dataclass
+class _Check:
+    label: str
+    filename: str = ""
+    file_id: str = ""
+    expected: str = ""
+    state: str = ""
+    size: int = 0
+    sha: str = ""
+    note: str = ""
+
+
+def _check_revision(value: Any) -> str:
+    """A Sculta revision tag in its canonical form, e.g. r20261211T090000Z-1a1b1c1d."""
+    text = str(value or "").strip()
+    match = _REVISION_TAG.fullmatch(text)
+    if not match:
+        raise ToolError(
+            "revision must be a Sculta revision tag like 'r20261211T090000Z-1a1b1c1d' (from models_save or "
+            f"models_get), not {text[:80]!r}"
+        )
+    day, clock, suffix = match.groups()
+    return f"r{day}T{clock}Z-{suffix.lower()}"
+
+
+def _check_sha(value: Any, what: str) -> str:
+    text = value.strip().lower() if isinstance(value, str) else ""
+    if not _SHA256.fullmatch(text):
+        raise ToolError(f"{what} must be a sha256: 64 hex digits, as models_save printed it")
+    return text
+
+
+def _expected_by_role(expected: Any) -> dict[str, str]:
+    if expected is None or expected == "" or expected == {}:
+        return {}
+    if not isinstance(expected, dict):
+        raise ToolError(
+            'for a revision, expected maps roles to sha256s: {"source": "<sha256>", "mesh": "<sha256>", '
+            '"preview": "<sha256>"} (any of them)'
+        )
+    wanted: dict[str, str] = {}
+    for role, value in expected.items():
+        name = str(role).strip().lower()
+        if name not in dict(_ROLES):
+            raise ToolError(f"expected: each key is source, mesh or preview, not {str(role)[:40]!r}")
+        wanted[name] = _check_sha(value, f"expected[{name!r}]")
+    return wanted
+
+
+def _expected_one(expected: Any) -> str:
+    if expected is None or expected == "" or expected == {}:
+        return ""
+    if not isinstance(expected, str):
+        raise ToolError('for one file, expected is that file\'s sha256 as one string: expected="<sha256>"')
+    return _check_sha(expected, "expected")
+
+
+async def _hash_remote(model_id: str, filename: str) -> tuple[str, int, str, str]:
+    """Stream one file of the model through sha256, keeping nothing: (state, size, sha256, note)."""
+    headers = {**await services._manyfold_headers(), "Accept": "*/*"}
+    limit = core.MAX_FILE_BYTES
+    too_big = f"larger than the {_size(limit)} limit, so it was not read"
+    digest, size = hashlib.sha256(), 0
+    try:
+        async with core.client().stream(
+            "GET", _origin() + _raw_path(model_id, filename), headers=headers,
+            timeout=httpx.Timeout(120, connect=10), follow_redirects=False,
+        ) as response:
+            status = response.status_code
+            if status == 404:
+                return "absent", 0, "", "not in the model"
+            if status in _REDIRECTS:
+                return "unreadable", 0, "", "reading it answered a redirect, which is not followed"
+            if status != 200:
+                return "unreadable", 0, "", f"reading it answered HTTP {status}"
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > limit:
+                return "unreadable", 0, "", too_big
+            async for chunk in response.aiter_bytes(chunk_size=64 << 10):
+                size += len(chunk)
+                if size > limit:
+                    return "unreadable", 0, "", too_big
+                digest.update(chunk)
+    except httpx.TimeoutException:
+        return "unreadable", 0, "", "reading it got no answer in time"
+    except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+        return "unreadable", 0, "", f"the answer was cut off ({type(exc).__name__})"
+    except httpx.HTTPError as exc:
+        return "unreadable", 0, "", f"reading it failed ({type(exc).__name__})"
+    return "read", size, digest.hexdigest(), ""
+
+
+async def _existing_model(model_id: str) -> dict[str, Any]:
+    status, model = await _read(f"/models/{model_id}", what="the model")
+    if status == 404:
+        raise ToolError(f"no model with id {model_id!r} (or this API app cannot see it); find one with models_search")
+    if status != 200 or not isinstance(model, dict):
+        raise ToolError(f"Manyfold answered the model with HTTP {status}")
+    return model
+
+
+async def _revision_checks(model_id: str, model: dict[str, Any], rev: str, wanted: dict[str, str]) -> list[_Check]:
+    """The revision's three files: found by name in the model, then each read by its exact name."""
+    candidates = []
+    for entry in model.get("hasPart") or []:
+        hints = list(_REVISION_HINT.finditer(str(entry.get("name") or ""))) if isinstance(entry, dict) else []
+        if hints and f"r{hints[-1][1][1:].upper()}-{hints[-1][2].lower()}" == rev:
+            candidates.append(entry)
+    one_by_one = f'Check its files one at a time: models_verify(model_id="{model_id}", file=<exact file name>).'
+    if len(candidates) > _VERIFY_DETAILS:
+        raise ToolError(
+            f"model {model_id} has too many files ({len(candidates)}) that look like revision {rev} to tell which "
+            f"belong to it, so nothing was checked. {one_by_one}"
+        )
+    rows = await _file_details(model_id, candidates)
+    designs: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        match = REVISION.fullmatch(row["filename"])
+        if match and match["rev"] == rev:
+            designs.setdefault(match["stem"], {})[_PARTS[match["part"]]] = row
+    if len(designs) > 1:
+        listed = "; ".join(
+            f"{stem}: " + ", ".join(row["filename"] for row in parts.values()) for stem, parts in sorted(designs.items())
+        )
+        raise ToolError(
+            f"revision {rev} names files of more than one design in model {model_id} ({listed[:600]}), "
+            f"so nothing was checked. {one_by_one}"
+        )
+    stem, found = next(iter(designs.items()), ("", {}))
+    unnamed = [row["problem"] for row in rows if not row["filename"]]
+    checks = []
+    for role, part in _ROLES:
+        check = _Check(role, expected=wanted.get(role, ""))
+        row = found.get(role)
+        if row:
+            check.filename, check.file_id = row["filename"], row["id"]
+        elif stem:
+            check.filename = f"{stem}.{rev}.{part}"  # read by its exact name: that settles it
+        elif unnamed:
+            check.state = "unconfirmed"
+            check.note = (
+                f"the names of {len(unnamed)} file(s) like this revision could not be read ({unnamed[0]}), "
+                "so it was not checked"
+            )
+        else:
+            check.state = "absent"
+            check.note = f"no file of revision {rev} for it in the model's file list"
+        if check.filename:
+            check.state, check.size, check.sha, check.note = await _hash_remote(model_id, check.filename)
+        checks.append(check)
+    return checks
+
+
+async def _file_check(model_id: str, file: str, wanted: str) -> _Check:
+    check = _Check("file", expected=wanted)
+    if _PUBLIC_ID.fullmatch(file):  # Manyfold's file names always have an extension; ids never do
+        status, detail = await _read(f"/models/{model_id}/model_files/{file}", what="the file's details")
+        if status == 404:
+            raise ToolError(f"no file with id {file!r} in model {model_id}; models_get(model_id) lists its files")
+        if status != 200 or not isinstance(detail, dict):
+            raise ToolError(f"Manyfold answered the file's details with HTTP {status}, so nothing was checked")
+        check.filename, check.file_id = _filename_from(detail.get("contentUrl"), model_id), file
+        if not check.filename:
+            raise ToolError("Manyfold's answer for that file has no usable file name, so nothing was checked")
+    else:
+        check.filename = file
+    check.state, check.size, check.sha, check.note = await _hash_remote(model_id, check.filename)
+    return check
+
+
+def _check_line(check: _Check) -> str:
+    name = f" {check.filename}" if check.filename else ""
+    where = f"  [file {check.file_id}]" if check.file_id else ""
+    if check.state == "match":
+        return f"- {check.label}{name}: match, {_size(check.size)}, sha256 {check.sha}{where}"
+    if check.state == "MISMATCH":
+        return (
+            f"- {check.label}{name}: MISMATCH: Manyfold has {_size(check.size)}, sha256 {check.sha}; "
+            f"expected sha256 {check.expected}{where}"
+        )
+    if check.state == "read":
+        return (
+            f"- {check.label}{name}: readable, {_size(check.size)}, sha256 {check.sha}; "
+            f"no expected sha256 given, so not compared{where}"
+        )
+    wanted = f"; expected sha256 {check.expected}" if check.expected else ""
+    return f"- {check.label}{name}: {check.state}: {check.note}{wanted}{where}"
+
+
+def _verdict(what: str, checks: list[_Check], compare_with: str) -> str:
+    """VERIFIED only when every file was read and matched a given sha256; never otherwise."""
+    if checks and all(check.state == "match" for check in checks):
+        lines = [f"VERIFIED: {what}: every file was read back and matches its expected sha256."]
+    else:
+        counts = [
+            f"{sum(check.state == state for check in checks)} {shown}"
+            for state, shown in _SHOWN.items() if any(check.state == state for check in checks)
+        ]
+        lines = [f"NOT VERIFIED: {what}: {', '.join(counts)}."]
+    lines += [_check_line(check) for check in checks]
+    states = {check.state for check in checks}
+    if "MISMATCH" in states:
+        lines.append(
+            "Manyfold holds different bytes than expected. Nothing was changed; saving again adds a new revision "
+            "under new names and never replaces these files."
+        )
+    if "absent" in states:
+        lines.append(
+            "Manyfold adds uploaded files in background jobs, so an absent file may still be pending: check again "
+            "in a few minutes with the same call (it only reads). Save again only if it is still absent then."
+        )
+    if states & {"unreadable", "unconfirmed"}:
+        lines.append(
+            "A file that could not be read is neither confirmed nor ruled out: check again later with the same "
+            "call before saving anything again."
+        )
+    if "read" in states:
+        lines.append(f"To compare, call again with {compare_with}: the sha256 values models_save printed.")
+    return "\n".join(lines)
+
+
+async def models_verify(model_id: str, revision: str = "", file: str = "", expected: dict[str, str] | str | None = None) -> str:
+    """Check whether a 3D model (Manyfold) holds exactly the files you expect; it only reads, so it is safe to repeat. Give the model_id and exactly one of: revision (a Sculta revision tag from models_save or models_get, checks its source, 3MF and PNG) or file (one file id or exact file name, e.g. of an older model or an attached preview). expected holds the sha256 values to compare: for a revision {"source": ..., "mesh": ..., "preview": ...} (any of them), for a file one string. Each file is read from Manyfold and reported as match, MISMATCH, readable (nothing to compare with), absent (may still be pending after a save), unreadable or unconfirmed; VERIFIED only when all match. Use it after a save reported pending or UNKNOWN, before saving again."""
+    model_id = _check_id(model_id)
+    revision, file = str(revision or "").strip(), str(file or "").strip()
+    if bool(revision) == bool(file):
+        raise ToolError("give exactly one of revision or file: a Sculta revision tag, or one file id or file name")
+    if revision:
+        revision = _check_revision(revision)
+        wanted = _expected_by_role(expected)
+    else:
+        if not _PUBLIC_ID.fullmatch(file):
+            _check_filename(file)
+        one = _expected_one(expected)
+    model = await _existing_model(model_id)
+    shown = f"of model {str(model.get('name') or '(no name)')!r} [id {model_id}]"
+    if revision:
+        checks = await _revision_checks(model_id, model, revision, wanted)
+        what, compare_with = f"revision {revision} {shown}", (
+            'expected={"source": "<sha256>", "mesh": "<sha256>", "preview": "<sha256>"}'
+        )
+    else:
+        checks = [await _file_check(model_id, file, one)]
+        what, compare_with = f"file {checks[0].filename} {shown}", 'expected="<sha256>"'
+    for check in checks:
+        if check.state == "read" and check.expected:
+            check.state = "match" if check.sha == check.expected else "MISMATCH"
+    return _verdict(what, checks, compare_with)
 
 
 MODEL_TOOLS = [models_search, models_get, models_save]

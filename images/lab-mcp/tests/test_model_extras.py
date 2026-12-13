@@ -1,0 +1,359 @@
+"""models_verify and models_preview against the fake Manyfold of test_models.py.
+
+The fake follows Manyfold v0.154.1 (see test_models.py); here it can also
+break one path on purpose (an error status or a cut-off answer), so that
+unreadable files are told apart from absent ones. Everything runs on
+loopback and in a temporary workspace. All data is made up.
+
+Run from images/lab-mcp:  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider tests/test_model_extras.py
+"""
+
+import sys
+import threading
+from http.server import ThreadingHTTPServer
+from urllib.parse import unquote, urlsplit
+
+import pytest
+from test_models import (  # noqa: F401  (sculta and saving are fixtures)
+    HOSTS, MESH, NEWER, OLD, PNG, REV, SOURCE, Fake, Handler, outputs, run, saving, sculta, sha,
+)
+
+from lab_mcp import core, models, services
+
+WRITES = ("POST", "PUT", "PATCH", "DELETE")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        if not isinstance(sys.exc_info()[1], ConnectionError):  # a client that hung up is expected here
+            super().handle_error(request, client_address)
+
+
+class Faulty(Handler):
+    """The fake Manyfold, plus one broken answer per path suffix in fake.faults:
+    an HTTP status, or "short" for an answer cut off before its declared length."""
+
+    def route(self, method: str) -> None:
+        fake: Fake = self.server.fake
+        path = urlsplit(self.path).path
+        fault = next((f for end, f in fake.faults.items() if unquote(path).endswith(end)), None)
+        if fault is None or method not in ("GET", "HEAD"):
+            return super().route(method)
+        with fake.lock:
+            scopes = fake.tokens.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+            fake.log.append({"method": method, "path": path, "query": {}, "scopes": scopes, "body": b"", "headers": {}})
+        if fault == "short":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "4096")
+            self.end_headers()
+            self.wfile.write(b"\x89PNG partial")
+            self.close_connection = True
+            return
+        self.reply(fault, b"<html>broken</html>", "text/html")
+
+
+@pytest.fixture
+def manyfold(tmp_path, monkeypatch):
+    fake = Fake()
+    fake.faults = {}
+    server = Server(("127.0.0.1", 0), Faulty)
+    server.fake = fake
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    fake.url = f"http://127.0.0.1:{server.server_address[1]}"
+    monkeypatch.setenv("MODELS_URL", fake.url)
+    monkeypatch.setenv("MANYFOLD_CLIENT_ID", "i")
+    monkeypatch.setenv("MANYFOLD_CLIENT_SECRET", "s")
+    monkeypatch.delenv("MANYFOLD_SAVE_ENABLED", raising=False)
+    monkeypatch.delenv("MANYFOLD_SCOPE", raising=False)
+    monkeypatch.setattr(services, "_manyfold", None)
+    monkeypatch.setattr(core, "WORK", tmp_path)
+    monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 3.0, raising=False)
+    monkeypatch.setattr(models, "SAVE_POLL_SECONDS", 0.05, raising=False)
+    HOSTS.clear()
+    yield fake
+    server.shutdown()
+    server.server_close()
+    assert set(HOSTS) <= {"127.0.0.1"}
+
+
+def read_only(fake: Fake) -> bool:
+    """Every request was a read with the read token, and no write token was asked for."""
+    return (
+        all(e["method"] in ("GET", "HEAD") and e["scopes"] == {"read"} for e in fake.log)
+        and not any(e["path"].startswith("/upload") for e in fake.log)
+        and set(fake.token_requests) <= {"read"}
+    )
+
+
+SRC = b"# synthetic bracket, test only\nbody = box(40, 20, 3)\n"
+
+
+def revision_files(stem: str = "bracket", rev: str = NEWER, parts=("sculta.txt", "3mf", "png")):
+    data = {"sculta.txt": SRC, "3mf": MESH + b"rev", "png": PNG + b"rev"}
+    return [(f"{stem}.{rev}.{part}", data[part]) for part in parts]
+
+
+def hashes(files) -> dict[str, str]:
+    roles = {"sculta.txt": "source", "3mf": "mesh", "png": "preview"}
+    return {roles[name.split(".", 2)[2]]: sha(data) for name, data in files}
+
+
+# --- models_verify ------------------------------------------------------------------
+
+
+def test_verify_confirms_a_saved_revision_by_reading_only(manyfold, tmp_path):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=[("bracket.stl", b"solid old\n"), *files])
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
+    assert text.startswith(f"VERIFIED: revision {NEWER} of model 'Bracket' [id {mid}]")
+    for name, data in files:
+        assert f"{name}: match, " in text and sha(data) in text
+        assert f"[file {manyfold.file_id(mid, name)}]" in text
+    assert read_only(manyfold)
+    assert list(tmp_path.iterdir()) == []  # nothing copied into the workspace
+    assert manyfold.names(mid) == sorted(["bracket.stl", *(name for name, _ in files)])
+
+
+def test_verify_without_expected_hashes_reads_and_hashes_but_does_not_verify(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    text = run(lambda: models.models_verify(mid, revision=NEWER))
+    assert text.startswith("NOT VERIFIED") and "3 no expected sha256" in text.splitlines()[0]
+    for name, data in files:
+        assert f"{name}: readable, {len(data)} bytes, sha256 {sha(data)}; no expected sha256 given" in text
+    assert "VERIFIED:" not in text.replace("NOT VERIFIED:", "")
+    assert "expected=" in text  # says how to compare next time
+    assert read_only(manyfold)
+
+
+def test_verify_with_some_hashes_only_compares_those(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected={"source": sha(SRC)}))
+    first = text.splitlines()[0]
+    assert first.startswith("NOT VERIFIED") and "1 match" in first and "2 no expected sha256" in first
+    assert f"{files[0][0]}: match" in text and f"{files[1][0]}: readable" in text
+
+
+def test_verify_names_a_mismatch_with_both_hashes(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    wanted = {**hashes(files), "mesh": sha(b"what was sent")}
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=wanted))
+    assert text.startswith("NOT VERIFIED") and "1 MISMATCH" in text.splitlines()[0]
+    mesh_name, mesh_data = files[1]
+    assert (f"{mesh_name}: MISMATCH: Manyfold has {len(mesh_data)} bytes, sha256 {sha(mesh_data)}; "
+            f"expected sha256 {sha(b'what was sent')}") in text
+    assert f"{files[0][0]}: match" in text and f"{files[2][0]}: match" in text
+    assert read_only(manyfold)
+
+
+def test_verify_reports_files_that_have_not_arrived_as_absent(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files[:2])  # the preview's import job has not run
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
+    first = text.splitlines()[0]
+    assert first.startswith("NOT VERIFIED") and "2 match" in first and "1 absent" in first
+    assert f"- preview {files[2][0]}: absent: not in the model; expected sha256 {sha(files[2][1])}" in text
+    assert "again in a few minutes" in text and "only reads" in text
+    assert read_only(manyfold)
+
+
+def test_verify_of_a_revision_with_no_files_yet_says_all_are_absent(manyfold):
+    mid = manyfold.add_model("Bracket", files=revision_files(rev=OLD))
+    text = run(lambda: models.models_verify(mid, revision=NEWER))
+    assert text.startswith("NOT VERIFIED") and "3 absent" in text.splitlines()[0]
+    for role in ("source", "mesh", "preview"):
+        assert f"- {role}: absent: no file of revision {NEWER} for it in the model's file list" in text
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/")
+
+
+@pytest.mark.parametrize("fault, note", [
+    (500, "reading it answered HTTP 500"),
+    (403, "reading it answered HTTP 403"),
+    (302, "reading it answered a redirect, which is not followed"),
+    ("short", "the answer was cut off"),
+])
+def test_an_unreadable_file_is_unreadable_not_absent_or_verified(manyfold, fault, note):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    manyfold.faults = {f"/raw/{files[1][0]}": fault}
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
+    first = text.splitlines()[0]
+    assert first.startswith("NOT VERIFIED") and "2 match" in first and "1 unreadable" in first
+    assert f"- mesh {files[1][0]}: unreadable: {note}" in text and sha(files[1][1]) in text
+    assert "absent" not in text
+    assert read_only(manyfold)
+
+
+def test_a_file_over_the_size_limit_is_not_hashed(manyfold, monkeypatch, tmp_path):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    monkeypatch.setattr(core, "MAX_FILE_BYTES", len(files[0][1]) - 1)
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
+    assert text.startswith("NOT VERIFIED") and "unreadable: larger than the" in text
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_failed_file_details_do_not_hide_a_file_that_can_be_read_by_its_name(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    manyfold.faults = {f"/model_files/{manyfold.file_id(mid, files[2][0])}": 500}
+    manyfold.models[mid]["files"].pop(manyfold.file_id(mid, files[0][0]))  # and the source never arrived
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
+    first = text.splitlines()[0]
+    assert first.startswith("NOT VERIFIED") and "2 match" in first and "1 absent" in first
+    assert f"- preview {files[2][0]}: match" in text and f"- source {files[0][0]}: absent" in text
+
+
+def test_when_no_file_name_can_be_read_the_revision_is_unconfirmed_not_absent(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    manyfold.faults = {f"/model_files/{manyfold.file_id(mid, name)}": 500 for name, _ in files}
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
+    first = text.splitlines()[0]
+    assert first.startswith("NOT VERIFIED") and "3 unconfirmed" in first
+    assert "- source: unconfirmed: " in text and "details unavailable (HTTP 500)" in text
+    assert "absent" not in text and "VERIFIED:" not in text.replace("NOT VERIFIED:", "")
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/")
+
+
+def test_a_revision_tag_in_two_designs_is_ambiguous_and_nothing_is_read(manyfold):
+    mid = manyfold.add_model("Shelf", files=[*revision_files("left"), *revision_files("right")])
+    with pytest.raises(core.ToolError, match="more than one design") as caught:
+        run(lambda: models.models_verify(mid, revision=NEWER))
+    assert "left" in str(caught.value) and "right" in str(caught.value) and "file=" in str(caught.value)
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/")
+
+
+def test_too_many_files_like_the_revision_are_refused_without_guessing(manyfold):
+    extra = [(f"copy-{i}.{NEWER}.stl", b"solid") for i in range(models._VERIFY_DETAILS)]
+    mid = manyfold.add_model("Bracket", files=[*revision_files(), *extra])
+    with pytest.raises(core.ToolError, match="too many files") as caught:
+        run(lambda: models.models_verify(mid, revision=NEWER))
+    assert "file=" in str(caught.value)
+    assert not manyfold.requests("GET", f"/models/{mid}/model_files/")
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/")
+
+
+def test_verify_of_a_model_that_is_not_there_says_so(manyfold):
+    with pytest.raises(core.ToolError, match="no model"):
+        run(lambda: models.models_verify("bcdfghjklmnp", revision=NEWER))
+    assert read_only(manyfold)
+
+
+GOOD = "a" * 64
+
+
+@pytest.mark.parametrize("arguments, message", [
+    ({}, "exactly one of revision or file"),
+    ({"revision": NEWER, "file": "bracket.stl"}, "exactly one of revision or file"),
+    ({"revision": "r2026-12-11"}, "revision must be a Sculta revision tag"),
+    ({"revision": f"bracket.{NEWER}"}, "revision must be a Sculta revision tag"),
+    ({"revision": NEWER, "expected": GOOD}, "for a revision, expected"),
+    ({"revision": NEWER, "expected": {"thumbnail": GOOD}}, "source, mesh or preview"),
+    ({"revision": NEWER, "expected": {"source": "abc"}}, "sha256"),
+    ({"revision": NEWER, "expected": {"source": "g" * 64}}, "sha256"),
+    ({"file": "bracket.stl", "expected": {"source": GOOD}}, "for one file, expected"),
+    ({"file": "bracket.stl", "expected": "z" * 64}, "sha256"),
+    ({"file": "../secret.stl"}, "file must be"),
+    ({"file": "a/../b.stl"}, "file must be"),
+])
+def test_verify_refuses_unclear_input_before_any_request(manyfold, arguments, message):
+    mid = manyfold.add_model("Bracket", files=revision_files())
+    with pytest.raises(core.ToolError, match=message):
+        run(lambda: models.models_verify(mid, **arguments))
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+@pytest.mark.parametrize("bad", ["http://elsewhere.example.test/models/abc", "../admin", "a b", ""])
+def test_verify_needs_a_plain_model_id(manyfold, bad):
+    with pytest.raises(core.ToolError, match="model_id"):
+        run(lambda: models.models_verify(bad, revision=NEWER))
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_a_revision_tag_is_read_in_any_letter_case_and_hashes_too(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    wanted = {role.upper(): value.upper() for role, value in hashes(files).items()}
+    text = run(lambda: models.models_verify(mid, revision=NEWER.lower(), expected=wanted))
+    assert text.startswith(f"VERIFIED: revision {NEWER} ")
+
+
+def test_verify_one_file_of_an_older_model_by_name_or_id(manyfold, tmp_path):
+    data = b"solid synthetic\n"
+    mid = manyfold.add_model("Old part", files=[("sub dir/My Part #1.stl", data), ("other.stl", b"x")])
+    fid = manyfold.file_id(mid, "sub dir/My Part #1.stl")
+    by_name = run(lambda: models.models_verify(mid, file="sub dir/My Part #1.stl", expected=sha(data)))
+    assert by_name.startswith(f"VERIFIED: file sub dir/My Part #1.stl of model 'Old part' [id {mid}]")
+    assert f"- file sub dir/My Part #1.stl: match, {len(data)} bytes, sha256 {sha(data)}" in by_name
+    by_id = run(lambda: models.models_verify(mid, file=fid, expected=sha(data)))
+    assert by_id.startswith("VERIFIED: file sub dir/My Part #1.stl") and f"[file {fid}]" in by_id
+    raws = [e["path"] for e in manyfold.requests("GET", f"/models/{mid}/raw/")]
+    assert raws == [f"/models/{mid}/raw/sub%20dir/My%20Part%20%231.stl"] * 2
+    unchecked = run(lambda: models.models_verify(mid, file="other.stl"))
+    assert unchecked.startswith("NOT VERIFIED") and "no expected sha256 given" in unchecked
+    assert 'expected="<sha256>"' in unchecked
+    assert read_only(manyfold) and list(tmp_path.iterdir()) == []
+
+
+def test_verify_one_file_that_is_not_there_is_absent(manyfold):
+    mid = manyfold.add_model("Old part", files=[("other.stl", b"x")])
+    text = run(lambda: models.models_verify(mid, file="preview-0123456789abcdef.png", expected=GOOD))
+    assert text.startswith("NOT VERIFIED") and "1 absent" in text.splitlines()[0]
+    assert f"- file preview-0123456789abcdef.png: absent: not in the model; expected sha256 {GOOD}" in text
+    with pytest.raises(core.ToolError, match="no file with id"):
+        run(lambda: models.models_verify(mid, file="bcdfghjklmnp"))
+    assert read_only(manyfold)
+
+
+def test_models_verify_is_exported_for_registration_but_the_three_tools_stay_as_they_are():
+    import asyncio
+    import inspect
+
+    assert asyncio.iscoroutinefunction(models.models_verify)
+    assert list(inspect.signature(models.models_verify).parameters) == ["model_id", "revision", "file", "expected"]
+    assert len(inspect.getdoc(models.models_verify)) < 1200 and "only reads" in models.models_verify.__doc__
+    assert [fn.__name__ for fn in models.MODEL_TOOLS] == ["models_search", "models_get", "models_save"]
+
+
+# --- what an uncertain save says to do next ---------------------------------------------
+
+
+def test_a_pending_save_names_the_exact_read_only_check(manyfold, sculta, saving, monkeypatch):
+    monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 0.4)
+    mid = manyfold.add_model("Bracket")
+    manyfold.never = {".png"}
+    with pytest.raises(core.ToolError) as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE, model_id=mid))
+    message = str(caught.value)
+    rev = REV.search(message).group()
+    mesh, preview = outputs()
+    wanted = {"source": sha(SOURCE.encode()), "mesh": sha(mesh), "preview": sha(preview)}
+    call = (f'models_verify(model_id="{mid}", revision="{rev}", expected={{"source": "{wanted["source"]}", '
+            f'"mesh": "{wanted["mesh"]}", "preview": "{wanted["preview"]}"}})')
+    assert call in message and "before saving again" in message
+    posts = len(manyfold.requests("POST"))
+    manyfold.token_requests.clear()
+
+    late = run(lambda: models.models_verify(mid, revision=rev, expected=wanted))
+    assert late.startswith("NOT VERIFIED") and "2 match, 1 absent" in late
+    manyfold.store(mid, f"bracket.{rev}.png", preview)  # the import job finally ran
+    done = run(lambda: models.models_verify(mid, revision=rev, expected=wanted))
+    assert done.startswith(f"VERIFIED: revision {rev} of model 'Bracket' [id {mid}]")
+    assert len(manyfold.requests("POST")) == posts and set(manyfold.token_requests) <= {"read"}
+
+
+def test_an_unknown_new_model_says_how_to_check_it_once_found(manyfold, sculta, saving):
+    manyfold.create_status = 500
+    with pytest.raises(core.ToolError) as caught:
+        run(lambda: models.models_save(name="Bracket", code=SOURCE))
+    message = str(caught.value)
+    rev = REV.search(message).group()
+    assert message.startswith("UNKNOWN") and "models_search" in message
+    assert f'models_verify(model_id=<its id>, revision="{rev}")' in message
