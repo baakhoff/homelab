@@ -109,8 +109,13 @@ Limits:
 - A checksum says the bytes are the ones expected; reading a ZIP in full
   says it is intact. Neither says the other, and neither says who made the
   file: a matching sha256 is only as good as where it came from.
-- `models_verify` reads what Manyfold serves now. A file `absent` right
-  after a save may still be on its way; check again before saving again.
+- `models_verify` checks exact attachment names before comparing bytes.
+  Even a file ID needs a complete listing: two names can share a download
+  route. The tool cannot verify a file if its route is ambiguous, details
+  are incomplete or the model lists more than 50 attachments. A revision
+  check also stops if more than 12 entries look like that revision.
+  A file `absent` right after a save
+  may still be on its way; check again before saving again.
 - Inspect first with `models_preview(model_id)` (read-only even with writes
   off). For a selected PNG, use the returned `models_get` call to download
   and view it when available. View native renders on the Manyfold model page.

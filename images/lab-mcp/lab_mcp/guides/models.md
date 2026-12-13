@@ -25,7 +25,9 @@ cover.
   revision's source, 3MF and PNG, or one file, back from Manyfold and
   compares each sha256 with expected; VERIFIED only when all match. It only
   reads: use it to check the bytes after a save or preview reported PENDING
-  or UNKNOWN. For a preview, also check selection separately.
+  or UNKNOWN. For a preview, also check selection separately. Even one
+  file needs a complete listing (up to 50 attachments) and an unambiguous
+  download route.
 - models_preview(model_id): inspect the selected cover, even with writes
   off. Use the returned models_get call to download and view a PNG when
   available; view native renders on the Manyfold model page.
