@@ -44,6 +44,7 @@ class CoverFake(Fake):
         self.refuse_selection = False
         self.selection_status = 200
         self.bytes_after_selection: bytes | None = None
+        self.raw_filename_aliases = False
 
 
 class Server(ThreadingHTTPServer):
@@ -93,6 +94,17 @@ class Faulty(Handler):
             return super().handle_one(fake, method)
         mid = parts[1]
         scopes = fake.tokens.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+        if fake.raw_filename_aliases and method == "GET" and len(parts) >= 4 and parts[2] == "raw":
+            assert scopes == {"read"}
+            name = unquote(path.split("/raw/", 1)[1])
+            stem, dot, ext = name.rpartition(".")
+            candidates = {name, stem, dot + ext} if stem and ext and "/" not in ext else {name}
+            fake.log.append({"method": method, "path": path, "scopes": scopes})
+            # Pinned Manyfold searches these names in one query, without preferring the exact one.
+            for stored in fake.models[mid]["files"].values():
+                if stored["filename"] in candidates:
+                    return self.reply(200, stored["data"], "application/octet-stream")
+            return self.reply(404)
         if method == "PUT" and len(parts) >= 4 and parts[2] == "raw":
             body = self.rfile.read(int(self.headers["Content-Length"]))
             fake.log.append({"method": method, "path": path, "scopes": scopes, "body": body})
@@ -295,10 +307,10 @@ def test_failed_file_details_do_not_let_a_guessed_name_resolve_a_revision(manyfo
     manyfold.models[mid]["files"].pop(manyfold.file_id(mid, files[0][0]))  # and the source never arrived
     text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
     first = text.splitlines()[0]
-    assert first.startswith("NOT VERIFIED") and "1 match" in first and "2 unconfirmed" in first
-    assert f"- mesh {files[1][0]}: match" in text and "- preview: unconfirmed" in text
+    assert first.startswith("NOT VERIFIED") and "3 unconfirmed" in first
+    assert f"- mesh {files[1][0]}: unconfirmed" in text and "- preview: unconfirmed" in text
     assert "absent" not in text and "Save again only" not in text
-    assert not manyfold.requests("GET", f"/models/{mid}/raw/{files[2][0]}")
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/")
 
 
 @pytest.mark.parametrize("broken", [None, {}, [None], [{"name": "Other", "encodingFormat": "image/png"}]])
@@ -320,9 +332,9 @@ def test_matching_revision_files_do_not_prove_uniqueness_with_an_unresolved_cand
     mid = manyfold.add_model("Bracket", files=[*files, competing])
     manyfold.faults = {f"/model_files/{manyfold.file_id(mid, competing[0])}": 403}
     text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
-    assert text.startswith("NOT VERIFIED") and "3 match" in text and "revision identity: unconfirmed" in text
+    assert text.startswith("NOT VERIFIED") and "3 unconfirmed" in text
     assert "absent" not in text and "Save again only" not in text
-    assert read_only(manyfold) and len(manyfold.requests("GET", f"/models/{mid}/raw/")) == 3
+    assert read_only(manyfold) and not manyfold.requests("GET", f"/models/{mid}/raw/")
 
 
 def test_listed_file_with_raw_404_is_unreadable_for_each_verify_selector(manyfold):
@@ -364,9 +376,9 @@ def test_a_revision_tag_in_two_designs_is_ambiguous_and_nothing_is_read(manyfold
 def test_too_many_files_like_the_revision_are_refused_without_guessing(manyfold):
     extra = [(f"copy-{i}.{NEWER}.stl", b"solid") for i in range(models._VERIFY_DETAILS)]
     mid = manyfold.add_model("Bracket", files=[*revision_files(), *extra])
-    with pytest.raises(core.ToolError, match="too many files") as caught:
-        run(lambda: models.models_verify(mid, revision=NEWER))
-    assert "file=" in str(caught.value)
+    text = run(lambda: models.models_verify(mid, revision=NEWER))
+    assert text.startswith("NOT VERIFIED") and "3 unconfirmed" in text and "too many files" in text
+    assert "file=" in text
     assert not manyfold.requests("GET", f"/models/{mid}/model_files/")
     assert not manyfold.requests("GET", f"/models/{mid}/raw/")
 
@@ -440,6 +452,83 @@ def test_verify_one_file_that_is_not_there_is_absent(manyfold):
     assert f"- file preview-0123456789abcdef.png: absent: not in the model; expected sha256 {GOOD}" in text
     with pytest.raises(core.ToolError, match="no file with id"):
         run(lambda: models.models_verify(mid, file="bcdfghjklmnp"))
+    assert read_only(manyfold)
+
+
+@pytest.mark.parametrize("selector", ["id", "filename"])
+@pytest.mark.parametrize("other, target", [
+    ("panel.png", "panel.png.png"),
+    (".stl", "parts/panel.v2.stl"),
+    ("datapackage.json", "datapackage.json.txt"),
+])
+def test_verify_rejects_a_registered_file_with_an_ambiguous_raw_route(manyfold, selector, other, target):
+    other_bytes, target_bytes = b"not the selected file", b"selected file bytes"
+    mid = manyfold.add_model("Panel", files=[(other, other_bytes), (target, target_bytes)])
+    fid = manyfold.file_id(mid, target)
+    manyfold.raw_filename_aliases = True
+    if other == "datapackage.json":
+        # Manyfold's model serializer omits this special file from hasPart.
+        manyfold.model_answers[f"/models/{mid}"] = lambda data: data["hasPart"].pop(0)
+    text = run(lambda: models.models_verify(mid, file=fid if selector == "id" else target, expected=sha(other_bytes)))
+    assert text.startswith("NOT VERIFIED") and f"{target}: unconfirmed: " in text
+    assert "ambiguous raw filename route" in text and f"[file {fid}]" in text
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/") and read_only(manyfold)
+
+
+def test_verify_does_not_credit_an_alias_for_an_absent_exact_name(manyfold):
+    mid = manyfold.add_model("Panel", files=[("panel.png", PNG)])
+    manyfold.raw_filename_aliases = True
+    text = run(lambda: models.models_verify(mid, file="panel.png.png", expected=sha(PNG)))
+    assert text.startswith("NOT VERIFIED") and "file panel.png.png: absent" in text
+    assert read_only(manyfold) and not manyfold.requests("GET", f"/models/{mid}/raw/")
+
+
+def test_verify_hashes_a_unique_multi_dot_name_literally(manyfold):
+    target = "dir/Panel.v2.stl"
+    mid = manyfold.add_model("Panel", files=[("dir/Panel.stl", b"other"), (target, MESH)])
+    manyfold.raw_filename_aliases = True
+    text = run(lambda: models.models_verify(mid, file=target, expected=sha(MESH)))
+    assert text.startswith("VERIFIED:") and f"{target}: match" in text
+    text = run(lambda: models.models_verify(mid, file=target + " ", expected=sha(MESH)))
+    assert text.startswith("NOT VERIFIED") and f"{target} : absent" in text
+    assert read_only(manyfold) and len(manyfold.requests("GET", f"/models/{mid}/raw/")) == 1
+
+
+def test_verify_checks_real_revision_names_once_and_skips_only_the_ambiguous_route(manyfold):
+    files = revision_files()
+    target = files[0][0]
+    alias = target.removesuffix(".txt")
+    mid = manyfold.add_model("Panel", files=[(alias, b"wrong source"), *files])
+    manyfold.raw_filename_aliases = True
+    manyfold.model_answers[f"/models/{mid}"] = lambda data: data["hasPart"][0].update(name="Unrelated label")
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected={**hashes(files), "source": sha(b"wrong source")}))
+    assert text.startswith("NOT VERIFIED") and "2 match" in text and "1 unconfirmed" in text
+    assert f"source {target}: unconfirmed: " in text and "ambiguous raw filename route" in text
+    assert len(manyfold.requests("GET", f"/models/{mid}/model_files/")) == len(files) + 1
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/{target}") and read_only(manyfold)
+
+
+@pytest.mark.parametrize("selector", ["id", "filename", "revision"])
+@pytest.mark.parametrize("fault", ["over budget", "unreadable", "mismatched"])
+def test_verify_needs_complete_bounded_exact_names_before_hashing(manyfold, monkeypatch, selector, fault):
+    files = revision_files()
+    mid = manyfold.add_model("Panel", files=[("other.stl", MESH), *files])
+    path = f"/models/{mid}/model_files/{manyfold.file_id(mid, 'other.stl')}"
+    if fault == "over budget":
+        monkeypatch.setattr(models, "_EXACT_DETAILS", len(files))
+    elif fault == "unreadable":
+        manyfold.faults[path] = 500
+    else:
+        manyfold.model_answers[path] = lambda data: data.update(encodingFormat="image/png")
+    name, data = files[0]
+    args = (
+        {"revision": NEWER, "expected": hashes(files)} if selector == "revision"
+        else {"file": manyfold.file_id(mid, name) if selector == "id" else name, "expected": sha(data)}
+    )
+    text = run(lambda: models.models_verify(mid, **args))
+    assert text.startswith("NOT VERIFIED") and "unconfirmed" in text
+    assert "absent" not in text and not manyfold.requests("GET", f"/models/{mid}/raw/")
+    assert len(manyfold.requests("GET", f"/models/{mid}/model_files/")) == (0 if fault == "over budget" else 4)
     assert read_only(manyfold)
 
 

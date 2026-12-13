@@ -22,6 +22,7 @@ import secrets
 import stat
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1042,9 +1043,47 @@ async def _exact_files(model_id: str, ids: list[str]) -> list[tuple[str, str, di
     return await asyncio.gather(*(one(fid) for fid in ids))
 
 
-async def _hash_check(model_id: str, check: _Check) -> None:
+_SPECIAL_FILENAMES = {"datapackage.json"}  # v0.154.1 ModelFile::SPECIAL_FILES, omitted from hasPart
+
+
+async def _verification_names(
+    model_id: str, parts: dict[str, dict[str, Any]],
+) -> tuple[dict[str, str], str]:
+    """Read each model-bound detail at most once, retaining known names on incomplete reads."""
+    if len(parts) > _EXACT_DETAILS:
+        return {}, f"too many files for a complete exact-name check (limit {_EXACT_DETAILS})"
+    names, problems = {}, []
+    for fid, name, detail, problem in await _exact_files(model_id, list(parts)):
+        if problem:
+            problems.append(problem)
+        elif detail.get("encodingFormat") != parts[fid]["encodingFormat"]:
+            problems.append("file type differs between the listing and details")
+        else:
+            names[fid] = name
+    note = f"the exact file listing is incomplete ({len(problems)} file(s); {problems[0]})" if problems else ""
+    return names, note
+
+
+def _raw_aliases(name: str) -> tuple[str, ...]:
+    # Rails' raw glob can split off the final format. Manyfold's get_file then looks up
+    # filename, filename + format, or id + format (just the dot and format here).
+    stem, dot, ext = name.rpartition(".")
+    return (stem, dot + ext) if stem and ext and "/" not in ext else ()
+
+
+def _raw_name_counts(names: dict[str, str]) -> Counter[str]:
+    counts = Counter(name.casefold() for name in names.values())
+    counts.update(_SPECIAL_FILENAMES)  # not listed, but the raw route may match them
+    return counts
+
+
+async def _hash_check(model_id: str, check: _Check, counts: Counter[str]) -> None:
+    filename = check.filename.casefold()
+    if counts[filename] != 1 or any(counts[alias] for alias in _raw_aliases(filename)):
+        check.state, check.note = "unconfirmed", "the file has an ambiguous raw filename route"
+        return
     check.state, check.size, check.sha, check.note = await _hash_remote(model_id, check.filename)
-    if check.state == "absent" and check.file_id:
+    if check.state == "absent":
         check.state, check.note = "unreadable", "a registered file whose bytes returned HTTP 404"
 
 
@@ -1064,16 +1103,13 @@ async def _revision_checks(model_id: str, model: dict[str, Any], rev: str, wante
             candidates.append(fid)
     one_by_one = f'Check its files one at a time: models_verify(model_id="{model_id}", file=<exact file name>).'
     if len(candidates) > _VERIFY_DETAILS:
-        raise ToolError(
-            f"model {model_id} has too many files ({len(candidates)}) that look like revision {rev} to tell which "
-            f"belong to it, so nothing was checked. {one_by_one}"
-        )
-    rows = await _exact_files(model_id, candidates)
+        for check in checks:
+            check.state = "unconfirmed"
+            check.note = f"too many files ({len(candidates)}) look like this revision. {one_by_one}"
+        return checks
+    names, uncertainty = await _verification_names(model_id, parts)
     designs: dict[str, dict[str, tuple[str, str]]] = {}
-    unnamed = []
-    for fid, filename, _, problem in rows:
-        if problem:
-            unnamed.append(problem)
+    for fid, filename in names.items():
         match = REVISION.fullmatch(filename)
         if match and match["rev"] == rev:
             roles = designs.setdefault(match["stem"], {})
@@ -1090,55 +1126,48 @@ async def _revision_checks(model_id: str, model: dict[str, Any], rev: str, wante
             f"so nothing was checked. {one_by_one}"
         )
     found = next(iter(designs.values()), {})
-    uncertainty = (
-        f"the names of {len(unnamed)} file(s) like this revision could not be read ({unnamed[0]})"
-        if unnamed else ""
-    )
+    counts = _raw_name_counts(names)
     for check in checks:
         row = found.get(check.label)
         if row:
             check.filename, check.file_id = row
-            await _hash_check(model_id, check)
-        elif uncertainty:
+        if uncertainty:
             check.state, check.note = "unconfirmed", uncertainty
+        elif row:
+            await _hash_check(model_id, check, counts)
         else:
             check.state = "absent"
             check.note = f"no file of revision {rev} for it in the model's file list"
-    if uncertainty and len(found) == len(_ROLES):
-        checks.append(_Check("revision identity", state="unconfirmed", note=uncertainty))
     return checks
 
 
 async def _file_check(model_id: str, model: dict[str, Any], file: str, wanted: str) -> _Check:
-    check = _Check("file", expected=wanted)
-    if _PUBLIC_ID.fullmatch(file):  # Manyfold's file names always have an extension; ids never do
-        status, detail = await _read(f"/models/{model_id}/model_files/{file}", what="the file's details")
-        if status == 404:
-            raise ToolError(f"no file with id {file!r} in model {model_id}; models_get(model_id) lists its files")
-        if status != 200 or not isinstance(detail, dict):
-            raise ToolError(f"Manyfold answered the file's details with HTTP {status}, so nothing was checked")
-        url = _resource_path(detail.get("contentUrl"))
-        if _bound_file_id(model_id, detail) == file and url.startswith(f"/models/{model_id}/raw/"):
-            check.filename, check.file_id = _filename_from(url, model_id), file
-        if not check.filename:
-            raise ToolError("Manyfold's answer for that file has no usable file name, so nothing was checked")
+    by_id = _PUBLIC_ID.fullmatch(file) is not None
+    check = _Check("file", filename=file, expected=wanted)
+    try:
+        parts = _model_parts(model_id, model)
+    except ToolError as exc:
+        check.state, check.note = "unconfirmed", str(exc)
+        return check
+    names, problem = await _verification_names(model_id, parts)
+    if by_id and file in names:
+        check.filename, check.file_id = names[file], file
+    elif not by_id:
+        matches = [fid for fid, name in names.items() if name == file]
+        if len(matches) == 1:
+            check.file_id = matches[0]
+        elif matches:
+            problem = "more than one attachment has that exact file name"
+    if problem:
+        check.state, check.note = "unconfirmed", problem
+    elif check.file_id:
+        await _hash_check(model_id, check, _raw_name_counts(names))
+    elif by_id:
+        raise ToolError(f"no file with id {file!r} in model {model_id}'s file list; models_get(model_id) lists its files")
+    elif file.casefold() in _SPECIAL_FILENAMES:
+        check.state, check.note = "unconfirmed", "the model's file list does not include special files"
     else:
-        check.filename = file
-    await _hash_check(model_id, check)
-    if check.state == "absent":
-        try:
-            parts = _model_parts(model_id, model)
-            if len(parts) > _EXACT_DETAILS:
-                raise ToolError("too many file details to check")
-            rows = await _exact_files(model_id, list(parts))
-            matches = [fid for fid, name, _, _ in rows if name == file]
-            if len(matches) == 1:
-                check.file_id = matches[0]
-                check.state, check.note = "unreadable", "a registered file whose bytes returned HTTP 404"
-            elif matches or any(problem for _, _, _, problem in rows):
-                raise ToolError("file listing details were ambiguous or incomplete")
-        except ToolError as exc:
-            check.state, check.note = "unconfirmed", str(exc)
+        check.state, check.note = "absent", "not in the model"
     return check
 
 
@@ -1195,7 +1224,7 @@ def _verdict(what: str, checks: list[_Check], compare_with: str) -> str:
 async def models_verify(model_id: str, revision: str = "", file: str = "", expected: dict[str, str] | str | None = None) -> str:
     """Check whether a 3D model (Manyfold) holds exactly the files you expect; it only reads, so it is safe to repeat. Give the model_id and exactly one of: revision (a Sculta revision tag from models_save or models_get, checks its source, 3MF and PNG) or file (one file id or exact file name, e.g. of an older model or an attached preview). expected holds the sha256 values to compare: for a revision {"source": ..., "mesh": ..., "preview": ...} (any of them), for a file one string. Each file is read from Manyfold and reported as match, MISMATCH, readable (nothing to compare with), absent (may still be pending after a save), unreadable or unconfirmed; VERIFIED only when all match. Use it after a save reported pending or UNKNOWN, before saving again."""
     model_id = _check_id(model_id)
-    revision, file = str(revision or "").strip(), str(file or "").strip()
+    revision, file = str(revision or "").strip(), str(file or "")
     if bool(revision) == bool(file):
         raise ToolError("give exactly one of revision or file: a Sculta revision tag, or one file id or file name")
     if revision:
