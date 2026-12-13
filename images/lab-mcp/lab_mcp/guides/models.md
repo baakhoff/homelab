@@ -21,6 +21,33 @@ cover.
   save that was reported UNKNOWN or pending before checking with
   models_search and models_get. It is off unless the server has
   MANYFOLD_SAVE_ENABLED=true.
+- models_verify(model_id, revision=... or file=..., expected=...): reads a
+  revision's source, 3MF and PNG, or one file, back from Manyfold and
+  compares each sha256 with expected; VERIFIED only when all match. It only
+  reads: use it to check the bytes after a save or preview reported PENDING
+  or UNKNOWN. For a preview, also check selection separately. Even one
+  file needs a complete listing (up to 50 attachments) and an unambiguous
+  download route.
+- models_preview(model_id): inspect the selected cover, even with writes
+  off. Use the returned models_get call to download and view a PNG when
+  available; view native renders on the Manyfold model page.
+- models_preview(model_id, file): give the exact workspace PNG filename,
+  not a path or blank (up to 16 MiB and 4096 px a side). If safe, it adds
+  and selects a missing cover as preview-<first 16 hex digits of sha256>.png,
+  selects an exact matching attachment without re-uploading, or replaces the
+  selected standalone PNG under its existing filename and ID. Identical
+  selected bytes need no write. Meshes, native renders and Sculta revision
+  files are not replacement targets. Switching from a mesh, JPEG or revision
+  PNG preserves that file; a search for a reusable PNG checks at most 12
+  other PNGs and requires a unique match for reuse. Full-list checks stop at 50 file details
+  per listing, including any new attachment. Writes require
+  MANYFOLD_SAVE_ENABLED=true and are not retried by the tool.
+
+For a cover write to be verified, both the PNG bytes and its selection must
+be read back. PENDING or UNKNOWN is not proof that nothing changed: a failed
+selection can leave an attachment. Use the reported models_verify call for
+the bytes and models_preview(model_id) for selection, without writing.
+Do not retry blindly or write while someone else is editing the model.
 
 To edit a saved design: models_get(model_id) for the newest revision's
 source file id, models_get(model_id, file=<that id>) for the source, then
@@ -31,9 +58,9 @@ models_save(name, code=<the whole edited source>, model_id=<same id>).
 The service is read only: api_call refuses POST, PUT, PATCH and DELETE.
 It signs in with the `read` scope. MANYFOLD_SCOPE, set in older setups,
 can only narrow that to `public`; write, upload and delete in it are
-ignored. Only models_save asks for `write upload`, with a token of its
-own. Answers are JSON-LD; lists page with ?page= and say the last page in
-view.last.
+ignored. Only models_save and models_preview ask for `write upload`, each
+call with a token of its own. Answers are JSON-LD; lists page with ?page=
+and say the last page in view.last.
 
 - GET /models?page=1                 add q=words, tag[]=name, collection=ID or creator=ID to narrow
 - GET /models/{id}                   one model; its files are in hasPart

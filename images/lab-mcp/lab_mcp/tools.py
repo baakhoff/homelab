@@ -66,11 +66,20 @@ async def lab_services() -> str:
         "Also: warehouse_* tools read the data warehouse (ClickHouse) that collects every service's data; "
         "web_search, web_read and web_download reach the internet; media_download saves video or audio from a link.",
         "",
+        "metrics_query asks Prometheus (metrics) one instant or range query and gives compact rows. "
+        "notes_backlinks lists the wiki documents that link to one document; notes_archive previews an archive "
+        "and archives a document, with everything under it, only with its confirm phrase. files_inspect checks a "
+        "workspace file's size and SHA-256 and reads every member of a ZIP or 3MF without extracting anything.",
+        "",
         "3D models: sculta_spec reads the modeling language; sculta_eval runs a script and reports each part; "
         "sculta_inspect measures a script or a .glb/.obj/.stl file; sculta_preview renders a PNG; sculta_export "
         "writes 3MF, STL, STEP, GLB, OBJ or SVG; sculta_process converts, scales, centers or decimates a mesh file. "
         "Everything is in mm unless unit= says otherwise. The model library (Manyfold): models_search and models_get "
-        "find a saved design and its source code, models_save saves a new revision as source, 3MF and preview.",
+        "find a saved design and its source code; models_verify re-reads saved files and compares their sha256 "
+        "(read only, safe to repeat). Only models_save (a new revision as source, 3MF and preview) and models_preview "
+        "(with a workspace PNG, add and select a cover or replace the selected standalone PNG) write to the model library, "
+        "and only when the server allows saving. Omit file from models_preview to inspect the selected cover without "
+        "writing; api_call on models stays read only.",
         "",
         "Files: tools that produce a file save it in a scratch workspace on the server (files_list shows it). "
         f"The person downloads one with GET {core.PUBLIC_URL}/files/NAME and uploads one with "
@@ -362,7 +371,7 @@ class _PageFallback(HTMLParser):
 
 @tool
 async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged."""
+    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged. Recovers HTML tables as Markdown when possible."""
     reply = await core.fetch_public(url, save_binary=False)
     if not reply.ok:
         raise ToolError(f"the site answered HTTP {reply.status}")
@@ -372,12 +381,12 @@ async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0
         return clip(_pdf_text(saved.saved), max_chars, start)
     text = reply.text or ""
     if "html" in kind or "<html" in text[:2000].lower():
-        import trafilatura
+        from . import web_tables
 
         title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
         title = _strip_tags(title_match.group(1)) if title_match else ""
         heading = f"# {title}\n\n" if title_match else ""
-        main = trafilatura.extract(text, include_links=True, include_tables=True, favor_recall=True)
+        main = web_tables.extract(text)
         if main and main.strip():
             return clip(heading + main, max_chars, start)
 
@@ -1388,8 +1397,14 @@ async def pdf_ocr(file: str, languages: str = "eng+rus", save_as: str = "") -> s
 
 # --- 3D models: the model library (Manyfold), then Sculta -------------------------
 
-from .models import MODEL_TOOLS  # noqa: E402
+from .inspection import files_inspect  # noqa: E402
+from .metrics import metrics_query  # noqa: E402
+from .models import MODEL_TOOLS, models_preview, models_verify  # noqa: E402
 from .sculta import SCULTA_TOOLS  # noqa: E402
+from .wiki import notes_archive, notes_backlinks  # noqa: E402
 
+# Kept in their own modules: metrics, the wiki's links and archive, file checks.
+TOOLS.extend([metrics_query, notes_backlinks, notes_archive, files_inspect])
 TOOLS.extend(MODEL_TOOLS)
+TOOLS.extend([models_verify, models_preview])
 TOOLS.extend(SCULTA_TOOLS)

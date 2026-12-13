@@ -7,6 +7,8 @@ Every call is a POST with a JSON body, to /<thing>.<action>. Answers are
 - POST /documents.search {"query": "boiler", "limit": 10, "collectionId": "..."}
 - POST /documents.list {"collectionId": "...", "limit": 25, "offset": 0, "sort": "updatedAt", "direction": "DESC"}
 - POST /documents.info {"id": "..."}
+- POST /documents.list {"backlinkDocumentId": "..."}   documents that link to that one; notes_backlinks pages through them
+- POST /documents.list {"parentDocumentId": "...", "statusFilter": ["published", "draft", "archived"]}   documents under that one, in those states
 - POST /documents.create {"title": "...", "text": "...", "collectionId": "...", "parentDocumentId": "...", "publish": true}
 - POST /documents.update {"id": "...", "title": "...", "text": "...", "editMode": "replace", "lastRevision": 7}
   `"editMode": "append"` adds the text to the end and keeps the rest.

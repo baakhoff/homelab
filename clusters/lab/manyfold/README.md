@@ -200,7 +200,10 @@ the key in Manyfold takes the access back.
 
 lab-mcp's `models_save` saves a design made with Sculta into this library;
 `models_search` and `models_get` find it again and give back its exact
-source. Saving is off until the owner switches it on.
+source. `models_verify` reads a revision's files, or one file, back and
+compares their sha256 with the ones given, and changes nothing.
+`models_preview` inspects or changes the selected cover of an existing model.
+Saving and changing the cover are off until the owner switches them on.
 
 **What a save writes.** One revision is three files in one model, under
 names no other save uses: `<name>.<revision>.sculta.txt` (the source, byte
@@ -215,6 +218,39 @@ writes to the NAS directly. A save counts only when every file, read back
 from Manyfold, matches what was sent. Otherwise the answer says which files
 are pending or differ, with their names, ids and sha256, and how to check.
 
+**Inspect the cover first.** Omit `file` from `models_preview(model_id)` to
+see what Manyfold has selected, even if writes are disabled. For a selected
+PNG, use the returned `models_get` download when available and view the
+image before deciding to change it. View a native render on the Manyfold
+model page. An attached image is not necessarily the selected cover.
+
+**What a cover change writes.** Supply the exact filename of a regular PNG
+in lab-mcp's workspace, with no folders or links (up to 16 MiB and 4096 px a
+side; a blank value is invalid). The write requires
+`MANYFOLD_SAVE_ENABLED=true`. The tool checks the model and exact filenames;
+it stops on an incomplete or ambiguous listing. A full check is limited to
+50 file details per listing, including any proposed new attachment.
+
+- With no cover or when switching from a mesh, JPEG or Sculta revision PNG,
+  it checks up to 12 other PNGs for a unique byte match. The original file
+  stays intact. Without a match or conflicting files, it uses
+  `preview-<the first 16 hex digits of its sha256>.png`: at most one upload,
+  one attach request, and one selection request. An exact matching attachment
+  needs only selection; a name collision with different bytes is refused.
+- With a selected standalone PNG, matching bytes need no write. Otherwise it
+  sends one replacement request to the existing filename and keeps that name
+  and file ID, even if the name contains the old digest prefix. It does not
+  overwrite mesh files, native renders, Sculta revision files or other
+  attachments. It creates no model, revision or geometry and does not retry
+  write requests.
+
+Success requires reading back the expected bytes and confirming that the PNG
+is selected. If selection fails or cannot be confirmed, a newly attached PNG
+may remain. After `PENDING` or `UNKNOWN`, use the reported `models_verify`
+call for bytes and `models_preview(model_id)` for selection, both read-only.
+Do not retry the write based on that answer. The preflight recheck is not an
+atomic guard against another editor; avoid simultaneous writes to the model.
+
 `models_get` groups revisions before paging by newest first, separately
 from the ordinary file list. It does not guess whether a group is complete
 if the file details could not be confirmed. Each download gets its own
@@ -225,8 +261,8 @@ opaque workspace link, even if two library files have the same basename.
 
 | Token | Scope asked for | Used for | Kept |
 |---|---|---|---|
-| read | `read` | `api_call`, `models_search`, `models_get`, the read-back after a save | until a minute before it runs out (two hours) |
-| save | `write upload` | a save's uploads and its one create or attach request | for one save only |
+| read | `read` | `api_call`, `models_search`, `models_get`, `models_verify`, cover inspection, preflight and read-back | until a minute before it runs out (two hours) |
+| save | `write upload` | a save's uploads and create or attach; a cover's upload, attach and selection, selection only, or in-place replacement | for one save or cover write only |
 
 Neither ever asks for `delete`, and a token granted more than was asked for
 is not used. Every request goes to `http://manyfold.manyfold.svc.cluster.local`,
@@ -244,8 +280,8 @@ does no harm.
    `lab-mcp` key: scopes **read**, **write** and **upload**, with
    **delete** left off. The UID and secret stay the same. The key acts as
    the account that made it, which needs the contributor role or above
-   (uploads are refused otherwise) and edit rights on any model a revision
-   is added to. With no `lab-mcp` key yet, make one as in
+   (uploads are refused otherwise) and edit rights on any model receiving
+   a revision or cover change. With no `lab-mcp` key yet, make one as in
    [lab-mcp's setup](../lab-mcp/README.md#setup), with these scopes.
 2. **The switch**, in a pull request of its own, in one commit: the
    Secret, and the `lab-mcp/secret` annotation in
@@ -272,13 +308,14 @@ does no harm.
    - `api_call("models", "POST", "/models")` answers "models is read
      only: GET requests only".
 
-**Switching it off.** Either stops new saves, and nothing saved goes away:
+**Switching it off.** Either stops new saves and cover writes. Inspection
+still works and nothing saved goes away:
 
 - In Manyfold, edit the `lab-mcp` key and take away **write** and
   **upload**. It works at once and needs no deploy; a save then stops at
   sign-in, before writing anything. A token issued before stays valid until
   it runs out, at most two hours, but lab-mcp drops its save token after
-  each save.
+  each save or cover write.
 - Set the switch to anything but `true`, in a pull request of its own that
   raises the `lab-mcp/secret` annotation too, as in step 2:
 
@@ -304,7 +341,10 @@ then are reported as pending); its page size; whether it
 gives a new model's address as a path or a full URL (both are handled);
 the exact labels in its settings. A save that fails after uploading leaves
 the uploads in no model and not in the library; whether Manyfold ever
-clears them from its upload cache was not checked.
+clears them from its upload cache was not checked. Cover inspection, attach,
+selection and replacement, and `models_verify` were tested against a
+stand-in only. No cover write or rendered result was checked on the lab's
+Manyfold server.
 
 ## What goes to the warehouse
 
