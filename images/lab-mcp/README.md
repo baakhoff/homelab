@@ -13,6 +13,7 @@ This page is about the code.
 | `lab_mcp/services.py` | the list of services: address, how a request is signed, where its API is described |
 | `lab_mcp/guides/<name>.md` | one page per service that the model reads through `api_find`: main endpoints, examples |
 | `lab_mcp/tools.py` | the tools, one function each |
+| `lab_mcp/web_tables.py` | `web_read`'s tables: each HTML table of a page as a Markdown table |
 | `lab_mcp/sculta.py` | the six Sculta tools, and `revision_outputs`, the 3MF and preview `models_save` stores |
 | `lab_mcp/models.py` | the three model library tools (`models_search`, `models_get`, `models_save`) on Manyfold |
 | `lab_mcp/core.py` | the log line, the scratch file workspace, the HTTP client, the "public addresses only" check |
@@ -35,6 +36,40 @@ deserve one.
 Workers that make files, cobalt and Sculta, are the exception: they have
 named tools only and no `api_call` entry, so what reaches them and where
 their output goes stays fixed in the code.
+
+## Reading web pages
+
+`web_read` gives a page's main text as the reader view (trafilatura) finds
+it, under the page's title, `max_chars` at a time: `start` asks for the
+rest. An online PDF is read page by page. A page with little or no readable
+text is flagged, and the page's own preview tags are added.
+
+Tables are taken from the page's HTML (`lab_mcp/web_tables.py`). Each
+table the reader view printed is put back in its place as a Markdown table,
+with its caption on a line above it. A table the reader view left out is
+added after the text, under "Tables from the page's HTML that the reader
+view left out", unless it sits in the site's menus, header, footer,
+sidebars, comments or related links.
+
+- A cell stays one cell: a pipe in it is escaped, line breaks and
+  paragraphs become spaces, links stay links, an empty cell stays empty,
+  and code is plain text. Scripts and styles are dropped.
+- A cell that covers several rows or columns is shown once, with empty
+  cells in the other places it covers, so the other cells keep their
+  columns. A table with no header cells gets an empty header row.
+- A layout table (one that holds another table, or is marked
+  `role="presentation"`) is not shown as a table, nor is one with fewer
+  than two rows or two columns of text.
+- The same table is never shown twice, even when the page repeats it.
+- Caps: 50 tables a page, 1,000 rows and 50 columns a table, 20 rows or
+  columns covered by one cell, 2,000 characters a cell. A table cut short
+  says so; one the reader view printed whole is left as it printed it.
+
+Limits: only the HTML the site sends is read, so a table that JavaScript
+builds in the browser is not there. Complex headers (several header rows,
+`headers` attributes, a table inside a cell) come out as plain rows, not as
+a structured header. When the reader view finds no text at all, the
+flagged fallback text is returned as it is, without tables.
 
 ## Adding a service
 
