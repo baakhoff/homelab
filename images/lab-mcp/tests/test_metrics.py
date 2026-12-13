@@ -91,6 +91,26 @@ def test_invalid_arguments_never_send_request(prom, kwargs, reason):
     assert seen == []
 
 
+@pytest.mark.parametrize("labels, reason", [
+    ("", "invalid or empty label name"),
+    (" ", "invalid or empty label name"),
+    ("job,", "invalid or empty label name"),
+    (["9job"], "invalid or empty label name"),
+    (["a" * 65], "invalid or empty label name"),
+    ([None], "invalid or empty label name"),
+    (["job", "job"], "duplicate label names"),
+    ("job, job", "duplicate label names"),
+    ([f"label{i}" for i in range(13)], "at most 12 names"),
+    ("j" * 1025, "1,024 characters"),
+    ({"job": True}, "list or comma-separated text"),
+])
+def test_invalid_labels_explain_why_without_sending_request(prom, labels, reason):
+    run, seen = prom
+    with pytest.raises(core.ToolError, match=reason):
+        run(query="up", labels=labels)
+    assert seen == []
+
+
 @pytest.mark.parametrize("status", [200, 422])
 def test_api_error_is_actionable_and_bounded(prom, status):
     run, seen = prom
@@ -168,6 +188,33 @@ def test_bad_shape_is_not_mistaken_for_no_matches(prom, kind, data):
         run(result(kind, data), query="query")
 
 
+@pytest.mark.parametrize("limit, expected", [(1, ["900"]), (3, ["900", "500", "1"])])
+def test_instant_vector_keeps_prometheus_order_before_row_limit(prom, limit, expected):
+    run, _ = prom
+    entries = [{"metric": {"instance": name}, "value": [0, value]}
+               for name, value in [("z-big", "900"), ("m-mid", "500"), ("a-small", "1")]]
+    text = run(result("vector", entries), query="sort_desc(up)", labels=[], limit=limit)
+    rows = [line for line in text.splitlines() if "1970-01-01T" in line]
+    assert [row.rsplit("  ", 1)[-1] for row in rows] == expected
+    assert "[series 3]" in rows[0] and "add labels" in text
+
+
+def test_truncated_matrix_counts_only_series_with_printed_rows(prom):
+    run, _ = prom
+    entries = [
+        {"metric": {"instance": "c"}, "values": [[0, "4"], [1, "5"]]},
+        {"metric": {"instance": "a"}, "histograms": [[0, {"count": "1", "sum": "2"}]]},
+        {"metric": {"instance": "b"}, "values": [[1, "3"], [0, "2"]]},
+    ]
+    text = run(result("matrix", entries), query="up", start="0", end="1", step="1", limit=2)
+    rows = [line for line in text.splitlines() if "1970-01-01T" in line]
+    assert [row.rsplit("  ", 1)[-1] for row in rows] == ["2", "3"]
+    assert all('instance="b"' in row for row in rows)
+    assert "1 native histogram sample(s) unsupported" in text
+    assert "2 numeric/string sample(s) omitted" in text
+    assert "Rows shown for 1 of 3 returned series" in text
+
+
 def test_announces_row_and_upstream_series_limits(prom):
     run, seen = prom
     entries = [{"metric": {"shard": str(i)}, "value": [0, "0"]} for i in range(100)]
@@ -175,6 +222,7 @@ def test_announces_row_and_upstream_series_limits(prom):
     assert seen[0].url.params["limit"] == "100"
     assert text.count("1970-01-01T") == 2
     assert "98 numeric/string sample(s) omitted" in text
+    assert "Rows shown for 2 of 100 returned series" in text
     assert "100-series limit" in text
 
 
@@ -185,7 +233,10 @@ def test_announces_character_budget_and_clipped_notices(prom):
     text = run(result("vector", entries, warnings=["w" * 1000] * 8, infos=["attention"]),
                query="query", limit=100)
     assert len(text) < 8000
-    assert "characters" in text and "sample(s) omitted" in text
+    shown = text.count("1970-01-01T")
+    assert 0 < shown < len(entries)
+    assert f"{len(entries) - shown} numeric/string sample(s) omitted (5,200 row characters)" in text
+    assert f"Rows shown for {shown} of {len(entries)} returned series" in text
     assert "truncated" in text and "3 more warnings omitted" in text and "attention" in text
 
 

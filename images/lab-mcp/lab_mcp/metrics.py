@@ -89,12 +89,19 @@ def _request(query: str, at: str, start: str, end: str, step: str) -> tuple[str,
 def _selected(labels: list[str] | str | None) -> tuple[str, ...]:
     if labels is None:
         return _DEFAULT_LABELS
-    if isinstance(labels, str) and len(labels) <= 1024:
+    if isinstance(labels, str):
+        if len(labels) > 1024:
+            raise ToolError("labels text must be at most 1,024 characters")
         labels = [part.strip() for part in labels.split(",")]
-    if (not isinstance(labels, list) or len(labels) > 12
-            or not all(isinstance(label, str) and _LABEL.fullmatch(label) for label in labels)
-            or len(set(labels)) != len(labels)):
-        raise ToolError("labels must contain at most 12 distinct label names")
+    if not isinstance(labels, list):
+        raise ToolError("labels must be a list or comma-separated text")
+    if len(labels) > 12:
+        raise ToolError("labels accepts at most 12 names")
+    if not all(isinstance(label, str) and _LABEL.fullmatch(label) for label in labels):
+        raise ToolError("labels contains an invalid or empty label name; use 1–64 ASCII letters, digits, or underscores, "
+                        "starting with a letter or underscore")
+    if len(set(labels)) != len(labels):
+        raise ToolError("labels contains duplicate label names; list each name once")
     return tuple(labels)
 
 
@@ -224,7 +231,7 @@ def _rows(data: Any, names: tuple[str, ...], limit: int) -> list[str]:
     if len(result) > _SERIES_LIMIT:
         raise ToolError(f"Prometheus returned more than the {_SERIES_LIMIT}-series limit; narrow the query.")
 
-    ordered = []
+    entries = []
     projections: Counter[str] = Counter()
     keys = set()
     for series in result:
@@ -236,17 +243,20 @@ def _rows(data: Any, names: tuple[str, ...], limit: int) -> list[str]:
             raise ToolError(_BAD_REPLY)
         keys.add(key)
         projection = _project(metric, names)
-        ordered.append((key, projection, series))
+        entries.append((key, projection, series))
         projections[projection] += 1
 
+    by_labels = sorted(entries)
+    series_numbers = {key: index for index, (key, _, _) in enumerate(by_labels, 1)}
     lines = []
-    printed_chars = total = unsupported = 0
+    printed_chars = total = unsupported = shown_series = 0
     limited_chars = False
-    for index, (_, projection, series) in enumerate(sorted(ordered), 1):
+    for key, projection, series in entries if kind == "vector" else by_labels:
         points, histograms = _series_points(series, kind)
         total += len(points)
         unsupported += histograms
-        label = f"{projection} [series {index}]" if projections[projection] > 1 else projection
+        label = f"{projection} [series {series_numbers[key]}]" if projections[projection] > 1 else projection
+        before = len(lines)
         for stamp, value in points:
             if len(lines) >= limit or limited_chars:
                 break
@@ -256,6 +266,8 @@ def _rows(data: Any, names: tuple[str, ...], limit: int) -> list[str]:
                 break
             lines.append(row)
             printed_chars += len(row) + 1
+        if len(lines) > before:
+            shown_series += 1
 
     shown = len(lines)
     if unsupported:
@@ -263,6 +275,7 @@ def _rows(data: Any, names: tuple[str, ...], limit: int) -> list[str]:
     if shown < total:
         reason = f"{_ROW_CHARS:,} row characters" if limited_chars else f"limit={limit} rows"
         lines.append(f"{total - shown} numeric/string sample(s) omitted ({reason}); narrow the query or range.")
+        lines.append(f"Rows shown for {shown_series} of {len(result)} returned series ({shown} rows).")
     if len(result) == _SERIES_LIMIT:
         lines.append(f"Reached the {_SERIES_LIMIT}-series limit; additional series may have been omitted upstream.")
     if any(count > 1 for count in projections.values()):
@@ -277,7 +290,8 @@ async def metrics_query(
     """Query Prometheus now, at time, or with start/end/step (up to 7 days).
 
     Use RFC3339 or Unix seconds; step accepts seconds or a duration like 1m.
-    Select label names and a row limit (1–100); omissions are reported.
+    Instant vectors keep Prometheus order; matrices sort by full labels then time.
+    Select labels and a row limit (1–100); truncation reports omitted samples and series coverage.
     """
     names = _selected(labels)
     if type(limit) is not int or not 1 <= limit <= 100:
