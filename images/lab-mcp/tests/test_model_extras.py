@@ -9,16 +9,19 @@ Run from images/lab-mcp:  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-pro
 """
 
 import io
+import json
 import os
 import sys
 import threading
+from collections.abc import Callable
 from http.server import ThreadingHTTPServer
+from typing import cast
 from urllib.parse import unquote, urlsplit
 
 import pytest
 from PIL import Image
 from test_models import (  # noqa: F401  (sculta and saving are fixtures)
-    HOSTS, MESH, NEWER, OLD, PNG, REV, SOURCE, Fake, Handler, outputs, run, saving, sculta, sha,
+    API, EXTERNAL, HOSTS, MESH, NEWER, OLD, PNG, REV, SOURCE, Fake, Handler, outputs, run, saving, sculta, sha,
 )
 
 from lab_mcp import core, models, services
@@ -26,8 +29,24 @@ from lab_mcp import core, models, services
 WRITES = ("POST", "PUT", "PATCH", "DELETE")
 
 
+class CoverFake(Fake):
+    def __init__(self):
+        super().__init__()
+        self.faults: dict[str, int | str] = {}
+        self.model_answers: dict[str, Callable[[dict], object]] = {}
+        self.after_attach_status = 0
+        self.after_attach_location: str | None = None
+        self.covers: dict[str, str] = {}
+        self.cover_after_put: str | None = None
+        self.bad_replacement = False
+        self.replace_status = 200
+        self.refuse_selection = False
+        self.selection_status = 200
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    fake: CoverFake
 
     def handle_error(self, request, client_address) -> None:
         if not isinstance(sys.exc_info()[1], ConnectionError):  # a client that hung up is expected here
@@ -38,23 +57,70 @@ class Faulty(Handler):
     """The fake Manyfold, plus one broken answer per path suffix in fake.faults:
     an HTTP status, or "short" for an answer cut off before its declared length."""
 
+    @property
+    def fake(self) -> CoverFake:
+        return cast(Server, self.server).fake
+
     def json(self, status, data, headers=None):
         path = urlsplit(self.path).path
-        change = self.server.fake.model_answers.get(path)
+        fake = self.fake
+        if self.command == "GET" and status == 200 and "hasPart" in data:
+            mid = path.split("/")[-1]
+            if fid := fake.covers.get(mid):
+                data["preview_file"] = {"@id": f"{EXTERNAL}/models/{mid}/model_files/{fid}", "@type": "3DModel"}
+        change = fake.model_answers.get(path)
         if self.command == "GET" and status == 200 and change is not None:
             change(data)
         return super().json(status, data, headers)
 
     def reply(self, status, body=b"", kind="application/vnd.manyfold.v0+json", headers=None):
-        fake = self.server.fake
+        fake = self.fake
         if self.command == "POST" and self.path.endswith("/model_files") and status == 201:
             status = fake.after_attach_status or status
             if fake.after_attach_location is not None:
                 headers = {"Location": fake.after_attach_location}
         return super().reply(status, body, kind, headers)
 
+    def handle_one(self, fake: Fake, method):
+        assert isinstance(fake, CoverFake)
+        path = urlsplit(self.path).path
+        parts = path.strip("/").split("/")
+        if parts[0] != "models" or len(parts) < 2 or parts[1] not in fake.models:
+            return super().handle_one(fake, method)
+        mid = parts[1]
+        scopes = fake.tokens.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+        if method == "PUT" and len(parts) >= 4 and parts[2] == "raw":
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            fake.log.append({"method": method, "path": path, "scopes": scopes, "body": body})
+            assert scopes == {"write", "upload"}
+            assert self.headers["Content-Type"] == "image/png" and not urlsplit(self.path).query
+            name = unquote(path.split("/raw/", 1)[-1])
+            for stored in fake.models[mid]["files"].values():
+                if stored["filename"] == name and name.lower().endswith(".png"):
+                    stored["data"] = body if not fake.bad_replacement else body[:-1] + b"?"
+                    fake.faults.pop(f"/raw/{name}", None)
+                    if fake.cover_after_put is not None:
+                        fake.covers[mid] = fake.cover_after_put
+                    return self.reply(fake.replace_status)
+            return self.reply(404)
+        if method == "PATCH" and len(parts) == 2:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            fake.log.append({"method": method, "path": path, "scopes": scopes, "body": body})
+            assert scopes == {"write", "upload"}
+            assert self.headers["Content-Type"] == API and self.headers["Accept"] == API
+            payload = json.loads(body)
+            dest = payload["preview_file"]["@id"]
+            assert payload == {"preview_file": {"@id": dest}}
+            ref = urlsplit(dest).path
+            fid = ref.rsplit("/", 1)[-1]
+            assert ref == f"/models/{mid}/model_files/{fid}" and fid in fake.models[mid]["files"]
+            if not fake.refuse_selection:
+                fake.covers[mid] = fid
+            return self.reply(fake.selection_status)
+        return super().handle_one(fake, method)
+
     def route(self, method: str) -> None:
-        fake: Fake = self.server.fake
+        fake = self.fake
         path = urlsplit(self.path).path
         fault = next((f for end, f in fake.faults.items() if unquote(path).endswith(end)), None)
         if fault is None or method not in ("GET", "HEAD"):
@@ -75,11 +141,7 @@ class Faulty(Handler):
 
 @pytest.fixture
 def manyfold(tmp_path, monkeypatch):
-    fake = Fake()
-    fake.faults = {}
-    fake.model_answers = {}
-    fake.after_attach_status = 0
-    fake.after_attach_location = None
+    fake = CoverFake()
     server = Server(("127.0.0.1", 0), Faulty)
     server.fake = fake
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -456,8 +518,9 @@ def test_preview_attaches_one_png_under_a_content_name_and_reads_it_back(manyfol
     assert manyfold.models[mid]["files"][fid]["data"] == SHOT
     assert all(manyfold.models[mid]["files"][manyfold.file_id(mid, n)]["data"] == d for n, d in files)
     assert [(e["method"], e["path"].split("/upload/")[0]) for e in writes(manyfold)] == [
-        ("POST", "/upload"), ("PATCH", ""), ("POST", f"/models/{mid}/model_files"),
+        ("POST", "/upload"), ("PATCH", ""), ("POST", f"/models/{mid}/model_files"), ("PATCH", f"/models/{mid}"),
     ]
+    assert "selected cover" in text and manyfold.covers[mid] == fid
     assert manyfold.token_requests.count("write upload") == 1
     assert all(e["scopes"] == {"read"} for e in manyfold.log if e["method"] in ("GET", "HEAD"))
     assert len(manyfold.models) == 1 and sorted(p.name for p in tmp_path.iterdir()) == ["shot.png"]
@@ -479,12 +542,175 @@ def test_the_same_png_again_attaches_nothing(manyfold, saving, tmp_path):
     assert manyfold.names(mid).count(SHOT_NAME) == 1
 
 
+def test_inspection_without_file_reports_only_selected_png_and_how_to_view_it(manyfold, tmp_path):
+    old = png(color=(1, 2, 3))
+    mid = manyfold.add_model("Bracket", files=[("cover.png", old), (SHOT_NAME, SHOT), ("mesh.stl", b"solid")])
+    fid = manyfold.covers[mid] = manyfold.file_id(mid, "cover.png")
+    text = run(lambda: models.models_preview(mid))
+    assert "Selected cover" in text and "cover.png" in text and sha(old) in text and sha(SHOT) not in text
+    assert f'models_get(model_id="{mid}", file="{fid}")' in text
+    assert read_only(manyfold) and list(tmp_path.iterdir()) == []
+    run(lambda: models.models_get(mid, file=fid))
+    saved, = tmp_path.iterdir()
+    assert saved.read_bytes() == old
+
+
+def test_no_selected_cover_is_not_the_same_as_no_attached_images(manyfold):
+    mid = manyfold.add_model("Bracket", files=[("unselected.png", SHOT)])
+    text = run(lambda: models.models_preview(mid))
+    assert "No selected cover" in text and "1 attached image" in text
+    assert read_only(manyfold)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_replaces_the_selected_png_in_place_even_when_its_bytes_are_unavailable(
+    manyfold, saving, tmp_path, unavailable,
+):
+    selected = "existing/Front Cover.png"
+    old = png(color=(1, 2, 3))
+    other = [(SHOT_NAME, b"unrelated"), ("model.stl", b"solid"), *revision_files()]
+    mid = manyfold.add_model("Bracket", files=[(selected, old), *other])
+    fid = manyfold.covers[mid] = manyfold.file_id(mid, selected)
+    if unavailable:
+        manyfold.faults = {f"/raw/{selected}": 404}
+        info = run(lambda: models.models_preview(mid))
+        assert "unavailable" in info and "HTTP 404" in info and selected in info and fid in info
+        assert "not in the model" not in info
+    put(tmp_path, "shot.png")
+    text = run(lambda: models.models_preview(mid, "shot.png"))
+    assert "Replaced" in text and "selected cover" in text and "read back and matches" in text
+    assert selected in text and sha(SHOT) in text and fid in text and SHOT_NAME not in text
+    assert [(e["method"], unquote(e["path"])) for e in writes(manyfold)] == [("PUT", f"/models/{mid}/raw/{selected}")]
+    assert manyfold.names(mid) == sorted([selected, *(name for name, _ in other)])
+    assert manyfold.covers[mid] == fid and manyfold.models[mid]["files"][fid]["data"] == SHOT
+    assert all(manyfold.models[mid]["files"][manyfold.file_id(mid, n)]["data"] == d for n, d in other)
+    assert len(manyfold.requests("GET", f"/models/{mid}/raw/existing/Front%20Cover.png")) == (3 if unavailable else 2)
+    repeat = run(lambda: models.models_preview(mid, "shot.png"))
+    assert "Already attached" in repeat and "Nothing was written" in repeat
+    assert len(writes(manyfold)) == 1 and manyfold.token_requests.count("write upload") == 1
+
+
+def test_selected_mesh_is_not_a_valid_png_target(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket", files=[("mesh.stl", b"solid"), ("image.png", SHOT)])
+    fid = manyfold.covers[mid] = manyfold.file_id(mid, "mesh.stl")
+    text = run(lambda: models.models_preview(mid))
+    assert "mesh.stl" in text and fid in text and "native" in text
+    with pytest.raises(core.ToolError, match="not a standalone PNG"):
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert read_only(manyfold) and not manyfold.requests("GET", f"/models/{mid}/raw/")
+
+
+@pytest.mark.parametrize("selected, unrelated", [("cover.jpg.png", "cover.jpg"), ("folder/a.png", ".png")])
+def test_selected_raw_route_filename_alias_never_reads_or_writes_the_wrong_file(
+    manyfold, saving, tmp_path, selected, unrelated,
+):
+    old = png(color=(1, 2, 3))
+    mid = manyfold.add_model("Bracket", files=[(selected, old), (unrelated, b"unrelated")])
+    fid = manyfold.covers[mid] = manyfold.file_id(mid, selected)
+    info = run(lambda: models.models_preview(mid))
+    assert selected in info and fid in info and "ambiguous" in info and "models_get" not in info
+    with pytest.raises(core.ToolError, match="ambiguous raw filename"):
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert read_only(manyfold) and not manyfold.requests("GET", f"/models/{mid}/raw/")
+    assert manyfold.models[mid]["files"][fid]["data"] == old
+    assert manyfold.models[mid]["files"][manyfold.file_id(mid, unrelated)]["data"] == b"unrelated"
+
+
+def test_prospective_cover_raw_alias_is_not_evidence_for_an_absent_attachment(manyfold, saving, tmp_path):
+    alias = SHOT_NAME.removesuffix(".png")
+    mid = manyfold.add_model("Bracket", files=[(alias, b"unrelated")])
+    with pytest.raises(core.ToolError, match="ambiguous raw filename"):
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert read_only(manyfold) and not manyfold.requests("GET", f"/models/{mid}/raw/")
+
+
+def test_selected_sculta_revision_image_is_protected(manyfold, saving, tmp_path):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    manyfold.covers[mid] = manyfold.file_id(mid, files[-1][0])
+    with pytest.raises(core.ToolError, match="revision artifact"):
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert read_only(manyfold)
+
+
+@pytest.mark.parametrize("case", ["multiple images", "missing listing", "unresolved detail", "dangling cover", "duplicate refs"])
+def test_ambiguous_preview_preflight_never_uploads(manyfold, saving, tmp_path, case):
+    mid = manyfold.add_model("Bracket", files=[("one.png", png(color=(1, 2, 3))), ("two.png", SHOT)])
+    path = f"/models/{mid}"
+    if case == "missing listing":
+        manyfold.model_answers[path] = lambda data: data.pop("hasPart")
+    elif case == "unresolved detail":
+        manyfold.faults = {f"/model_files/{manyfold.file_id(mid, 'one.png')}": 403}
+    elif case == "dangling cover":
+        manyfold.covers[mid] = "bcdfghjklmnp"
+    elif case == "duplicate refs":
+        manyfold.model_answers[path] = lambda data: data["hasPart"].append(data["hasPart"][0])
+    with pytest.raises(core.ToolError, match="(ambiguous|unavailable|incomplete|unconfirmed)"):
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert read_only(manyfold) and "write upload" not in manyfold.token_requests
+
+
+def test_registered_unselected_generated_name_with_404_never_gets_overwritten(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket", files=[(SHOT_NAME, b"")])
+    manyfold.faults = {f"/raw/{SHOT_NAME}": 404}
+    with pytest.raises(core.ToolError, match="registered.*unavailable"):
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert read_only(manyfold)
+
+
+def test_failed_cover_selection_leaves_one_attachment_and_explicit_repeat_selects_without_upload(
+    manyfold, saving, tmp_path,
+):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    manyfold.refuse_selection, manyfold.selection_status = True, 406
+    with pytest.raises(core.ToolError, match="UNKNOWN.*selected cover") as caught:
+        run(lambda: models.models_preview(mid, "shot.png"))
+    message = str(caught.value)
+    assert f'models_verify(model_id="{mid}", file="{SHOT_NAME}", expected="{sha(SHOT)}")' in message
+    assert f'models_preview(model_id="{mid}")' in message and "HTTP 406" in message
+    assert manyfold.names(mid) == [SHOT_NAME] and mid not in manyfold.covers
+    assert [e["method"] for e in writes(manyfold)] == ["POST", "PATCH", "POST", "PATCH"]
+    manyfold.refuse_selection = False
+    done = run(lambda: models.models_preview(mid, "shot.png"))
+    assert "selected cover" in done and "HTTP 406" in done
+    assert [e["method"] for e in writes(manyfold)] == ["POST", "PATCH", "POST", "PATCH", "PATCH"]
+    assert manyfold.names(mid) == [SHOT_NAME] and manyfold.covers[mid] == manyfold.file_id(mid, SHOT_NAME)
+
+
+def test_matching_replacement_bytes_do_not_prove_the_cover_is_still_selected(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket", files=[("cover.png", png(color=(1, 2, 3))), ("unrelated.png", SHOT)])
+    manyfold.covers[mid] = manyfold.file_id(mid, "cover.png")
+    manyfold.cover_after_put = manyfold.file_id(mid, "unrelated.png")
+    with pytest.raises(core.ToolError, match="UNKNOWN.*selected cover") as caught:
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert f'models_verify(model_id="{mid}", file="cover.png", expected="{sha(SHOT)}")' in str(caught.value)
+    assert [e["method"] for e in writes(manyfold)] == ["PUT"]
+
+
+@pytest.mark.parametrize("bad_bytes", [True, False])
+def test_ambiguous_put_response_is_resolved_by_one_readback(manyfold, saving, tmp_path, bad_bytes):
+    mid = manyfold.add_model("Bracket", files=[("cover.png", png(color=(1, 2, 3)))])
+    manyfold.covers[mid] = manyfold.file_id(mid, "cover.png")
+    manyfold.replace_status, manyfold.bad_replacement = 406, bad_bytes
+    put(tmp_path, "shot.png")
+    if bad_bytes:
+        with pytest.raises(core.ToolError, match="UNKNOWN.*MISMATCH.*HTTP 406") as caught:
+            run(lambda: models.models_preview(mid, "shot.png"))
+        assert "Do not retry" in str(caught.value)
+    else:
+        text = run(lambda: models.models_preview(mid, "shot.png"))
+        assert "Replaced" in text and "HTTP 406" in text and "read back and matches" in text
+    assert [e["method"] for e in writes(manyfold)] == ["PUT"]
+    assert len(manyfold.requests("GET", f"/models/{mid}/raw/cover.png")) == 2
+
+
 def test_a_taken_name_with_other_bytes_is_never_replaced(manyfold, saving, tmp_path):
     mid = manyfold.add_model("Bracket", files=[(SHOT_NAME, b"\x89PNG\r\n\x1a\nsomething else")])
     put(tmp_path, "shot.png")
-    with pytest.raises(core.ToolError, match="already has a different file named") as caught:
+    with pytest.raises(core.ToolError, match="different bytes") as caught:
         run(lambda: models.models_preview(mid, "shot.png"))
-    assert "Nothing was written" in str(caught.value)
+    assert "Nothing was attached" in str(caught.value)
     assert manyfold.models[mid]["files"][manyfold.file_id(mid, SHOT_NAME)]["data"] == b"\x89PNG\r\n\x1a\nsomething else"
     assert writes(manyfold) == [] and "write upload" not in manyfold.token_requests
 

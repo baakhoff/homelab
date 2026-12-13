@@ -942,9 +942,9 @@ def _expected_one(expected: Any) -> str:
     return _check_sha(expected, "expected")
 
 
-async def _hash_remote(model_id: str, filename: str) -> tuple[str, int, str, str]:
+async def _hash_remote(model_id: str, filename: str, *, max_bytes: int | None = None) -> tuple[str, int, str, str]:
     """Stream one file of the model through sha256, keeping nothing: (state, size, sha256, note)."""
-    limit = core.MAX_FILE_BYTES
+    limit = core.MAX_FILE_BYTES if max_bytes is None else min(core.MAX_FILE_BYTES, max_bytes)
     too_big = f"larger than the {_size(limit)} limit, so it was not read"
     digest, size = hashlib.sha256(), 0
     try:
@@ -1221,7 +1221,7 @@ async def models_verify(model_id: str, revision: str = "", file: str = "", expec
     return _verdict(what, checks, compare_with)
 
 
-# --- attaching one preview image to an existing model ---------------------------------
+# --- inspecting and updating an existing model's cover -------------------------------
 
 
 def _preview_bytes(file: str) -> tuple[str, bytes]:
@@ -1279,8 +1279,10 @@ def _png_facts(data: bytes) -> tuple[int, int]:
     return width, height
 
 
-async def models_preview(model_id: str, file: str) -> str:
-    """Attach one PNG from the workspace to an existing 3D model (Manyfold) as an extra image, e.g. a preview for an older model. The file gets a name made from its content (preview-<hash>.png), is read back and compared before it counts as attached, and is never put over another file; attaching the same image again adds nothing. It adds no model, revision or geometry and changes no other file. Off unless the server has MANYFOLD_SAVE_ENABLED=true."""
+async def models_preview(model_id: str, file: str | None = None) -> str:
+    """Omit file to inspect the existing model's selected Manyfold cover (read-only). For a PNG, use the returned models_get call and view the downloaded image before deciding to replace it. With the exact workspace PNG name, add and select one cover if missing, keep identical bytes, or replace the selected standalone PNG in place and read it back. A mesh/native render, Sculta revision artifact, or ambiguous file list is not a replacement target. An attached image is not necessarily the cover. Writes require MANYFOLD_SAVE_ENABLED=true; a blank file is invalid. Do not use while another writer is editing this model."""
+    if file is None:
+        return await _inspect_preview(_check_id(model_id))
     if not _save_enabled():
         _note(failure_kind="disabled")
         raise ToolError(
@@ -1290,33 +1292,217 @@ async def models_preview(model_id: str, file: str) -> str:
     return await _attach_preview(model_id, file)
 
 
+async def _preview_model(model_id: str) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    model = await _existing_model(model_id)
+    parts = _model_parts(model_id, model)
+    # The pinned serializer omits preview_file for nil, independently of hasPart.
+    cover = _bound_file_id(model_id, model["preview_file"]) if "preview_file" in model else ""
+    if "preview_file" in model and cover not in parts:
+        raise ToolError("the selected cover reference is unconfirmed in this model's file list")
+    shown = f"model {str(model.get('name') or '(no name)')[:160]!r} [id {model_id}]"
+    return shown, cover, parts
+
+
+def _revision_artifact(name: str) -> bool:
+    return re.fullmatch(REVISION.pattern, name.rsplit("/", 1)[-1], re.IGNORECASE) is not None
+
+
+def _is_png(name: str, mime: str) -> bool:
+    return name.lower().endswith(".png") and mime == "image/png"
+
+
+async def _cover_name(model_id: str, fid: str, media: str) -> str:
+    name, detail, problem = await _exact_file(model_id, fid)
+    if problem or detail.get("encodingFormat") != media:
+        raise ToolError("the selected cover's exact file name or type is unconfirmed")
+    return name
+
+
+async def _inspect_preview(model_id: str) -> str:
+    shown, cover, parts = await _preview_model(model_id)
+    if not cover:
+        images = sum(entry["encodingFormat"].startswith("image/") for entry in parts.values())
+        return (
+            f"No selected cover on {shown}. There are {images} attached image file(s); attachment does not select a cover. "
+            f'List attachments with models_get(model_id="{model_id}").'
+        )
+    media = parts[cover]["encodingFormat"]
+    name = await _cover_name(model_id, cover, media)
+    line = f"Selected cover on {shown}: {name!r} [file {cover}, {media[:80] or 'unknown format'}]."
+    if not _is_png(name, media):
+        return f"{line} Not a standalone PNG; view the selected cover (including any native render) on the Manyfold model page."
+    protected = " This is a Sculta revision artifact, not replaceable here." if _revision_artifact(name) else ""
+    try:
+        await _check_cover_route(model_id, parts, cover, name)
+    except ToolError as exc:
+        return f"{line}{protected} Cannot confirm the image download ({exc}); view the cover on the Manyfold model page."
+    state, size, digest, note = await _hash_remote(model_id, name, max_bytes=MAX_PREVIEW_BYTES)
+    if state != "read":
+        if state == "absent":
+            note = "raw download returned HTTP 404"
+        return f"{line} The file is registered but its image bytes are unavailable ({note}).{protected}"
+    return (
+        f'{line} {_size(size)}, sha256 {digest}.{protected} To inspect the image, call '
+        f'models_get(model_id="{model_id}", file="{cover}") and open the returned workspace download.'
+    )
+
+
+async def _preview_files(model_id: str, parts: dict[str, dict[str, Any]]) -> dict[str, tuple[str, str]]:
+    """Complete, model-bound names for collision checks and attachment readback."""
+    if len(parts) > _EXACT_DETAILS:
+        raise ToolError("too many files for a complete preview check")
+    files = {}
+    for fid, name, detail, problem in await _exact_files(model_id, list(parts)):
+        if problem or parts[fid]["encodingFormat"] != detail.get("encodingFormat"):
+            raise ToolError("the preview's file listing is incomplete")
+        key = name.casefold()
+        if key in files:
+            raise ToolError("the preview's file listing has ambiguous names")
+        files[key] = fid, name
+    return files
+
+
+def _check_raw_name(name: str, files: dict[str, tuple[str, str]]) -> None:
+    # Manyfold's raw glob can separate .png as a format, then search by filename,
+    # filename + format or id + format. Do not address a route with a second match.
+    key = name.casefold()
+    if key == ".png" or key[:-4] in files or ".png" in files:
+        raise ToolError("the cover has an ambiguous raw filename route")
+
+
+async def _check_cover_route(model_id: str, parts: dict[str, dict[str, Any]], fid: str, name: str) -> None:
+    files = await _preview_files(model_id, parts)
+    if files.get(name.casefold()) != (fid, name):
+        raise ToolError("the selected cover's file changed; re-inspect the model")
+    _check_raw_name(name, files)
+
+
 @heavy_call
 async def _attach_preview(model_id: str, file: str) -> str:
     try:
-        model_id, part, facts, shown, early = await _preview_preflight(model_id, file)
-        if early:
-            return early
+        model_id = _check_id(model_id)
+        part, facts = await _incoming_preview(file)
+        shown, cover, parts = await _preview_model(model_id)
+        tracked = ""
+        if cover:
+            media = parts[cover]["encodingFormat"]
+            part.filename = await _cover_name(model_id, cover, media)
+            if not _is_png(part.filename, media):
+                raise ToolError("the selected cover is not a standalone PNG; inspect it in Manyfold")
+            if _revision_artifact(part.filename):
+                raise ToolError("the selected PNG is a protected Sculta revision artifact")
+            await _check_cover_route(model_id, parts, cover, part.filename)
+        else:
+            tracked = await _missing_preview_target(model_id, part, parts)
+        state, _, digest, note = await _hash_remote(model_id, part.filename, max_bytes=MAX_PREVIEW_BYTES)
+        if cover and state == "read" and digest == part.sha:
+            return (
+                f"Already attached: {shown} has {part.filename} with these exact bytes ({facts}) as the selected cover "
+                f"[file {cover}]. Nothing was written."
+            )
+        if not cover:
+            if tracked and state != "read":
+                raise ToolError(f"{part.filename!r} is registered but its bytes are unavailable; inspect it in Manyfold")
+            if tracked and digest != part.sha:
+                raise ToolError(f"{part.filename!r} has different bytes and is not the selected cover")
+            if not tracked and state != "absent":
+                raise ToolError(f"the prospective cover name {part.filename!r} could not be confirmed free ({note or 'bytes exist'})")
         try:
             token, _ = await services.manyfold_token(SAVE_SCOPE)
         except ToolError:
             raise ToolError(f"could not authorize a preview write; see {SETUP}") from None
-        try:
-            upload = await _upload(token, part)
-        except (_Refused, ValueError):
-            raise ToolError(f"could not complete the temporary preview upload; see {SETUP}") from None
+        upload = ""
+        if not cover and not tracked:
+            try:
+                upload = await _upload(token, part)
+            except (_Refused, ValueError):
+                raise ToolError(f"could not complete the temporary preview upload; see {SETUP}") from None
+        # This is not compare-and-swap; it only catches changes visible before dispatch.
+        _, current, current_parts = await _preview_model(model_id)
+        if cover != current or (not cover and parts != current_parts):
+            raise ToolError("the preview target changed during preflight; re-inspect the model")
+        if cover:
+            if current_parts[cover]["encodingFormat"] != "image/png":
+                raise ToolError("the selected cover's type changed during preflight; re-inspect the model")
+            await _check_cover_route(model_id, current_parts, cover, part.filename)
+        elif tracked != await _missing_preview_target(model_id, part, current_parts):
+            raise ToolError("the preview target changed during preflight; re-inspect the model")
     except ToolError as exc:
         raise ToolError(f"{str(exc).rstrip('.')}. Nothing was attached.") from None
 
+    path = f"/models/{model_id}"
+    context = ""
+    if cover:
+        # Native v0.154.1 raw PUT replaces bytes and cannot create a new file. OAuth write
+        # authorization is sufficient; never send or expose the serializer's signed URL.
+        headers = _write_headers(token, Accept=API, **{"Content-Type": "image/png"})
+        status, context = await _preview_write("PUT", _raw_path(model_id, part.filename), headers, part.data, 200)
+        if status in (401, 403):
+            raise ToolError(f"Manyfold refused to replace the cover (HTTP {status}); see {SETUP}.")
+        await _require_preview_bytes(model_id, part, shown, status, context)
+        await _require_cover(model_id, part, shown, cover, context)
+        return f"Replaced {part.filename} on {shown}: selected cover read back and matches, {facts}  [file {cover}]{context}"
+
     headers = _write_headers(token, Accept=API, **{"Content-Type": API})
-    body_json = {"files": [{"id": upload, "name": part.filename}]}
-    status, answer, context = await _preview_write("POST", f"/models/{model_id}/model_files", headers, body_json, 201)
-    if status in (401, 403):  # OAuth rejection before Manyfold's import; 406 can follow import
-        raise ToolError(f"NOT ATTACHED: Manyfold refused the write (HTTP {status}). Nothing was added; see {SETUP}.")
-    part.file_id = _bound_file_id(model_id, {"@id": answer.get("location")})  # optional, never a proof
-    state, size, found, note = await _hash_remote(model_id, part.filename)
+    if upload:
+        payload = json.dumps({"files": [{"id": upload, "name": part.filename}]}).encode()
+        status, context = await _preview_write("POST", path + "/model_files", headers, payload, 201)
+        if status in (401, 403):  # OAuth rejection before import; 406 can follow import.
+            raise ToolError(f"NOT ATTACHED: Manyfold refused the write (HTTP {status}). Nothing was added; see {SETUP}.")
+        await _require_preview_bytes(model_id, part, shown, status, context)
+        # Location is optional and cannot establish identity. Read the bound record instead.
+        try:
+            _, current, current_parts = await _preview_model(model_id)
+            names = await _preview_files(model_id, current_parts)
+            _check_raw_name(part.filename, names)
+            tracked, exact = names.get(part.filename.casefold(), ("", ""))
+            if exact != part.filename or not _is_png(exact, current_parts[tracked]["encodingFormat"]):
+                raise ToolError("the exact attached PNG could not be confirmed")
+        except ToolError:
+            raise _preview_unknown(model_id, part, shown, "matching bytes read; attachment identity is unconfirmed" + context) from None
+    else:
+        current = ""  # already read and checked in preflight; no new attachment needed
+    if current and current != tracked:
+        raise _preview_unknown(model_id, part, shown, "matching bytes read, but a different selected cover appeared" + context)
+    if not current:
+        payload = json.dumps({"preview_file": {"@id": f"{_origin()}{path}/model_files/{tracked}"}}).encode()
+        _, selection = await _preview_write("PATCH", path, headers, payload, 200)
+        context += selection
+        await _require_cover(model_id, part, shown, tracked, context)
+    action = "Attached" if upload else "Selected"
+    return f"{action} {part.filename} to {shown}: read back and matches, {facts}  [file {tracked}]; selected cover{context}"
+
+
+async def _missing_preview_target(model_id: str, part: _Part, parts: dict[str, dict[str, Any]]) -> str:
+    files = await _preview_files(model_id, parts)
+    _check_raw_name(part.filename, files)
+    fid, name = files.get(part.filename.casefold(), ("", ""))
+    if fid and (name != part.filename or not _is_png(name, parts[fid]["encodingFormat"])):
+        raise ToolError("the generated cover name collides with an unrelated file")
+    if any(
+        other != fid and parts[other]["encodingFormat"].startswith("image/") and not _revision_artifact(filename)
+        for other, filename in files.values()
+    ):
+        raise ToolError("no cover is selected and existing images make the target ambiguous; inspect or select the cover in Manyfold first")
+    if not fid and len(parts) >= _EXACT_DETAILS:
+        raise ToolError("too many files to verify a newly attached cover")
+    return fid
+
+
+async def _preview_write(
+    method: str, path: str, headers: dict[str, str], body: bytes, success: int,
+) -> tuple[int, str]:
+    try:
+        status, _, _ = await _request(method, path, headers, content=body, limit=65536)
+    except _NoAnswer as exc:
+        return 0, f" (Manyfold gave no write response: {exc})"
+    return status, "" if status == success else f" (write answered HTTP {status})"
+
+
+async def _require_preview_bytes(model_id: str, part: _Part, shown: str, status: int, context: str) -> None:
+    state, size, found, note = await _hash_remote(model_id, part.filename, max_bytes=MAX_PREVIEW_BYTES)
     if state == "read" and found == part.sha:
-        where = f"  [file {part.file_id}]" if part.file_id else ""
-        return f"Attached {part.filename} to {shown}: read back and matches, {facts}{where}{context}"
+        return
     if state == "read":
         note = f"MISMATCH: read back {_size(size)}, sha256 {found}"
     elif state == "absent":
@@ -1324,26 +1510,27 @@ async def _attach_preview(model_id: str, file: str) -> str:
     raise _preview_unknown(model_id, part, shown, note + context, pending=status == 202 and state == "absent")
 
 
-async def _preview_write(
-    method: str, path: str, headers: dict[str, str], body: dict[str, Any], success: int,
-) -> tuple[int, httpx.Headers, str]:
+async def _require_cover(model_id: str, part: _Part, shown: str, fid: str, context: str) -> None:
     try:
-        status, answer, _ = await _request(method, path, headers, content=json.dumps(body).encode(), limit=65536)
-    except _NoAnswer as exc:
-        return 0, httpx.Headers(), f" (Manyfold gave no write response: {exc})"
-    return status, answer, "" if status == success else f" (write answered HTTP {status})"
+        _, selected, parts = await _preview_model(model_id)
+        if selected == fid and parts[fid]["encodingFormat"] == "image/png":
+            await _check_cover_route(model_id, parts, fid, part.filename)
+            return
+    except ToolError:
+        pass
+    raise _preview_unknown(model_id, part, shown, "matching bytes read, but the selected cover is unconfirmed" + context)
 
 
 def _preview_unknown(model_id: str, part: _Part, shown: str, reason: str, *, pending: bool = False) -> ToolError:
     check = f'models_verify(model_id="{model_id}", file={json.dumps(part.filename, ensure_ascii=False)}, expected="{part.sha}")'
     return ToolError(
         f"{'PENDING' if pending else 'UNKNOWN'}: preview write attempted for {part.filename!r} in {shown}; {reason}. "
-        f"Check with {check} (read-only). Do not retry the write based on this response."
+        f'Check bytes with {check} and selection with models_preview(model_id="{model_id}") (both read-only). '
+        "Do not retry the write based on this response."
     )
 
 
-async def _preview_preflight(model_id: str, file: str) -> tuple[str, _Part, str, str, str]:
-    model_id = _check_id(model_id)
+async def _incoming_preview(file: str) -> tuple[_Part, str]:
     name, data = _preview_bytes(file)
     width, height = await asyncio.to_thread(_png_facts, data)
     if width < 1 or height < 1 or max(width, height) > MAX_PREVIEW_SIDE or width * height > MAX_PREVIEW_PIXELS:
@@ -1353,23 +1540,7 @@ async def _preview_preflight(model_id: str, file: str) -> tuple[str, _Part, str,
         )
     part = _Part("preview", f"preview-{hashlib.sha256(data).hexdigest()[:16]}.png", data)
     facts = f"{_size(len(data))}, {width}x{height} px, sha256 {part.sha}"
-    await services._manyfold_headers()  # reading back must work before anything is written
-    model = await _existing_model(model_id)
-    shown = f"model {str(model.get('name') or '(no name)')!r} [id {model_id}]"
-    state, _, found, note = await _hash_remote(model_id, part.filename)
-    if state == "read" and found == part.sha:
-        return model_id, part, facts, shown, (
-            f"Already attached: {shown} has {part.filename} with these exact bytes ({facts}). Nothing was written."
-        )
-    if state == "read":
-        raise ToolError(
-            f"NOT ATTACHED: {shown} already has a different file named {part.filename} (sha256 {found}). "
-            "Nothing was written: it is never replaced."
-        )
-    if state != "absent":
-        raise ToolError(f"NOT ATTACHED: could not check that {part.filename} is free ({note}). Nothing was written.")
-
-    return model_id, part, facts, shown, ""
+    return part, facts
 
 
 MODEL_TOOLS = [models_search, models_get, models_save]
