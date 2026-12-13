@@ -21,6 +21,15 @@ cover.
   save that was reported UNKNOWN or pending before checking with
   models_search and models_get. It is off unless the server has
   MANYFOLD_SAVE_ENABLED=true.
+- models_verify(model_id, revision=... or file=..., expected=...): reads a
+  revision's source, 3MF and PNG, or one file, back from Manyfold and
+  compares each sha256 with expected; VERIFIED only when all match. It only
+  reads: use it after a save or preview reported pending or UNKNOWN, before
+  trying again.
+- models_preview(model_id, file): adds one PNG from the workspace to that
+  model as preview-<sha256 prefix>.png and reads it back. It never replaces
+  a file, adds nothing when the same image is already there, and does not
+  choose the picture Manyfold shows. Off unless MANYFOLD_SAVE_ENABLED=true.
 
 To edit a saved design: models_get(model_id) for the newest revision's
 source file id, models_get(model_id, file=<that id>) for the source, then
@@ -31,9 +40,9 @@ models_save(name, code=<the whole edited source>, model_id=<same id>).
 The service is read only: api_call refuses POST, PUT, PATCH and DELETE.
 It signs in with the `read` scope. MANYFOLD_SCOPE, set in older setups,
 can only narrow that to `public`; write, upload and delete in it are
-ignored. Only models_save asks for `write upload`, with a token of its
-own. Answers are JSON-LD; lists page with ?page= and say the last page in
-view.last.
+ignored. Only models_save and models_preview ask for `write upload`, each
+call with a token of its own. Answers are JSON-LD; lists page with ?page=
+and say the last page in view.last.
 
 - GET /models?page=1                 add q=words, tag[]=name, collection=ID or creator=ID to narrow
 - GET /models/{id}                   one model; its files are in hasPart

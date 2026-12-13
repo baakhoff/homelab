@@ -15,7 +15,10 @@ This page is about the code.
 | `lab_mcp/tools.py` | the tools, one function each |
 | `lab_mcp/web_tables.py` | `web_read`'s tables: each HTML table of a page as a Markdown table |
 | `lab_mcp/sculta.py` | the six Sculta tools, and `revision_outputs`, the 3MF and preview `models_save` stores |
-| `lab_mcp/models.py` | the three model library tools (`models_search`, `models_get`, `models_save`) on Manyfold |
+| `lab_mcp/models.py` | the model library tools on Manyfold: `models_search`, `models_get`, `models_save`, `models_verify`, `models_preview` |
+| `lab_mcp/metrics.py` | `metrics_query`: one PromQL query to Prometheus, as compact rows |
+| `lab_mcp/wiki.py` | `notes_backlinks` and `notes_archive` on Outline |
+| `lab_mcp/inspection.py` | `files_inspect`: a workspace file's size and SHA-256, and every member of a ZIP or 3MF read in full |
 | `lab_mcp/core.py` | the log line, the scratch file workspace, the HTTP client, the "public addresses only" check |
 | `lab_mcp/app.py` | the server: registers every tool, checks the token, serves `/files/<name>` |
 | `tests/` | every tool against a pretend lab |
@@ -65,11 +68,51 @@ sidebars, comments or related links.
   columns covered by one cell, 2,000 characters a cell. A table cut short
   says so; one the reader view printed whole is left as it printed it.
 
-Limits: only the HTML the site sends is read, so a table that JavaScript
-builds in the browser is not there. Complex headers (several header rows,
-`headers` attributes, a table inside a cell) come out as plain rows, not as
-a structured header. When the reader view finds no text at all, the
-flagged fallback text is returned as it is, without tables.
+Limits: tables are best effort. Only the HTML the site sends is read, so a
+table that JavaScript builds in the browser is not there. Complex headers
+(several header rows, `headers` attributes, a table inside a cell) come out
+as plain rows, not as a structured header. When the reader view finds no
+text at all, the flagged fallback text is returned as it is, without
+tables.
+
+## 0.2.1
+
+What changed: `web_read` keeps HTML tables (above); `api_call` ends a path
+at the first `?` or `#` before looking for `..`, so `/..#x` is refused and a
+`..` inside a query or fragment is not; and six typed tools:
+
+| Tool | Takes | Gives | Writes |
+|---|---|---|---|
+| `metrics_query` | `query` (PromQL, up to 2,048 UTF-8 bytes), `labels` (up to 12 names, or the default set), `time`, or `start`, `end` and `step` together (up to 7 days and 1,000 points a series), `limit` (1 to 100 rows) | one row per series, the labels asked for and the value or values; what was left out is reported | nothing (GET) |
+| `notes_backlinks` | `id` (a document UUID), `limit` (1 to 25), `offset` (0 to 5,000) | the documents the key can see that link to it, and the next `offset` | nothing |
+| `notes_archive` | `id`, `confirm`: `false` or exactly `"archive with descendants"` | `false`: what would be archived; the phrase: the archive, read back | the archive, only with the phrase |
+| `files_inspect` | `name` (from `files_list`), `sha256` (optional, the 64 hex digits the file should have), `start`, `limit` (up to 200 members) | size and SHA-256; for a ZIP or 3MF, every member read in full against its recorded size and CRC-32; files up to 1 GiB, one check at a time | nothing; nothing is extracted |
+| `models_verify` | `model_id`, then `revision` or `file` (one of them), `expected` (a sha256, or `{"source", "mesh", "preview"}` sha256s for a revision) | each file as `match`, `MISMATCH`, `no expected sha256`, `absent`, `unreadable` or `unconfirmed`; `VERIFIED` only when all match | nothing |
+| `models_preview` | `model_id`, `file` (a PNG in the workspace, up to 16 MiB and 4096 px a side) | the file attached as `preview-<sha256 prefix>.png`, read back | one new file in that model, only with `MANYFOLD_SAVE_ENABLED=true` |
+
+The inputs above are the generated MCP contracts: `confirm` is a literal
+(`false` or the phrase), `labels` is a list, one comma-separated string or
+nothing, and `expected` is a mapping, a string or nothing.
+
+Limits:
+
+- `notes_archive` refuses while Outline shows the document a child, but
+  Outline archives a whole subtree: a descendant the key cannot see, or one
+  added between the check and the archive, can be archived with it. Undo is
+  Restore in Outline's Archived view. The server sends one archive of a
+  document at a time.
+- A checksum says the bytes are the ones expected; reading a ZIP in full
+  says it is intact. Neither says the other, and neither says who made the
+  file: a matching sha256 is only as good as where it came from.
+- `models_verify` reads what Manyfold serves now. A file `absent` right
+  after a save may still be on its way; check again before saving again.
+- `models_preview` adds an image; which image Manyfold shows as the model's
+  picture is Manyfold's choice. An answer `PENDING` or `UNKNOWN` names the
+  `models_verify` call to make before trying again; attaching the same image
+  twice adds nothing.
+
+All six are private tools in the log (`clusters/lab/lab-mcp/README.md`,
+"What goes to the warehouse"); none of them is a run in `ods.sculta_runs`.
 
 ## Adding a service
 
@@ -106,6 +149,20 @@ server itself, as an MCP client calls it: all nine tools are listed once
 each and answer, and one design is saved, found, read back byte for byte,
 saved again as a second revision and read back again, with no input text
 in the log. Nothing between the tools and the two stand-ins is mocked.
+
+`tests/test_release_tools.py` serves the real app (`app.build_app()`: the
+token check, the log wrapper and the MCP server) with uvicorn on a loopback
+port the system picks, and drives the six 0.2.1 tools through two
+independent clients, the MCP SDK's and a plain JSON-RPC one. Both must list
+every tool once, with the six generated input contracts above. The tools
+reach stand-ins of Prometheus and Outline written there and the Manyfold
+stand-in of `tests/test_models.py`, all on loopback, in a temporary
+workspace: each read, a ZIP read and checked, names outside the workspace
+refused, the archive's dry run, wrong confirmations refused with nothing
+sent, a preview refused while saving is off and then attached once, never
+twice, and no input text in the log. The confirmed archive itself is
+tested in `tests/test_wiki.py`. It needs no worker and no network, so CI
+runs it as it is.
 
 `tests/test_sculta_worker.py`, and the real-worker half of
 `tests/test_revisions.py`, run against the real worker instead and are

@@ -200,7 +200,10 @@ the key in Manyfold takes the access back.
 
 lab-mcp's `models_save` saves a design made with Sculta into this library;
 `models_search` and `models_get` find it again and give back its exact
-source. Saving is off until the owner switches it on.
+source. `models_verify` reads a revision's files, or one file, back and
+compares their sha256 with the ones given, and changes nothing.
+`models_preview` adds one PNG to a model that exists. Saving and adding a
+picture are off until the owner switches them on.
 
 **What a save writes.** One revision is three files in one model, under
 names no other save uses: `<name>.<revision>.sculta.txt` (the source, byte
@@ -215,6 +218,17 @@ writes to the NAS directly. A save counts only when every file, read back
 from Manyfold, matches what was sent. Otherwise the answer says which files
 are pending or differ, with their names, ids and sha256, and how to check.
 
+**What a preview writes.** `models_preview` adds one PNG from lab-mcp's
+workspace (up to 16 MiB and 4096 px a side) to the model named, as
+`preview-<the first 16 hex digits of its sha256>.png`. It first checks that
+the name is free: the same bytes already there mean nothing is written,
+other bytes under that name mean it stops. Then one upload and one attach
+request, and one read-back. It adds no model, no revision and no geometry,
+and changes no other file. Manyfold decides which image it shows for the
+model; lab-mcp does not ask it to show the added PNG, so it may keep
+showing another. An answer `PENDING` or `UNKNOWN` names the
+`models_verify` call to make before trying again.
+
 `models_get` groups revisions before paging by newest first, separately
 from the ordinary file list. It does not guess whether a group is complete
 if the file details could not be confirmed. Each download gets its own
@@ -225,8 +239,8 @@ opaque workspace link, even if two library files have the same basename.
 
 | Token | Scope asked for | Used for | Kept |
 |---|---|---|---|
-| read | `read` | `api_call`, `models_search`, `models_get`, the read-back after a save | until a minute before it runs out (two hours) |
-| save | `write upload` | a save's uploads and its one create or attach request | for one save only |
+| read | `read` | `api_call`, `models_search`, `models_get`, `models_verify`, the read-back after a save or a preview | until a minute before it runs out (two hours) |
+| save | `write upload` | a save's or a preview's uploads and its one create or attach request | for one save or preview only |
 
 Neither ever asks for `delete`, and a token granted more than was asked for
 is not used. Every request goes to `http://manyfold.manyfold.svc.cluster.local`,
@@ -272,7 +286,8 @@ does no harm.
    - `api_call("models", "POST", "/models")` answers "models is read
      only: GET requests only".
 
-**Switching it off.** Either stops new saves, and nothing saved goes away:
+**Switching it off.** Either stops new saves and previews, and nothing
+saved goes away:
 
 - In Manyfold, edit the `lab-mcp` key and take away **write** and
   **upload**. It works at once and needs no deploy; a save then stops at
@@ -304,7 +319,9 @@ then are reported as pending); its page size; whether it
 gives a new model's address as a path or a full URL (both are handled);
 the exact labels in its settings. A save that fails after uploading leaves
 the uploads in no model and not in the library; whether Manyfold ever
-clears them from its upload cache was not checked.
+clears them from its upload cache was not checked. `models_preview` and
+`models_verify` were tested against the same stand-in only; whether
+Manyfold shows an added PNG as the model's picture was not checked.
 
 ## What goes to the warehouse
 

@@ -35,7 +35,7 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | `recipes` | Mealie | an API token | read and write |
 | `home` | Home Assistant | a long-lived token | read states, call services |
 | `money` | Firefly III, through `firefly-broker` | no key: the broker holds it | read, write, delete |
-| `models` | Manyfold | an API key (client id and secret) | read; `models_save` also adds revisions, once switched on |
+| `models` | Manyfold | an API key (client id and secret) | read; once saving is switched on, `models_save` adds revisions and `models_preview` adds a picture to a model |
 | `location` | Dawarich | the account's API key | read and write |
 | `pdf` | Stirling-PDF | nothing: it has no login inside the cluster | every PDF operation |
 | `git` | Forgejo | an access token, with the scopes to give | read repositories; read and write issues |
@@ -56,11 +56,25 @@ A service whose required key is not in the Secret is listed to the agent
 as "not set up yet" and its tools answer with that. So the keys can be
 added one at a time.
 
-There are about 50 tools. Named ones cover the daily things (`notes_search`,
+There are about 55 tools. Named ones cover the daily things (`notes_search`,
 `task_save`, `photos_search`, `documents_search`, `home_call`,
 `money_transactions`, `warehouse_query`, `web_search`, `web_read`,
 `pdf_merge`, `sculta_export`, ...). `api_call` reaches any other endpoint of a listed
 service, and `api_find` tells the model which endpoints there are.
+
+Release 0.2.1 added six typed tools. `metrics_query` asks Prometheus one
+PromQL query, now or over up to seven days, and gives compact rows.
+`notes_backlinks` lists the wiki documents that link to one document.
+`notes_archive` shows what it would archive, and archives only when
+`confirm` is exactly `"archive with descendants"`; it refuses while
+Outline shows the document a child, but descendants the key cannot see, or
+added meanwhile, can still be archived with it.
+`files_inspect` gives a workspace file's size and SHA-256 and reads a ZIP or
+3MF member by member, extracting nothing. `models_verify` and
+`models_preview` are below. Their inputs, answers and limits are in
+[`images/lab-mcp/README.md`](../../images/lab-mcp/README.md#021). Once the
+new image runs, restart the agent's gateway so that it lists them (see
+"When something fails").
 
 For building a set of pictures, `photos_people` lists the people Immich
 recognized, `photos_by_person` gives one person's photos with the place of
@@ -130,7 +144,8 @@ like cobalt, never through `api_call`.
   after the active tool finishes. The worker also returns 503 when its
   own queue is full.
 
-The model tools (`models_search`, `models_get`, `models_save`) work with the
+The model tools (`models_search`, `models_get`, `models_save`,
+`models_verify`, `models_preview`) work with the
 Sculta source kept beside each design in Manyfold: `models_get` gives the
 code back for the six tools above, and `models_save` stores a new revision
 as the code, a 3MF and a preview. The worker evaluates the same source
@@ -140,7 +155,14 @@ and face counts and closed/manifold status to the inspection. It also
 checks the 3MF's declared unit and its vertex and triangle counts. It
 does not compare every coordinate or the preview pixels. After upload,
 `models_save` checks that Manyfold returns the exact bytes of all three files.
-`models_save` is off until `MANYFOLD_SAVE_ENABLED=true` is in the Secret;
+`models_verify` reads a revision's files, or any one file, back from
+Manyfold and compares their sha256 with the ones given; it only reads, so
+it is the check to make before repeating a save that was reported pending
+or unknown. `models_preview` attaches one PNG from the workspace to an
+existing model under a name made from its content, reads it back, and
+never replaces a file; which picture Manyfold shows for the model stays
+Manyfold's choice. `models_save` and `models_preview` are off until
+`MANYFOLD_SAVE_ENABLED=true` is in the Secret;
 the steps, and the scopes the Manyfold key needs for it, are in
 [`clusters/lab/manyfold/README.md`](../manyfold/README.md#sculta-revisions).
 
@@ -203,11 +225,13 @@ Document passages (`find`) and long text being written (`text`, `body`,
 `form`) are logged as lengths only. The collectors mask secrets in the
 line before it leaves the node.
 
-The six Sculta tools and the three model tools log less: every text
+The six Sculta tools, the five model tools and `metrics_query`,
+`notes_backlinks`, `notes_archive` and `files_inspect` log less: every text
 argument as its length (`"code": "<412 chars>"`), lists as their count,
 only numbers and true/false as they are, and of an error only its kind
-(`"error": "ToolError"`), never its text. Instead they add `run`, facts
-about the work, with no code, no names and no file names:
+(`"error": "ToolError"`), never its text. Instead they may add `run`, facts
+about the work, with no code, no names and no file names; the Sculta tools
+and `models_save` always do:
 
 ```json
 {"event": "lab-mcp", "tool": "sculta_export", "ok": true, "ms": 230, "args": {"code": "<24 chars>", "format": "<3 chars>"},
@@ -229,9 +253,10 @@ six Sculta tools and `models_save`, including a disabled save
 
 The libraries under the server write lines of their own: the HTTP
 client's for each request it makes, with the address, and the MCP
-library's for a failed call, with the error. While one of these nine
-tools runs, both are dropped, since they would carry search words, file
-names or code. For every other tool they stay. The inherited `/files`
+library's for a failed call, with the error. While one of these fifteen
+tools runs, both are dropped, since they would carry search words,
+queries, document ids, file names or code. For every other tool they
+stay. The inherited `/files`
 route and HTTP access logs can still record caller-chosen Sculta output
 names on download; use generated names if the name is private. Files
 copied by `models_get` use an opaque workspace name with a safe extension,
