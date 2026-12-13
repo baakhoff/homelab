@@ -14,7 +14,7 @@ from . import core, services
 from .core import ToolError
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
-_DOC_PATH = re.compile(r"/doc/[A-Za-z0-9_-]+")
+_DOC_PATH = re.compile(r"/doc/[A-Za-z0-9_~-]+")
 _MAX_OFFSET = 5000
 _BAD_REPLY = "Outline returned an invalid or incomplete response."
 _CONFIRM = "archive with descendants"

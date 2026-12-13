@@ -72,6 +72,20 @@ def test_backlinks_post_exact_filter_and_only_print_metadata(outline):
     assert "offset=5" in answer and "999999999" not in answer
 
 
+def test_backlinks_allow_ascii_tilde_only_in_an_accepted_doc_path(outline):
+    run, _ = outline
+    path = "/doc/boiler-~-manual-abc123"
+    rejected = [f"//invalid{path}", path + "?other=1", path.replace("~", "%7E")]
+    docs = [backlink(url=path)] + [
+        backlink(f"{i:08x}-9999-4999-8999-aaaaaaaaaaaa", url=url)
+        for i, url in enumerate(rejected)
+    ]
+    text = run("notes_backlinks", [list_page(docs, 10, 0, len(docs))], id=TARGET)
+    assert f"http://127.0.0.1:8080{path}\n" in text
+    assert text.count("(link unavailable)") == len(rejected)
+    assert all(url not in text for url in rejected)
+
+
 @pytest.mark.parametrize("id", ["", "some-page", TARGET.upper().replace("1111", "AAAA"), TARGET + "\n",
                                 f" {TARGET}", [TARGET], f"{TARGET},{OTHER}",
                                 "11111111-2222-0888-7888-555555555555"])
