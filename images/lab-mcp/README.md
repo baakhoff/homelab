@@ -93,7 +93,7 @@ at the first `?` or `#` before looking for `..`, so `/..#x` is refused and a
 | `notes_archive` | `id`, `confirm`: `false` or exactly `"archive with descendants"` | `false`: what would be archived; the phrase: the archive, read back | the archive, only with the phrase |
 | `files_inspect` | `name` (from `files_list`), `sha256` (optional, the 64 hex digits the file should have), `start`, `limit` (up to 200 members) | size and SHA-256; for a ZIP or 3MF, every member read in full against its recorded size and CRC-32; files up to 1 GiB, one check at a time | nothing; nothing is extracted |
 | `models_verify` | `model_id`, then `revision` or `file` (one of them), `expected` (a sha256, or `{"source", "mesh", "preview"}` sha256s for a revision) | each file as `match`, `MISMATCH`, `no expected sha256`, `absent`, `unreadable` or `unconfirmed`; `VERIFIED` only when all match | nothing |
-| `models_preview` | `model_id`, `file` (a PNG in the workspace, up to 16 MiB and 4096 px a side) | the file attached as `preview-<sha256 prefix>.png`, read back | one new file in that model, only with `MANYFOLD_SAVE_ENABLED=true` |
+| `models_preview` | `model_id`; omit `file` to inspect, or give the exact workspace PNG filename (up to 16 MiB and 4096 px a side; blank is invalid) | the selected cover, or the result of changing it, with read-back of both bytes and selection | nothing for inspection or identical cover bytes; otherwise add and select one PNG, select a matching attachment, or replace the selected standalone PNG in place; writes require `MANYFOLD_SAVE_ENABLED=true` |
 
 The inputs above are the generated MCP contracts: `confirm` is a literal
 (`false` or the phrase), `labels` is a list, one comma-separated string or
@@ -111,10 +111,25 @@ Limits:
   file: a matching sha256 is only as good as where it came from.
 - `models_verify` reads what Manyfold serves now. A file `absent` right
   after a save may still be on its way; check again before saving again.
-- `models_preview` adds an image; which image Manyfold shows as the model's
-  picture is Manyfold's choice. An answer `PENDING` or `UNKNOWN` names the
-  `models_verify` call to make before trying again; attaching the same image
-  twice adds nothing.
+- Inspect first with `models_preview(model_id)` (read-only even with writes
+  off). For a selected PNG, use the returned `models_get` call to download
+  and view it when available. View native renders on the Manyfold model page.
+- With no selected cover and no ambiguity, the tool can upload one PNG as
+  `preview-<first 16 hex digits of sha256>.png`, attach it once and select it
+  once. It can select an exact matching attachment without uploading it again.
+  An eligible selected PNG with different bytes takes one replacement request
+  and keeps its filename and file ID. Meshes, native renders and Sculta
+  revision files are not replacement targets. Checks requiring the full list
+  are limited to 50 file details per listing, including any new attachment.
+- A failed or unconfirmed selection may leave an attachment. After `PENDING`
+  or `UNKNOWN`, use the reported `models_verify` call to check bytes and
+  `models_preview(model_id)` to check selection. Neither writes. Do not retry
+  blindly or use the write path while another editor is changing the model:
+  preflight and read-back do not make the change atomic.
+- `metrics_query` preserves Prometheus's instant-vector order; range results
+  are ordered by full label set, then timestamp. It distinguishes identical
+  displayed labels with result-local series numbers and reports omitted
+  samples, unsupported native histograms and the possible upstream series cap.
 
 All six are private tools in the log (`clusters/lab/lab-mcp/README.md`,
 "What goes to the warehouse"); none of them is a run in `ods.sculta_runs`.
@@ -161,12 +176,14 @@ port the system picks, and drives the six 0.2.1 tools through two
 independent clients, the MCP SDK's and a plain JSON-RPC one. Both must list
 every tool once, with the six generated input contracts above. The tools
 reach stand-ins of Prometheus and Outline written there and the Manyfold
-stand-in of `tests/test_models.py`, all on loopback, in a temporary
+cover stand-in of `tests/test_model_extras.py`, all on loopback, in a temporary
 workspace: each read, a ZIP read and checked, names outside the workspace
 refused, the archive's dry run, wrong confirmations refused with nothing
-sent, a preview refused while saving is off and then attached once, never
-twice, and no input text in the log. The confirmed archive itself is
-tested in `tests/test_wiki.py`. It needs no worker and no network, so CI
+sent, and selection inspected even while preview writes are off. The test
+also checks blank filenames, one attach and selection, no write for identical
+bytes, one in-place replacement, read-back, untouched unrelated files and no
+input text in the log. The confirmed archive itself is tested in
+`tests/test_wiki.py`. It needs no worker or external network, so CI
 runs it as it is.
 
 `tests/test_sculta_worker.py`, and the real-worker half of

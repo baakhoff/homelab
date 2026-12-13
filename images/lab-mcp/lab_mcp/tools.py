@@ -77,8 +77,9 @@ async def lab_services() -> str:
         "Everything is in mm unless unit= says otherwise. The model library (Manyfold): models_search and models_get "
         "find a saved design and its source code; models_verify re-reads saved files and compares their sha256 "
         "(read only, safe to repeat). Only models_save (a new revision as source, 3MF and preview) and models_preview "
-        "(one workspace PNG added to an existing model) write to the model library, and only when the server allows "
-        "saving; api_call on models stays read only.",
+        "(with a workspace PNG, add and select a cover or replace the selected standalone PNG) write to the model library, "
+        "and only when the server allows saving. Omit file from models_preview to inspect the selected cover without "
+        "writing; api_call on models stays read only.",
         "",
         "Files: tools that produce a file save it in a scratch workspace on the server (files_list shows it). "
         f"The person downloads one with GET {core.PUBLIC_URL}/files/NAME and uploads one with "

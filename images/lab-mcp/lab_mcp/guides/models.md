@@ -24,12 +24,26 @@ cover.
 - models_verify(model_id, revision=... or file=..., expected=...): reads a
   revision's source, 3MF and PNG, or one file, back from Manyfold and
   compares each sha256 with expected; VERIFIED only when all match. It only
-  reads: use it after a save or preview reported pending or UNKNOWN, before
-  trying again.
-- models_preview(model_id, file): adds one PNG from the workspace to that
-  model as preview-<sha256 prefix>.png and reads it back. It never replaces
-  a file, adds nothing when the same image is already there, and does not
-  choose the picture Manyfold shows. Off unless MANYFOLD_SAVE_ENABLED=true.
+  reads: use it to check the bytes after a save or preview reported PENDING
+  or UNKNOWN. For a preview, also check selection separately.
+- models_preview(model_id): inspect the selected cover, even with writes
+  off. Use the returned models_get call to download and view a PNG when
+  available; view native renders on the Manyfold model page.
+- models_preview(model_id, file): give the exact workspace PNG filename,
+  not a path or blank (up to 16 MiB and 4096 px a side). If safe, it adds
+  and selects a missing cover as preview-<first 16 hex digits of sha256>.png,
+  selects an exact matching attachment without re-uploading, or replaces the
+  selected standalone PNG under its existing filename and ID. Identical
+  selected bytes need no write. Meshes, native renders and Sculta revision
+  files are not replacement targets. Full-list checks stop at 50 file details
+  per listing, including any new attachment. Writes require
+  MANYFOLD_SAVE_ENABLED=true and are not retried by the tool.
+
+For a cover write to be verified, both the PNG bytes and its selection must
+be read back. PENDING or UNKNOWN is not proof that nothing changed: a failed
+selection can leave an attachment. Use the reported models_verify call for
+the bytes and models_preview(model_id) for selection, without writing.
+Do not retry blindly or write while someone else is editing the model.
 
 To edit a saved design: models_get(model_id) for the newest revision's
 source file id, models_get(model_id, file=<that id>) for the source, then

@@ -35,7 +35,7 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | `recipes` | Mealie | an API token | read and write |
 | `home` | Home Assistant | a long-lived token | read states, call services |
 | `money` | Firefly III, through `firefly-broker` | no key: the broker holds it | read, write, delete |
-| `models` | Manyfold | an API key (client id and secret) | read; once saving is switched on, `models_save` adds revisions and `models_preview` adds a picture to a model |
+| `models` | Manyfold | an API key (client id and secret) | read, including cover inspection; once saving is switched on, `models_save` adds revisions and `models_preview` can add, select or replace a cover PNG |
 | `location` | Dawarich | the account's API key | read and write |
 | `pdf` | Stirling-PDF | nothing: it has no login inside the cluster | every PDF operation |
 | `git` | Forgejo | an access token, with the scopes to give | read repositories; read and write issues |
@@ -158,11 +158,15 @@ does not compare every coordinate or the preview pixels. After upload,
 `models_verify` reads a revision's files, or any one file, back from
 Manyfold and compares their sha256 with the ones given; it only reads, so
 it is the check to make before repeating a save that was reported pending
-or unknown. `models_preview` attaches one PNG from the workspace to an
-existing model under a name made from its content, reads it back, and
-never replaces a file; which picture Manyfold shows for the model stays
-Manyfold's choice. `models_save` and `models_preview` are off until
-`MANYFOLD_SAVE_ENABLED=true` is in the Secret;
+or unknown. `models_preview(model_id)` inspects the selected cover without
+writing, even with saving off. View that image first. With the exact workspace
+PNG filename, the tool can add and select a cover for an existing model, keep
+identical bytes, or replace the selected standalone PNG in place. Meshes,
+native renders and Sculta revision files are not replacement targets. Check
+both bytes (`models_verify`) and selection (`models_preview` without `file`)
+after `PENDING` or `UNKNOWN`; a failed selection can leave an attachment.
+Do not write concurrently or retry blindly. `models_save` and cover writes
+are off until `MANYFOLD_SAVE_ENABLED=true` is in the Secret;
 the steps, and the scopes the Manyfold key needs for it, are in
 [`clusters/lab/manyfold/README.md`](../manyfold/README.md#sculta-revisions).
 
