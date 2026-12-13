@@ -47,37 +47,42 @@ it, under the page's title, `max_chars` at a time: `start` asks for the
 rest. An online PDF is read page by page. A page with little or no readable
 text is flagged, and the page's own preview tags are added.
 
-Tables are taken from the page's HTML (`lab_mcp/web_tables.py`). Each
-table the reader view printed is put back in its place as a Markdown table,
-with its caption on a line above it. A table the reader view left out is
-added after the text, under "Tables from the page's HTML that the reader
-view left out", unless it sits in the site's menus, header, footer,
-sidebars, comments or related links.
+`web_read` recovers tables from the page's HTML (`lab_mcp/web_tables.py`).
+It reformats a retained table in place only when its ordered rows, cells,
+and links match the HTML unambiguously. On short pages, it can also
+restore a flattened table when the reader's text matches the source text
+in order and the table's own cells account for the text being replaced.
+It does not use prose or literal Markdown examples as table matches.
+Unmatched tables may appear after the text under "Tables recovered from
+the page's HTML". This fallback excludes tables in menus, headers,
+footers, sidebars, comments and related links.
 
-- A cell stays one cell: a pipe in it is escaped, line breaks and
-  paragraphs become spaces, links stay links, an empty cell stays empty,
-  and code is plain text. Scripts and styles are dropped.
-- A cell that covers several rows or columns is shown once, with empty
-  cells in the other places it covers, so the other cells keep their
-  columns. A table with no header cells gets an empty header row.
+- In a reconstructed table, a pipe in a cell is escaped, line breaks and
+  paragraphs become spaces, links stay links, and code is plain text.
+  Scripts and styles are dropped. The caption is shown above the table.
+- A merged cell is shown once, with blanks in the places it covers within
+  the reconstruction limits. A table without header cells gets an empty
+  header row.
 - A layout table (one that holds another table, or is marked
   `role="presentation"`) is not shown as a table, nor is one with fewer
   than two rows or two columns of text.
-- The same table is never shown twice, even when the page repeats it.
-- Caps: 50 tables a page, 1,000 rows and 50 columns a table, 20 rows or
-  columns covered by one cell, 2,000 characters a cell. A table cut short
-  says so; one the reader view printed whole is left as it printed it.
+- Identical additions are deduplicated; repetitions already in the reader
+  view are left in place. If a match can't be confirmed, the fallback can
+  overlap the reader text.
+- Reconstruction caps: 50 tables a page, 1,000 rows and 50 columns a table,
+  20 rows or columns covered by one cell, 2,000 characters a cell. Recovered
+  tables note omitted rows or columns. A confirmed capped table already
+  present in the reader view is left as printed.
 
-Limits: tables are best effort. Only the HTML the site sends is read, so a
-table that JavaScript builds in the browser is not there. Complex headers
-(several header rows, `headers` attributes, a table inside a cell) come out
-as plain rows, not as a structured header. When the reader view finds no
-text at all, the flagged fallback text is returned as it is, without
-tables.
+Table recovery is best effort. Only the HTML the site sends is read, not
+tables built by JavaScript. Complex spans, nested tables and multiple
+header rows may not retain their original layout or header relationships.
+When the reader view finds no text, the plain-text fallback is returned
+without reconstructed tables.
 
 ## 0.2.1
 
-What changed: `web_read` keeps HTML tables (above); `api_call` ends a path
+What changed: `web_read` can recover HTML tables (above); `api_call` ends a path
 at the first `?` or `#` before looking for `..`, so `/..#x` is refused and a
 `..` inside a query or fragment is not; and six typed tools:
 

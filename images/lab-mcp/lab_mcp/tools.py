@@ -370,7 +370,7 @@ class _PageFallback(HTMLParser):
 
 @tool
 async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged. HTML tables come back as Markdown tables."""
+    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged. Recovers HTML tables as Markdown when possible."""
     reply = await core.fetch_public(url, save_binary=False)
     if not reply.ok:
         raise ToolError(f"the site answered HTTP {reply.status}")
@@ -380,16 +380,14 @@ async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0
         return clip(_pdf_text(saved.saved), max_chars, start)
     text = reply.text or ""
     if "html" in kind or "<html" in text[:2000].lower():
-        import trafilatura
-
         from . import web_tables
 
         title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
         title = _strip_tags(title_match.group(1)) if title_match else ""
         heading = f"# {title}\n\n" if title_match else ""
-        main = trafilatura.extract(text, include_links=True, include_tables=True, favor_recall=True)
+        main = web_tables.extract(text)
         if main and main.strip():
-            return clip(heading + web_tables.with_tables(main, text), max_chars, start)
+            return clip(heading + main, max_chars, start)
 
         fallback = _PageFallback()
         fallback.feed(text)

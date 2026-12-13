@@ -13,7 +13,7 @@ import pytest
 
 from lab_mcp import core, tools, web_tables
 
-LEFT_OUT = "[Tables from the page's HTML that the reader view left out:]"
+LEFT_OUT = "[Tables recovered from the page's HTML (best effort; may overlap the reader view):]"
 
 PROSE = "<p>" + "The council published the budget for the coming year after a long debate. " * 4 + "</p>"
 HEADER = "<tr><th>Name</th><th>Value</th><th>Flag</th></tr>"
@@ -78,6 +78,77 @@ def test_table_the_reader_view_kept_is_not_repeated():
     assert LEFT_OUT not in text
     assert text.count("Name 2") == 1 and text.count("|---|---|---|") == 1
     assert text.count("The council published the budget") == 8
+
+
+def test_omitted_table_cannot_take_the_kept_tables_place():
+    kept = "<table><tr><th>Item</th><th>Count</th></tr><tr><td>Bridge</td><td>20</td></tr><tr><td>Road</td><td>12</td></tr></table>"
+    omitted = "<table><tr><th>Item</th><th>Count</th></tr><tr><td>Road</td><td>20</td></tr><tr><td>Bridge</td><td>12</td></tr></table>"
+    page = f"<html><body><div>{omitted}</div><article>{PROSE}{PROSE}{kept}{PROSE}</article></body></html>"
+    article, marker, fallback = read(page).partition(LEFT_OUT)
+    assert marker
+    assert "| Bridge | 20 |" in article and "| Road | 12 |" in article
+    assert "| Road | 20 |" not in article and "| Bridge | 12 |" not in article
+    assert "| Road | 20 |" in fallback and "| Bridge | 12 |" in fallback
+
+
+def test_literal_pipe_example_is_not_replaced_by_a_table():
+    literal = "| Item | Count |\n| Bridge | 20 |\n| Road | 12 |"
+    omitted = "<table><tr><th>Item</th><th>Count</th></tr><tr><td>Bridge</td><td>80</td></tr><tr><td>Rail</td><td>90</td></tr></table>"
+    page = f"<html><body><article>{PROSE}<pre>{literal}</pre>{PROSE}</article><div>{omitted}</div></body></html>"
+    article, marker, fallback = read(page).partition(LEFT_OUT)
+    assert literal in article and "| Bridge | 80 |" not in article
+    assert marker and "| Bridge | 80 |" in fallback
+
+
+def test_flattened_prose_is_not_reformatted_as_a_sidebar_table():
+    page = ("<html><body><article><p>Bridge Count</p><p>Road 20</p></article><aside>"
+            "<table><tr><th>Bridge</th><th>Count</th></tr><tr><td>Road</td><td>20</td></tr></table>"
+            "</aside></body></html>")
+    assert read(page) == "Bridge Count\nRoad 20"
+
+
+def test_matching_caption_does_not_consume_the_preceding_paragraph():
+    page = (f"<html><body><article>{PROSE}<p>Largest cities</p>"
+            f"<table><caption>Largest cities</caption>{HEADER}{rows(2)}</table>{PROSE}</article></body></html>")
+    text = read(page)
+    assert text.count("Largest cities") == 2
+    assert LEFT_OUT not in text
+
+
+def test_same_text_with_other_link_targets_is_not_the_same_table():
+    def linked_table(href):
+        return (f"<table><tr><th>Item</th><th>Source</th></tr>"
+                f"<tr><td>Bridge</td><td><a href='{href}'>Details</a></td></tr></table>")
+
+    kept, omitted = linked_table("/article"), linked_table("/other")
+    page = f"<html><body><div>{omitted}</div><article>{PROSE}{PROSE}{kept}{PROSE}</article></body></html>"
+    article, marker, fallback = read(page).partition(LEFT_OUT)
+    assert "[Details](/article)" in article and "[Details](/other)" not in article
+    assert marker and "[Details](/other)" in fallback
+
+
+def test_link_targets_are_matched_before_lossy_text_serialization():
+    row = "<table><tr><th>Item</th><th>Source</th></tr><tr><td>Bridge</td><td><a href='/path?x={0}'>Details</a></td></tr></table>"
+    kept, omitted = row.format("&amp;lt;"), row.format("&lt;")
+    page = f"<html><body><div>{omitted}</div><article>{PROSE}{PROSE}{kept}{PROSE}</article></body></html>"
+    article, marker, fallback = read(page).partition(LEFT_OUT)
+    assert "[Details](/path?x=&lt;)" in article
+    assert marker and "[Details](/path?x=<)" in fallback
+
+
+def test_ambiguous_source_grid_does_not_add_another_copy_of_kept_data():
+    kept = "<table><tr><th>Name</th><th>Value</th></tr><tr><td>Bridge</td><td>20</td></tr></table>"
+    omitted = kept.replace("<th>Value", "<th colspan='2'>Value")
+    page = f"<html><body><div>{omitted}</div><article>{PROSE}{PROSE}{kept}{PROSE}</article></body></html>"
+    assert read(page).count("Bridge") == 1
+
+
+def test_flattened_table_cannot_consume_visible_text_outside_its_grid():
+    page = ("<html><body><nav>Home</nav><table>Read these as estimates."
+            f"{HEADER}{rows(2)}</table></body></html>")
+    text = read(page)
+    assert "Read these as estimates." in text
+    assert "| Name 1 | 10 | yes |" in text
 
 
 def test_identical_tables_are_added_once():

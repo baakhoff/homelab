@@ -1,25 +1,18 @@
-"""HTML tables as Markdown tables, for web_read.
-
-The reader view (trafilatura) keeps the text of a page's main content. Its
-tables come out in three ways that lose rows and columns: a caption printed as
-a row, no header line under a table without header cells, and, on short pages,
-one cell per line with no table at all. A table outside the part it takes for
-the content is left out entirely.
-
-`with_tables` reads the tables from the page's own HTML and puts each one, as
-a Markdown table, where the reader view printed it. A table it left out is
-added after the text, unless it sits in the site's menus, header, footer,
-sidebars, comments or related links. A table is never shown twice. Every
-size is capped: see the MAX_ values.
-"""
+"""Best-effort HTML tables for web_read, without guessing from prose."""
 
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
+from unicodedata import normalize
+from uuid import uuid4
 
-LEFT_OUT = "[Tables from the page's HTML that the reader view left out:]"
+LEFT_OUT = "[Tables recovered from the page's HTML (best effort; may overlap the reader view):]"
 MAX_TABLES = 50  # tables read from one page
 MAX_ROWS = 1000  # rows shown from one table
 MAX_COLUMNS = 50  # columns shown from one table
@@ -27,10 +20,6 @@ MAX_SPAN = 20  # the most rows or columns one cell is taken to cover
 MAX_CELL_CHARS = 2000  # characters shown from one cell
 MAX_FLAT_CHARS = 20_000  # the longest table text looked for in the reader view's text as plain lines
 
-_BLOCK = re.compile(r"(?:^[ \t]*\|.*\|[ \t]*(?:\n|\Z))+", re.M)
-_SEPARATOR = re.compile(r"[\s|:-]*")
-_PIPE = re.compile(r"(?<!\\)\|")
-_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _HIDDEN = ("script", "style", "noscript", "template")
 _BREAKS = ("br", "p", "div", "li", "ul", "ol", "pre", "blockquote", "dt", "dd", "hr",
            "h1", "h2", "h3", "h4", "h5", "h6")
@@ -45,19 +34,19 @@ _EMPTY = ("", "")
 
 @dataclass
 class Table:
-    rows: list[list[str]]  # each cell's text
-    cells: list[list[str]]  # the same, with links as Markdown links
+    element: Any  # original source node, for short pages with an exact text dump
+    rows: list[list[str]]  # cell text, without Markdown links
+    cells: list[list[str]]  # cell text with links as Markdown links
     header: bool  # the first row is header cells
-    caption: str = ""
-    furniture: bool = False  # in the site's menus, header, footer, sidebars, comments or related links
-    cut: str = ""  # what was not shown, when the table is larger than the caps
+    caption: str
+    caption_text: str
+    furniture: bool  # in the site's menus, header, footer, sidebars, comments or related links
+    cut: str  # what was not shown, when the table is larger than the caps
 
-    def words(self) -> set[str]:
-        return {_squeeze(cell) for row in self.rows for cell in row} - {""}
-
-    def plain(self) -> str:
-        """The cell texts in reading order, without any whitespace."""
-        return "".join(_squeeze(cell) for row in self.rows for cell in row)
+    def can_replace(self) -> bool:
+        # A slice, including a clipped cell, cannot replace more complete text.
+        return not self.cut and not any(len(cell) == MAX_CELL_CHARS and cell.endswith("…")
+                                        for row in ([self.caption], *self.cells) for cell in row)
 
     def markdown(self) -> str:
         width = max(len(row) for row in self.cells)
@@ -78,41 +67,46 @@ def _escape(text: str) -> str:
     return re.sub(r"(\\*)\|", lambda match: match.group(1) * 2 + "\\|", text)
 
 
-def _squeeze(text: str) -> str:
-    return "".join(text.split())
+def _text(text: str) -> str:
+    return normalize("NFC", " ".join(text.split()))
 
 
 def _short(text: str) -> str:
     return text if len(text) <= MAX_CELL_CHARS else text[: MAX_CELL_CHARS - 1] + "…"
 
 
-def _cell(cell: Any) -> tuple[str, str]:
+def _cell(cell: Any, *, reader: bool = False) -> tuple[str, str]:
     """A cell's text on one line, and the same with its links as Markdown links."""
-    for hidden in list(cell.iter(*_HIDDEN)):
-        hidden.drop_tree()
-    for element in cell.iter(*_BREAKS):
+    cell = deepcopy(cell)  # keep the original DOM for the short-page provenance check
+    if not reader:
+        for hidden in list(cell.iter(*_HIDDEN)):
+            hidden.drop_tree()
+    breaks = (*_BREAKS, "lb", "list", "item", "quote", "head") if reader else _BREAKS
+    for element in cell.iter(*breaks):
         element.text, element.tail = " " + (element.text or ""), " " + (element.tail or "")
-    text = " ".join(cell.text_content().split())
-    for link in list(cell.iter("a")):
-        href = " ".join((link.get("href") or "").split())
-        words = " ".join(link.text_content().split())
+    text = " ".join("".join(cell.itertext()).split())
+    tag, target = ("ref", "target") if reader else ("a", "href")
+    for link in list(cell.iter(tag)):
+        href = " ".join((link.get(target) or "").split())
+        words = " ".join("".join(link.itertext()).split())
         if href and words and not href.lower().startswith("javascript:"):
             for child in list(link):
                 link.remove(child)
             link.text = f"[{words}]({href})"
-    return _short(text), _short(" ".join(cell.text_content().split()))
+    markdown = " ".join("".join(cell.itertext()).split())
+    return (text, markdown) if reader else (_short(text), _short(markdown))
 
 
-def page_tables(source: str) -> tuple[list[Table], int]:
-    """The page's data tables, at most MAX_TABLES, and how many more tables it has."""
+def _page_tables(source: str) -> tuple[Any, list[Table], int]:
+    """The source DOM, its first MAX_TABLES data tables, and the count beyond that."""
     import lxml.etree
     import lxml.html
 
     try:
-        document = lxml.html.fromstring(source.encode("utf-8", "replace"),
-                                        parser=lxml.html.HTMLParser(encoding="utf-8"))
+        document = lxml.html.document_fromstring(source.encode("utf-8", "replace"),
+                                                parser=lxml.html.HTMLParser(encoding="utf-8"))
     except (ValueError, TypeError, lxml.etree.ParserError):
-        return [], 0
+        return None, [], 0
     found = list(document.iter("table"))
     layout = {id(ancestor) for element in found for ancestor in element.iterancestors("table")}
     tables: list[Table] = []
@@ -126,7 +120,7 @@ def page_tables(source: str) -> tuple[list[Table], int]:
         table = _read(element)
         if table:
             tables.append(table)
-    return tables, more
+    return document, tables, more
 
 
 def _read(element: Any) -> Table | None:
@@ -153,9 +147,9 @@ def _read(element: Any) -> Table | None:
     if len(rows) < 2 or filled_columns < 2:
         return None
     caption = element.find("caption")
+    caption_text, caption_markdown = _cell(caption) if caption is not None else _EMPTY
     notes = ([f"{more_rows} more rows"] if more_rows else []) + ([f"columns after the first {MAX_COLUMNS}"] if wide else [])
-    return Table(rows, cells, header,
-                 caption=_cell(caption)[0] if caption is not None else "",
+    return Table(element, rows, cells, header, caption=caption_markdown, caption_text=caption_text,
                  furniture=_furniture(element), cut=" and ".join(notes))
 
 
@@ -210,104 +204,176 @@ def _furniture(element: Any) -> bool:
     return False
 
 
-def with_tables(main: str, source: str) -> str:
-    """`main`, the reader view's text of the HTML page `source`, with the page's tables as Markdown tables."""
+def extract(source: str) -> str | None:
+    """Use the same reader view, retaining its table nodes before serialization."""
+    import trafilatura
+
     if "<table" not in source.lower():
-        return main
-    tables, more = page_tables(source)
-    blocks = [(match.start(), match.start() + len(match.group().rstrip("\n")), _block_words(match.group()))
-              for match in _BLOCK.finditer(main)]
-    used: set[int] = set()
-    edits: list[tuple[int, int, str]] = []
-    done: set[str] = set()
-    left_out: list[str] = []
-    squeezed = _Squeezed()
-    for table in tables:
-        markdown = table.markdown()
-        span = _matching_block(blocks, used, table.words())
-        if span is None and not table.cut:
-            span = _flattened(main, squeezed, table)
-        if span is not None:
-            if not table.cut and not any(start < span[1] and span[0] < end for start, end, _ in edits):
-                edits.append((*_with_caption_line(main, span, table.caption), markdown))
-        elif markdown not in done and not table.furniture:
-            left_out.append(markdown)
-        done.add(markdown)
-    for start, end, markdown in sorted(edits, reverse=True):
-        before, after = main[:start].rstrip("\n"), main[end:].lstrip("\n")
-        main = before + ("\n\n" if before else "") + markdown + ("\n\n" if after else "") + after
-    if left_out:
-        main = main.rstrip("\n") + "\n\n" + LEFT_OUT + "\n\n" + "\n\n".join(left_out)
+        return trafilatura.extract(source, include_links=True, include_tables=True, favor_recall=True)
+
+    from trafilatura.core import determine_returnstring
+    from trafilatura.settings import Extractor
+
+    # Same options and serialization as trafilatura 2.3.1's extract(...).
+    options = Extractor(output_format="txt", links=True, tables=True, recall=True)
+    document = trafilatura.bare_extraction(source, options=options)
+    if document is None or isinstance(document, dict):
+        return None
+
+    def render() -> str:
+        return determine_returnstring(document, options)
+
+    main = render()
+    return with_tables(main, source, body=document.body, render=render) if main.strip() else main
+
+
+def with_tables(main: str, source: str, *, body: Any = None, render: Callable[[], str] | None = None) -> str:
+    """Reformat only proven tables. Append distinct, unmatched HTML tables as a labeled fallback."""
+    document, tables, more = _page_tables(source)
+    represented: set[str] = set()
+    if tables and body is not None and render is not None:
+        main, represented = _replace_reader_tables(main, body, render, tables)
+        if len(tables) == 1 and not more and not represented:
+            flat = _flattened_short_page(main, body, document, tables[0])
+            if flat is not None:
+                main = flat
+                represented.add(tables[0].markdown())
+
+    extra = dict.fromkeys(markdown for table in tables if not table.furniture
+                          if (markdown := table.markdown()) not in represented)
+    if extra:
+        main = main.rstrip("\n") + "\n\n" + LEFT_OUT + "\n\n" + "\n\n".join(extra)
     if more:
         main = main.rstrip("\n") + f"\n\n[The page has {more} more tables; only the first {MAX_TABLES} were read.]"
     return main
 
 
-def _block_words(block: str) -> set[str]:
-    """The cell texts of a Markdown table the reader view printed, without links' targets or whitespace."""
-    words = set()
-    for line in block.splitlines():
-        line = line.strip()
-        if _SEPARATOR.fullmatch(line):
-            continue
-        for cell in _PIPE.split(line[1:-1]):
-            text = _squeeze(_LINK.sub(r"\1", cell).replace("\\|", "|"))
-            if text:
-                words.add(text)
-    return words
+Cell = tuple[str, str]
+Row = tuple[Cell, ...]
+Grid = tuple[Row, ...]
 
 
-def _matching_block(blocks: list[tuple[int, int, set[str]]], used: set[int], words: set[str]) -> tuple[int, int] | None:
-    """The first printed table not yet matched that shares at least half its cells with `words`, both ways."""
-    for index, (start, end, block) in enumerate(blocks):
-        common = len(block & words)
-        if index not in used and common and common * 2 >= len(words) and common * 2 >= len(block):
-            used.add(index)
-            return start, end
-    return None
+def _row(cells: list[Cell]) -> Row:
+    # The extractor pads rows to the widest row; trailing blank padding need not agree.
+    while cells and cells[-1] == _EMPTY:
+        cells.pop()
+    return tuple(cells)
 
 
-def _flattened(main: str, squeezed: _Squeezed, table: Table) -> tuple[int, int] | None:
-    """Where `main` holds the table's text as whole lines with no table markup.
-
-    The reader view does this only on short pages, so longer texts and tables
-    are not searched, and only the first few places the text is found are tried.
-    """
-    wanted = table.plain()
-    if not wanted or len(wanted) > MAX_FLAT_CHARS or len(main) > MAX_FLAT_CHARS * 10:
+def _reader_rows(node: Any) -> tuple[list[Row], list[bool], bool, bool] | None:
+    """Get bounded rows from actual reader table nodes, not lines that look like a table."""
+    rows, heads = [], []
+    wide = False
+    if node.text and node.text.strip():
         return None
-    text, positions = squeezed.get(main)
-    found = text.find(wanted)
-    for _ in range(20):
-        if found < 0:
-            break
-        start, end = positions[found], positions[found + len(wanted) - 1] + 1
-        line_end = main.find("\n", end)
-        if not main[main.rfind("\n", 0, start) + 1 : start].strip() and not main[end : None if line_end < 0 else line_end].strip():
-            return start, end
-        found = text.find(wanted, found + 1)
-    return None
+    # An HTML caption can occupy a separate row in the reader tree.
+    for row in islice(node, MAX_ROWS + 2):
+        if row.tag != "row" or (row.text and row.text.strip()) or (row.tail and row.tail.strip()):
+            return None
+        if len(rows) == MAX_ROWS + 1:
+            return rows, heads, wide, True
+        cells = []
+        for cell in islice(row, MAX_COLUMNS):
+            if cell.tag != "cell" or (cell.tail and cell.tail.strip()):
+                return None
+            cells.append(_cell(cell, reader=True))
+        if any(cell != _EMPTY for cell in cells):
+            rows.append(_row(cells))
+            heads.append(any(cell.get("role") == "head" for cell in islice(row, MAX_COLUMNS)))
+        wide |= len(row) > MAX_COLUMNS
+    return rows, heads, wide, len(node) > MAX_ROWS + 1
 
 
-class _Squeezed:
-    """`main` without whitespace, and where each of its characters is in `main`; worked out once, when first needed."""
+def _replace_reader_tables(main: str, body: Any, render: Callable[[], str],
+                           tables: list[Table]) -> tuple[str, set[str]]:
+    from lxml.etree import Element
 
-    def __init__(self) -> None:
-        self.value: tuple[str, list[int]] | None = None
+    # Exact ordered grid, including cell boundaries, normalized whitespace, and link targets.
+    # Keep distinct source renderings for a key: a collision must not choose one arbitrarily.
+    candidates: dict[tuple[Cell, bool, Grid, bool], list[tuple[Table, str]]] = defaultdict(list)
+    for table in tables:
+        grid = tuple(_row(list(zip(text, linked))) for text, linked in zip(table.rows, table.cells))
+        candidates[(table.caption_text, table.caption), table.header, grid, bool(table.cut)].append((table, table.markdown()))
 
-    def get(self, main: str) -> tuple[str, list[int]]:
-        if self.value is None:
-            positions = [index for index, char in enumerate(main) if not char.isspace()]
-            self.value = ("".join(main[index] for index in positions), positions)
-        return self.value
+    prefix = f"LABTABLE{uuid4().hex}X"
+    replacements: dict[str, str] = {}
+    represented: set[str] = set()
+    for node in islice((node for node in body if node.tag == "table"), MAX_TABLES):
+        if (result := _reader_rows(node)) is None:
+            continue
+        rows, headers, wide, more = result
+        matches: list[tuple[Table, str]] = []
+        clipped = False
+        for skip in (0, 1):
+            if len(rows) <= skip or (skip and (len(rows[0]) != 1 or not headers[0])):
+                continue
+            caption = rows[0][0] if skip else _EMPTY
+            grid = tuple(rows[skip:skip + MAX_ROWS])
+            cut = wide or more or len(rows) - skip > MAX_ROWS
+            # A capped comparison can only suppress a duplicate fallback; it never licenses editing.
+            limited = tuple(tuple((_short(text), _short(linked)) for text, linked in row) for row in grid)
+            limited_caption = (_short(caption[0]), _short(caption[1]))
+            hit = candidates.get((limited_caption, headers[skip], limited, cut), ())
+            if hit:
+                matches.extend(hit)
+                clipped |= cut or limited != grid or limited_caption != caption
+        if not matches:
+            continue
+        outputs = {markdown for _, markdown in matches}
+        represented.update(outputs)
+        if len(outputs) != 1:
+            continue  # content is present, but the source shape is not unambiguous
+        markdown = outputs.pop()
+        if clipped or not all(table.can_replace() for table, _ in matches) or prefix in main:
+            continue
+        marker = f"{prefix}{len(replacements)}Z"
+        paragraph = Element("p")
+        paragraph.text, paragraph.tail = marker, node.tail
+        body.replace(node, paragraph)
+        replacements[marker] = markdown
+
+    if not replacements:
+        return main, represented
+    marked = render()
+    # The sentinels come from the known AST positions. Require each to survive as a single
+    # line before splicing; if serialization changes, return the original reader text.
+    spans = list(re.finditer(rf"(?m)^{prefix}[0-9]+Z$", marked))
+    if [match[0] for match in spans] != list(replacements):
+        return main, represented
+    parts, start = [], 0
+    for match in spans:
+        parts.extend((marked[start:match.start()].strip("\n"), replacements[match[0]]))
+        start = match.end()
+    parts.append(marked[start:].strip("\n"))
+    return "\n\n".join(filter(None, parts)), represented
 
 
-def _with_caption_line(main: str, span: tuple[int, int], caption: str) -> tuple[int, int]:
-    """`span`, widened to the line before it when that line is the table's caption."""
-    start, end = span
-    if caption:
-        before = main[:start].rstrip()
-        line_start = before.rfind("\n") + 1
-        if _squeeze(before[line_start:]) == _squeeze(caption):
-            return line_start, end
-    return start, end
+def _flattened_short_page(main: str, reader_body: Any, document: Any, table: Table) -> str | None:
+    """Only restore a flattened table when the whole reader text is an exact source-body dump."""
+    if (len(main) > MAX_FLAT_CHARS * 10 or not table.can_replace() or table.furniture
+            or len(reader_body) != 1 or reader_body[0].tag != "p" or len(reader_body[0])):
+        return None
+    body = document.find("body")
+    if body is None:
+        return None
+    # Require all nonempty source text nodes to match the reader in order, not just a
+    # subsequence of words that might also occur in a paragraph or a literal example.
+    lines, owned = [], []
+    for fragment in body.xpath(".//text()"):
+        line = _text(fragment)
+        if not line:
+            continue
+        parent = fragment.getparent()
+        if fragment.is_tail:
+            parent = parent.getparent()
+        if parent is table.element or any(p is table.element for p in parent.iterancestors()):
+            owned.append(len(lines))
+        lines.append(line)
+    if (not owned or owned != list(range(owned[0], owned[-1] + 1)) or main != "\n".join(lines)
+            or sum(len(lines[i]) for i in owned) > MAX_FLAT_CHARS):
+        return None
+    grid_text = [_text(cell) for row in ([table.caption_text], *table.rows) for cell in row if cell]
+    if lines[owned[0]:owned[-1] + 1] != grid_text:
+        return None  # visible text inside the element is not necessarily part of its grid
+    return "\n\n".join(filter(None, ("\n".join(lines[:owned[0]]), table.markdown(),
+                                         "\n".join(lines[owned[-1] + 1:]))))
