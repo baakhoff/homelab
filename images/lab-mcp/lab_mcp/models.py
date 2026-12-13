@@ -875,6 +875,7 @@ async def _save_revision(name: str, code: str, model_id: str, tags: list[str] | 
 
 _ROLES = (("source", "sculta.txt"), ("mesh", "3mf"), ("preview", "png"))
 _VERIFY_DETAILS = 12  # files that look like one revision; more is unclear and never guessed
+_EXACT_DETAILS = 50  # cap for checks that need the complete list of real filenames
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REVISION_TAG = re.compile(r"r(\d{8})t(\d{6})z-([0-9a-f]{8})", re.I)
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -985,59 +986,128 @@ async def _existing_model(model_id: str) -> dict[str, Any]:
     return model
 
 
+def _resource_path(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > 4096:
+        return ""
+    try:
+        return urlsplit(value).path
+    except ValueError:
+        return ""
+
+
+def _bound_file_id(model_id: str, ref: Any) -> str:
+    path = _resource_path(ref.get("@id")) if isinstance(ref, dict) else ""
+    fid = path.removeprefix(f"/models/{model_id}/model_files/")
+    return fid if fid != path and _ID.fullmatch(fid) else ""
+
+
+def _model_parts(model_id: str, model: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Manyfold emits all non-special file summaries in one required array."""
+    entries = model.get("hasPart")
+    if _resource_path(model.get("@id")) != f"/models/{model_id}" or not isinstance(entries, list):
+        raise ToolError("Manyfold's model identity or complete file list (hasPart) is unavailable")
+    parts = {}
+    for entry in entries:
+        fid = _bound_file_id(model_id, entry)
+        if not fid or fid in parts or not isinstance(entry.get("name"), str) or not isinstance(entry.get("encodingFormat"), str):
+            raise ToolError("Manyfold's file list (hasPart) is malformed or ambiguous")
+        parts[fid] = entry
+    return parts
+
+
+async def _exact_file(model_id: str, fid: str) -> tuple[str, dict[str, Any], str]:
+    """Pin a detail to its model/file ID, never following returned links."""
+    try:
+        status, detail = await _read(f"/models/{model_id}/model_files/{fid}", what="file details")
+        if status != 200:
+            return "", {}, f"details unavailable (HTTP {status})"
+        if _bound_file_id(model_id, detail) == fid:
+            url = _resource_path(detail.get("contentUrl"))
+            if url.startswith(f"/models/{model_id}/raw/") and (name := _filename_from(url, model_id)):
+                return name, detail, ""
+    except ToolError:
+        return "", {}, "details could not be read"
+    return "", {}, "no exact model-bound filename in file details"
+
+
+async def _exact_files(model_id: str, ids: list[str]) -> list[tuple[str, str, dict[str, Any], str]]:
+    gate = asyncio.Semaphore(_PARALLEL)
+
+    async def one(fid: str) -> tuple[str, str, dict[str, Any], str]:
+        async with gate:
+            return fid, *await _exact_file(model_id, fid)
+
+    return await asyncio.gather(*(one(fid) for fid in ids))
+
+
+async def _hash_check(model_id: str, check: _Check) -> None:
+    check.state, check.size, check.sha, check.note = await _hash_remote(model_id, check.filename)
+    if check.state == "absent" and check.file_id:
+        check.state, check.note = "unreadable", "a registered file whose bytes returned HTTP 404"
+
+
 async def _revision_checks(model_id: str, model: dict[str, Any], rev: str, wanted: dict[str, str]) -> list[_Check]:
     """The revision's three files: found by name in the model, then each read by its exact name."""
+    checks = [_Check(role, expected=wanted.get(role, "")) for role, _ in _ROLES]
+    try:
+        parts = _model_parts(model_id, model)
+    except ToolError as exc:
+        for check in checks:
+            check.state, check.note = "unconfirmed", str(exc)
+        return checks
     candidates = []
-    for entry in model.get("hasPart") or []:
-        hints = list(_REVISION_HINT.finditer(str(entry.get("name") or ""))) if isinstance(entry, dict) else []
+    for fid, entry in parts.items():
+        hints = list(_REVISION_HINT.finditer(entry["name"]))
         if hints and f"r{hints[-1][1][1:].upper()}-{hints[-1][2].lower()}" == rev:
-            candidates.append(entry)
+            candidates.append(fid)
     one_by_one = f'Check its files one at a time: models_verify(model_id="{model_id}", file=<exact file name>).'
     if len(candidates) > _VERIFY_DETAILS:
         raise ToolError(
             f"model {model_id} has too many files ({len(candidates)}) that look like revision {rev} to tell which "
             f"belong to it, so nothing was checked. {one_by_one}"
         )
-    rows = await _file_details(model_id, candidates)
-    designs: dict[str, dict[str, dict[str, Any]]] = {}
-    for row in rows:
-        match = REVISION.fullmatch(row["filename"])
+    rows = await _exact_files(model_id, candidates)
+    designs: dict[str, dict[str, tuple[str, str]]] = {}
+    unnamed = []
+    for fid, filename, _, problem in rows:
+        if problem:
+            unnamed.append(problem)
+        match = REVISION.fullmatch(filename)
         if match and match["rev"] == rev:
-            designs.setdefault(match["stem"], {})[_PARTS[match["part"]]] = row
+            roles = designs.setdefault(match["stem"], {})
+            role = _PARTS[match["part"]]
+            if role in roles:
+                raise ToolError(f"revision {rev} in model {model_id} has ambiguous duplicate file names. {one_by_one}")
+            roles[role] = filename, fid
     if len(designs) > 1:
         listed = "; ".join(
-            f"{stem}: " + ", ".join(row["filename"] for row in parts.values()) for stem, parts in sorted(designs.items())
+            f"{stem}: " + ", ".join(name for name, _ in parts.values()) for stem, parts in sorted(designs.items())
         )
         raise ToolError(
             f"revision {rev} names files of more than one design in model {model_id} ({listed[:600]}), "
             f"so nothing was checked. {one_by_one}"
         )
-    stem, found = next(iter(designs.items()), ("", {}))
-    unnamed = [row["problem"] for row in rows if not row["filename"]]
-    checks = []
-    for role, part in _ROLES:
-        check = _Check(role, expected=wanted.get(role, ""))
-        row = found.get(role)
+    found = next(iter(designs.values()), {})
+    uncertainty = (
+        f"the names of {len(unnamed)} file(s) like this revision could not be read ({unnamed[0]})"
+        if unnamed else ""
+    )
+    for check in checks:
+        row = found.get(check.label)
         if row:
-            check.filename, check.file_id = row["filename"], row["id"]
-        elif stem:
-            check.filename = f"{stem}.{rev}.{part}"  # read by its exact name: that settles it
-        elif unnamed:
-            check.state = "unconfirmed"
-            check.note = (
-                f"the names of {len(unnamed)} file(s) like this revision could not be read ({unnamed[0]}), "
-                "so it was not checked"
-            )
+            check.filename, check.file_id = row
+            await _hash_check(model_id, check)
+        elif uncertainty:
+            check.state, check.note = "unconfirmed", uncertainty
         else:
             check.state = "absent"
             check.note = f"no file of revision {rev} for it in the model's file list"
-        if check.filename:
-            check.state, check.size, check.sha, check.note = await _hash_remote(model_id, check.filename)
-        checks.append(check)
+    if uncertainty and len(found) == len(_ROLES):
+        checks.append(_Check("revision identity", state="unconfirmed", note=uncertainty))
     return checks
 
 
-async def _file_check(model_id: str, file: str, wanted: str) -> _Check:
+async def _file_check(model_id: str, model: dict[str, Any], file: str, wanted: str) -> _Check:
     check = _Check("file", expected=wanted)
     if _PUBLIC_ID.fullmatch(file):  # Manyfold's file names always have an extension; ids never do
         status, detail = await _read(f"/models/{model_id}/model_files/{file}", what="the file's details")
@@ -1045,12 +1115,28 @@ async def _file_check(model_id: str, file: str, wanted: str) -> _Check:
             raise ToolError(f"no file with id {file!r} in model {model_id}; models_get(model_id) lists its files")
         if status != 200 or not isinstance(detail, dict):
             raise ToolError(f"Manyfold answered the file's details with HTTP {status}, so nothing was checked")
-        check.filename, check.file_id = _filename_from(detail.get("contentUrl"), model_id), file
+        url = _resource_path(detail.get("contentUrl"))
+        if _bound_file_id(model_id, detail) == file and url.startswith(f"/models/{model_id}/raw/"):
+            check.filename, check.file_id = _filename_from(url, model_id), file
         if not check.filename:
             raise ToolError("Manyfold's answer for that file has no usable file name, so nothing was checked")
     else:
         check.filename = file
-    check.state, check.size, check.sha, check.note = await _hash_remote(model_id, check.filename)
+    await _hash_check(model_id, check)
+    if check.state == "absent":
+        try:
+            parts = _model_parts(model_id, model)
+            if len(parts) > _EXACT_DETAILS:
+                raise ToolError("too many file details to check")
+            rows = await _exact_files(model_id, list(parts))
+            matches = [fid for fid, name, _, _ in rows if name == file]
+            if len(matches) == 1:
+                check.file_id = matches[0]
+                check.state, check.note = "unreadable", "a registered file whose bytes returned HTTP 404"
+            elif matches or any(problem for _, _, _, problem in rows):
+                raise ToolError("file listing details were ambiguous or incomplete")
+        except ToolError as exc:
+            check.state, check.note = "unconfirmed", str(exc)
     return check
 
 
@@ -1087,13 +1173,12 @@ def _verdict(what: str, checks: list[_Check], compare_with: str) -> str:
     states = {check.state for check in checks}
     if "MISMATCH" in states:
         lines.append(
-            "Manyfold holds different bytes than expected. Nothing was changed; saving again adds a new revision "
-            "under new names and never replaces these files."
+            "Manyfold holds different bytes than expected. This check did not write anything."
         )
     if "absent" in states:
         lines.append(
             "Manyfold adds uploaded files in background jobs, so an absent file may still be pending: check again "
-            "in a few minutes with the same call (it only reads). Save again only if it is still absent then."
+            "in a few minutes with the same call (it only reads)."
         )
     if states & {"unreadable", "unconfirmed"}:
         lines.append(
@@ -1126,7 +1211,7 @@ async def models_verify(model_id: str, revision: str = "", file: str = "", expec
             'expected={"source": "<sha256>", "mesh": "<sha256>", "preview": "<sha256>"}'
         )
     else:
-        checks = [await _file_check(model_id, file, one)]
+        checks = [await _file_check(model_id, model, file, one)]
         what, compare_with = f"file {checks[0].filename} {shown}", 'expected="<sha256>"'
     for check in checks:
         if check.state == "read" and check.expected:

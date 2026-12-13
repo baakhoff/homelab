@@ -38,6 +38,13 @@ class Faulty(Handler):
     """The fake Manyfold, plus one broken answer per path suffix in fake.faults:
     an HTTP status, or "short" for an answer cut off before its declared length."""
 
+    def json(self, status, data, headers=None):
+        path = urlsplit(self.path).path
+        change = self.server.fake.model_answers.get(path)
+        if self.command == "GET" and status == 200 and change is not None:
+            change(data)
+        return super().json(status, data, headers)
+
     def route(self, method: str) -> None:
         fake: Fake = self.server.fake
         path = urlsplit(self.path).path
@@ -62,6 +69,7 @@ class Faulty(Handler):
 def manyfold(tmp_path, monkeypatch):
     fake = Fake()
     fake.faults = {}
+    fake.model_answers = {}
     server = Server(("127.0.0.1", 0), Faulty)
     server.fake = fake
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -161,7 +169,7 @@ def test_verify_reports_files_that_have_not_arrived_as_absent(manyfold):
     text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
     first = text.splitlines()[0]
     assert first.startswith("NOT VERIFIED") and "2 match" in first and "1 absent" in first
-    assert f"- preview {files[2][0]}: absent: not in the model; expected sha256 {sha(files[2][1])}" in text
+    assert f"- preview: absent: no file of revision {NEWER} for it in the model's file list" in text
     assert "again in a few minutes" in text and "only reads" in text
     assert read_only(manyfold)
 
@@ -202,15 +210,57 @@ def test_a_file_over_the_size_limit_is_not_hashed(manyfold, monkeypatch, tmp_pat
     assert list(tmp_path.iterdir()) == []
 
 
-def test_failed_file_details_do_not_hide_a_file_that_can_be_read_by_its_name(manyfold):
+def test_failed_file_details_do_not_let_a_guessed_name_resolve_a_revision(manyfold):
     files = revision_files()
     mid = manyfold.add_model("Bracket", files=files)
     manyfold.faults = {f"/model_files/{manyfold.file_id(mid, files[2][0])}": 500}
     manyfold.models[mid]["files"].pop(manyfold.file_id(mid, files[0][0]))  # and the source never arrived
     text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
     first = text.splitlines()[0]
-    assert first.startswith("NOT VERIFIED") and "2 match" in first and "1 absent" in first
-    assert f"- preview {files[2][0]}: match" in text and f"- source {files[0][0]}: absent" in text
+    assert first.startswith("NOT VERIFIED") and "1 match" in first and "2 unconfirmed" in first
+    assert f"- mesh {files[1][0]}: match" in text and "- preview: unconfirmed" in text
+    assert "absent" not in text and "Save again only" not in text
+    assert not manyfold.requests("GET", f"/models/{mid}/raw/{files[2][0]}")
+
+
+@pytest.mark.parametrize("broken", [None, {}, [None], [{"name": "Other", "encodingFormat": "image/png"}]])
+def test_missing_or_malformed_revision_listing_cannot_prove_absence(manyfold, broken):
+    mid = manyfold.add_model("Bracket")
+    path = f"/models/{mid}"
+    manyfold.model_answers[path] = (
+        (lambda data: data.pop("hasPart")) if broken is None else lambda data: data.update(hasPart=broken)
+    )
+    text = run(lambda: models.models_verify(mid, revision=NEWER))
+    assert text.startswith("NOT VERIFIED") and "3 unconfirmed" in text
+    assert "absent" not in text and "Save again only" not in text
+    assert read_only(manyfold) and len(manyfold.log) == 1
+
+
+def test_matching_revision_files_do_not_prove_uniqueness_with_an_unresolved_candidate(manyfold):
+    files = revision_files()
+    competing = revision_files("competing", parts=("png",))[0]
+    mid = manyfold.add_model("Bracket", files=[*files, competing])
+    manyfold.faults = {f"/model_files/{manyfold.file_id(mid, competing[0])}": 403}
+    text = run(lambda: models.models_verify(mid, revision=NEWER, expected=hashes(files)))
+    assert text.startswith("NOT VERIFIED") and "3 match" in text and "revision identity: unconfirmed" in text
+    assert "absent" not in text and "Save again only" not in text
+    assert read_only(manyfold) and len(manyfold.requests("GET", f"/models/{mid}/raw/")) == 3
+
+
+def test_listed_file_with_raw_404_is_unreadable_for_each_verify_selector(manyfold):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    name, data = files[2]
+    manyfold.faults = {f"/raw/{name}": 404}
+    for selector in (
+        {"revision": NEWER, "expected": hashes(files)},
+        {"file": manyfold.file_id(mid, name), "expected": sha(data)},
+        {"file": name, "expected": sha(data)},
+    ):
+        text = run(lambda: models.models_verify(mid, **selector))
+        assert text.startswith("NOT VERIFIED") and f"{name}: unreadable" in text
+        assert "registered" in text and "absent" not in text
+    assert read_only(manyfold)
 
 
 def test_when_no_file_name_can_be_read_the_revision_is_unconfirmed_not_absent(manyfold):
