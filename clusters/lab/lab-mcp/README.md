@@ -72,7 +72,7 @@ added meanwhile, can still be archived with it.
 `files_inspect` gives a workspace file's size and SHA-256 and reads a ZIP or
 3MF member by member, extracting nothing. `models_verify` and
 `models_preview` are below. Their inputs, answers and limits are in
-[`images/lab-mcp/README.md`](../../images/lab-mcp/README.md#021). Once the
+[`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md#021). Once the
 new image runs, restart the agent's gateway so that it lists them (see
 "When something fails").
 

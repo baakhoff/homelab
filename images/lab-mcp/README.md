@@ -88,8 +88,8 @@ at the first `?` or `#` before looking for `..`, so `/..#x` is refused and a
 
 | Tool | Takes | Gives | Writes |
 |---|---|---|---|
-| `metrics_query` | `query` (PromQL, up to 2,048 UTF-8 bytes), `labels` (up to 12 names, or the default set), `time`, or `start`, `end` and `step` together (up to 7 days and 1,000 points a series), `limit` (1 to 100 rows) | one row per series, the labels asked for and the value or values; what was left out is reported | nothing (GET) |
-| `notes_backlinks` | `id` (a document UUID), `limit` (1 to 25), `offset` (0 to 5,000) | the documents the key can see that link to it, and the next `offset` | nothing |
+| `metrics_query` | `query` (PromQL, up to 2,048 UTF-8 bytes), `labels` (up to 12 names, or the default set), `time`, or `start`, `end` and `step` together (up to 7 days and 1,000 points a series), `limit` (1 to 100 rows) | one row per displayed sample, with timestamp, value and selected labels when present; omissions are reported | nothing (GET) |
+| `notes_backlinks` | `id` (a document UUID), `limit` (1 to 25), `offset` (0 to 5,000) | linking documents visible to the key under Outline's default status selection; next `offset` when available | nothing |
 | `notes_archive` | `id`, `confirm`: `false` or exactly `"archive with descendants"` | `false`: what would be archived; the phrase: the archive, read back | the archive, only with the phrase |
 | `files_inspect` | `name` (from `files_list`), `sha256` (optional, the 64 hex digits the file should have), `start`, `limit` (up to 200 members) | size and SHA-256; for a ZIP or 3MF, every member read in full against its recorded size and CRC-32; files up to 1 GiB, one check at a time | nothing; nothing is extracted |
 | `models_verify` | `model_id`, then `revision` or `file` (one of them), `expected` (a sha256, or `{"source", "mesh", "preview"}` sha256s for a revision) | each file as `match`, `MISMATCH`, `no expected sha256`, `absent`, `unreadable` or `unconfirmed`; `VERIFIED` only when all match | nothing |
