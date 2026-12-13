@@ -140,3 +140,194 @@ def test_untrusted_title_and_link_cannot_expand_page_or_inject_rows(outline):
     assert len(text) < 10_000
     assert "truncated" in text and "link unavailable" in text
     assert "//invalid" not in text and "offset=5025" not in text and "offset cap" in text
+
+
+CONFIRM = "archive with descendants"
+ARCHIVED_AT = "2026-01-02T03:04:05.123Z"
+INFO = ("/api/documents.info", {"id": TARGET})
+CHILDREN = ("/api/documents.list", {"parentDocumentId": TARGET, "limit": 1, "offset": 0,
+                                     "statusFilter": ["published", "draft", "archived"]})
+ARCHIVE = ("/api/documents.archive", {"id": TARGET})
+
+
+def document(id=TARGET, archived_at=None, **fields):
+    return {"data": {"id": id, "title": 'Device\n"details"', "archivedAt": archived_at,
+                     "deletedAt": None, "text": "not for display", **fields}}
+
+
+def test_default_archive_is_preview_of_exact_title_and_id_only(outline):
+    run, seen = outline
+    text = run("notes_archive", [document()], id=TARGET)
+    assert seen == [INFO]
+    assert TARGET in text and r'"Device\n\"details\""' in text
+    assert "Dry run" in text and CONFIRM in text and "subtree" in text
+    assert "hidden" in text and "Restore" in text and "not for display" not in text
+
+
+@pytest.mark.parametrize("confirm", [True, 1, 0, None, [], "", "true", "TRUE", "false", "yes",
+                                      CONFIRM + " ", CONFIRM.upper()])
+def test_malformed_archive_confirmation_never_sends_a_request(outline, confirm):
+    run, seen = outline
+    with pytest.raises(core.ToolError, match="confirm"):
+        run("notes_archive", [], id=TARGET, confirm=confirm)
+    assert seen == []
+
+
+@pytest.mark.parametrize("id", ["", [TARGET], TARGET + "\n", "https://invalid/doc/slug", f"{TARGET},{OTHER}"])
+def test_archive_rejects_anything_but_a_single_document_uuid(outline, id):
+    run, seen = outline
+    with pytest.raises(core.ToolError, match="canonical.*UUID"):
+        run("notes_archive", [], id=id, confirm=CONFIRM)
+    assert seen == []
+
+
+@pytest.mark.parametrize("reply", [
+    httpx.Response(404, text="not for display"), document(id=OTHER), {"data": None},
+    {"data": {"id": TARGET, "title": "Missing archive state"}},
+    document(archived_at=True), document(archived_at="not a timestamp"),
+    document(title="x" * 2000), document(deletedAt=ARCHIVED_AT),
+    httpx.Response(200, content=(f'{{"data":{{"id":"{OTHER}","id":"{TARGET}",'
+                                '"title":"duplicate id","archivedAt":null}}').encode()),
+])
+def test_archive_fails_closed_when_target_is_not_verifiable(outline, reply):
+    run, seen = outline
+    with pytest.raises(core.ToolError, match="nothing was written") as caught:
+        run("notes_archive", [reply], id=TARGET, confirm=CONFIRM)
+    assert seen == [INFO] and "not for display" not in str(caught.value)
+
+
+def test_already_archived_note_is_not_written_again(outline):
+    run, seen = outline
+    text = run("notes_archive", [document(archived_at=ARCHIVED_AT)], id=TARGET, confirm=CONFIRM)
+    assert "Already archived" in text and TARGET in text and "Restore" in text
+    assert seen == [INFO]
+
+
+def test_archive_refuses_when_visible_child_exists(outline):
+    run, seen = outline
+    with pytest.raises(core.ToolError, match="visible child"):
+        run("notes_archive", [document(), list_page([backlink()], 1, 0, 1)], id=TARGET, confirm=CONFIRM)
+    assert seen == [INFO, CHILDREN]
+
+
+@pytest.mark.parametrize("children", [
+    {"data": []}, {"data": {}}, list_page([], 1, 0, 2), list_page([], 1, 1, 0),
+    list_page([], True, 0, 0), list_page([], 1, 0, "0"),
+    httpx.Response(206, json=list_page([], 1, 0, 0)), httpx.ReadTimeout,
+])
+def test_archive_refuses_unverifiable_children_check(outline, children):
+    run, seen = outline
+    with pytest.raises(core.ToolError, match="could not verify.*children"):
+        run("notes_archive", [document(), children], id=TARGET, confirm=CONFIRM)
+    assert seen == [INFO, CHILDREN]
+
+
+def test_confirmed_archive_writes_once_then_reads_back_exact_target(outline):
+    run, seen = outline
+    archived = document(archived_at=ARCHIVED_AT)
+    text = run("notes_archive", [document(), list_page([], 1, 0, 0), archived, archived], id=TARGET, confirm=CONFIRM)
+    assert seen == [INFO, CHILDREN, ARCHIVE, INFO]
+    assert f"[id {TARGET}]" in text and "Verified archived" in text
+    assert "Restore" in text and "hidden" in text and "not for display" not in text
+
+
+@pytest.mark.parametrize("ack,readback,detail", [
+    (document(archived_at=ARCHIVED_AT), document(), "not archived"),
+    (document(archived_at=ARCHIVED_AT), document(id=OTHER, archived_at=ARCHIVED_AT), "could not verify"),
+    (document(archived_at=ARCHIVED_AT), httpx.ReadTimeout, "could not verify"),
+    (document(archived_at=ARCHIVED_AT), document(archived_at="2026-01-02T03:04:06.000Z"), "different archive time"),
+    (document(id=OTHER, archived_at=ARCHIVED_AT), document(archived_at=ARCHIVED_AT), "is archived"),
+    (document(), document(archived_at=ARCHIVED_AT), "is archived"),
+    (httpx.Response(502, text="not for display"), document(), "not archived"),
+    (httpx.ReadTimeout, document(archived_at=ARCHIVED_AT), "is archived"),
+])
+def test_uncertain_archive_reports_outcome_and_never_retries_post(outline, ack, readback, detail):
+    run, seen = outline
+    with pytest.raises(core.ToolError, match=f"outcome unconfirmed.*{detail}") as caught:
+        run("notes_archive", [document(), list_page([], 1, 0, 0), ack, readback], id=TARGET, confirm=CONFIRM)
+    assert seen == [INFO, CHILDREN, ARCHIVE, INFO]
+    assert "do not retry" in str(caught.value) and "not for display" not in str(caught.value)
+
+
+def test_archive_suppresses_a_concurrent_duplicate_for_the_same_id(outline):
+    from lab_mcp.wiki import notes_archive
+
+    _, seen = outline
+
+    async def scenario():
+        archive_started = asyncio.Event()
+        allow_archive_response = asyncio.Event()
+        archived = document(archived_at=ARCHIVED_AT)
+
+        async def handle(request):
+            call = (request.url.path, json.loads(request.content))
+            seen.append(call)
+            if call == INFO:
+                answer = archived if allow_archive_response.is_set() else document()
+            elif call == CHILDREN:
+                answer = list_page([], 1, 0, 0)
+            elif call == ARCHIVE:
+                assert not archive_started.is_set(), "a duplicate POST reached Outline"
+                archive_started.set()
+                await allow_archive_response.wait()
+                answer = archived
+            else:
+                pytest.fail(f"unexpected request {call}")
+            return httpx.Response(200, json=answer)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            core.set_client(client)
+            try:
+                first = asyncio.create_task(notes_archive(TARGET, CONFIRM))
+                try:
+                    async with asyncio.timeout(2):
+                        await archive_started.wait()
+                    with pytest.raises(core.ToolError, match="already in progress"):
+                        await notes_archive(TARGET, CONFIRM)
+                finally:
+                    allow_archive_response.set()
+                    assert "Verified archived" in await first
+                assert "Already archived" in await notes_archive(TARGET, CONFIRM)
+            finally:
+                core.set_client(None)
+
+    asyncio.run(scenario())
+    assert seen == [INFO, CHILDREN, ARCHIVE, INFO, INFO]
+
+
+def test_archive_confirmation_schema_and_validation_survive_mcp_registration(outline):
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError as MCPToolError
+    from mcp.types import CallToolResult, TextContent
+
+    from lab_mcp.app import _logged
+    from lab_mcp.wiki import notes_archive
+
+    _, seen = outline
+
+    async def scenario():
+        def handle(request):
+            seen.append((request.url.path, json.loads(request.content)))
+            return httpx.Response(200, json=document())
+
+        server = MCPServer("wiki-fixture")
+        server.tool(structured_output=False)(_logged(notes_archive))
+        [tool] = await server.list_tools()
+        schema = tool.input_schema["properties"]["confirm"]
+        assert schema["default"] is False and schema["enum"] == [False, CONFIRM]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            core.set_client(client)
+            try:
+                for value in (0, 0.0, True, "true", "false", 1, CONFIRM + " "):
+                    with pytest.raises(MCPToolError, match="confirm"):
+                        await server.call_tool("notes_archive", {"id": TARGET, "confirm": value})
+                assert seen == []
+                answer = await server.call_tool("notes_archive", {"id": TARGET})
+                assert isinstance(answer, CallToolResult)
+                [payload] = answer.content
+                assert isinstance(payload, TextContent) and "Dry run" in payload.text
+            finally:
+                core.set_client(None)
+
+    asyncio.run(scenario())
+    assert seen == [INFO]

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Any
+from datetime import datetime
+from typing import Annotated, Any, Literal
+
+from pydantic import BeforeValidator
 
 from . import core, services
 from .core import ToolError
@@ -14,6 +17,12 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-
 _DOC_PATH = re.compile(r"/doc/[A-Za-z0-9_-]+")
 _MAX_OFFSET = 5000
 _BAD_REPLY = "Outline returned an invalid or incomplete response."
+_CONFIRM = "archive with descendants"
+_CONFIRM_ERROR = f'confirm must be false for a dry run or exactly "{_CONFIRM}"'
+_ARCHIVE_WARNING = "Outline archives the whole subtree, including hidden or concurrently added descendants."
+_RESTORE = "To undo, open the document in Outline’s Archived view and choose Restore."
+_ARCHIVED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+_ARCHIVES_IN_FLIGHT: set[str] = set()
 
 
 def _is_uuid(value: Any) -> bool:
@@ -131,3 +140,105 @@ async def notes_backlinks(id: str, limit: int = 10, offset: int = 0) -> str:
         else:
             lines.append(f"Cannot page beyond the {_MAX_OFFSET} offset cap.")
     return "\n".join(lines)
+
+
+def _validate_confirm(value: Any) -> Any:
+    # A bare Literal[False, ...] can treat JSON numeric zero as false in the SDK.
+    if value is False or (type(value) is str and value == _CONFIRM):
+        return value
+    raise ValueError(_CONFIRM_ERROR)
+
+
+ArchiveConfirmation = Annotated[Literal[False, "archive with descendants"], BeforeValidator(_validate_confirm)]
+
+
+def _archive_metadata(reply: dict[str, Any], id: str) -> tuple[str, datetime | None]:
+    doc = reply.get("data")
+    if (not isinstance(doc, dict) or doc.get("id") != id or not isinstance(doc.get("title"), str)
+            or doc.get("deletedAt") is not None or "archivedAt" not in doc):
+        raise ToolError("Outline did not return the requested document and its archive state")
+    title = doc["title"]
+    if len(title) > 1200 or len(quoted := json.dumps(title)) > 1200:
+        raise ToolError("Outline document title is too long to show exactly")
+    value = doc["archivedAt"]
+    if value is None:
+        return quoted, None
+    if isinstance(value, str) and _ARCHIVED_AT.fullmatch(value):
+        try:
+            return quoted, datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ToolError("Outline returned an invalid archive timestamp")
+
+
+async def _require_no_visible_children(id: str) -> None:
+    message = "could not verify that Outline reports no visible children; nothing was written"
+    try:
+        reply = await _outline("/documents.list", {
+            "parentDocumentId": id, "limit": 1, "offset": 0,
+            "statusFilter": ["published", "draft", "archived"],
+        })
+    except ToolError:
+        raise ToolError(message) from None
+    rows = reply["data"]
+    if (isinstance(rows, list) and len(rows) == 1
+            and isinstance(rows[0], dict) and _is_uuid(rows[0].get("id"))):
+        raise ToolError("Outline reports a visible child; archive refused and nothing was written")
+    if rows != [] or _total(reply, 1, 0, 0) != 0:
+        raise ToolError(message)
+
+
+async def notes_archive(id: str, confirm: ArchiveConfirmation = False) -> str:
+    """Preview one UUID, or archive it with confirm="archive with descendants".
+
+    Visible children block the write; hidden or concurrently added descendants can still
+    be archived by Outline. To undo, use Restore in Outline’s Archived view.
+    """
+    _require_id(id)
+    try:
+        _validate_confirm(confirm)
+    except ValueError:
+        raise ToolError(_CONFIRM_ERROR) from None
+    if confirm is False:
+        return await _archive(id, confirmed=False)
+    # No await between checking and reserving the ID in this server process.
+    if id in _ARCHIVES_IN_FLIGHT:
+        raise ToolError(f"Archive already in progress for [id {id}]; no second request was sent.")
+    _ARCHIVES_IN_FLIGHT.add(id)
+    try:
+        return await _archive(id, confirmed=True)
+    finally:
+        _ARCHIVES_IN_FLIGHT.remove(id)
+
+
+async def _archive(id: str, *, confirmed: bool) -> str:
+    body = {"id": id}
+    try:
+        title, before = _archive_metadata(await _outline("/documents.info", body), id)
+    except ToolError as exc:
+        raise ToolError(f"Could not verify the archive target; nothing was written. {exc}") from None
+
+    if before is not None:
+        return f"Already archived: {title} [id {id}]. Nothing was written. {_RESTORE}"
+    if not confirmed:
+        return (f"Dry run: would target {title} [id {id}]. Nothing was written. {_ARCHIVE_WARNING} "
+                f'To attempt the archive, use confirm="{_CONFIRM}" with this id. {_RESTORE}')
+
+    await _require_no_visible_children(id)
+    try:
+        _, acknowledged = _archive_metadata(await _outline("/documents.archive", body), id)
+    except ToolError:
+        acknowledged = None
+
+    uncertain = f"Archive outcome unconfirmed for [id {id}]; do not retry blindly."
+    try:
+        current_title, archived = _archive_metadata(await _outline("/documents.info", body), id)
+    except ToolError:
+        raise ToolError(f"{uncertain} Outline readback could not verify the target; check Outline directly.") from None
+    if archived is None:
+        raise ToolError(f"{uncertain} The target was not archived at readback; check Outline directly.")
+    if acknowledged is None:
+        raise ToolError(f"{uncertain} The target is archived at readback, but this request was not acknowledged. {_RESTORE}")
+    if acknowledged != archived:
+        raise ToolError(f"{uncertain} Readback showed a different archive time. {_RESTORE}")
+    return f"Verified archived: {current_title} [id {id}]. {_ARCHIVE_WARNING} {_RESTORE}"
