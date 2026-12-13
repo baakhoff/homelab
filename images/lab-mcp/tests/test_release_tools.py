@@ -4,13 +4,14 @@ app.build_app() - the token door, the log wrapper and the MCP server the
 cluster runs - is served by uvicorn on 127.0.0.1, on a port the system picks,
 and two independent clients talk to it: the MCP SDK's own client and the
 plain JSON-RPC client written here. The tools reach small fakes of Prometheus
-and Outline written here and the fake Manyfold of test_models.py, all on
+and Outline written here and the fake Manyfold of test_model_extras.py, all on
 loopback, and work in a temporary workspace. All data is made up.
 
 Run from images/lab-mcp:  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider tests/test_release_tools.py
 """
 
 import asyncio
+import base64
 import hashlib
 import inspect
 import io
@@ -33,7 +34,7 @@ import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from PIL import Image
-from test_models import manyfold  # noqa: F401  (manyfold is a fixture: the fake Manyfold on loopback)
+from test_model_extras import manyfold  # noqa: F401  (loopback Manyfold with cover selection and replacement)
 
 from lab_mcp import app, core, inspection, metrics, models, tools, wiki
 
@@ -62,6 +63,8 @@ def png(size=(4, 3), color=(30, 90, 200)) -> bytes:
 
 SHOT = png()
 SHOT_NAME = f"preview-{sha(SHOT)[:16]}.png"
+REPLACEMENT = png(color=(90, 30, 200))
+REVISION_PNG = "bracket-qx9.r20261210T090000Z-0a0b0c0d.png"
 STL = b"solid bracket_qx9\nendsolid bracket_qx9\n"
 
 
@@ -322,7 +325,9 @@ def test_both_clients_list_every_tool_once_with_the_six_real_contracts(lab, plai
     for name, key in (("metrics_query", "limit"), ("notes_backlinks", "limit"), ("notes_backlinks", "offset"),
                       ("files_inspect", "start"), ("files_inspect", "limit")):
         assert properties[name][key]["type"] == "integer", (name, key)
-    assert published["models_preview"]["inputSchema"]["required"] == ["model_id", "file"]
+    assert published["models_preview"]["inputSchema"]["required"] == ["model_id"]
+    file = properties["models_preview"]["file"]
+    assert file["anyOf"] == [{"type": "string"}, {"type": "null"}] and file["default"] is None
 
 
 # --- each tool, called the way an agent calls it -----------------------------------
@@ -420,31 +425,97 @@ def test_the_writing_tools_write_only_when_confirmed_and_allowed(lab, plain, man
     assert failed and "confirm" in text, text
     assert [path for _, path, _, _ in outline.seen] == ["/api/documents.info"]
 
-    # models_preview: off unless the server allows saving, and then never over another file or twice.
-    mid = manyfold.add_model("Bracket QX9", files=[("bracket-qx9.stl", STL)])
+    # models_preview: no file means inspect; only an allowed write can attach or replace a cover.
+    originals = {"bracket-qx9.stl": STL, REVISION_PNG: png(color=(30, 200, 90))}
+    mid = manyfold.add_model("Bracket QX9", files=originals.items())
+    path = f"/models/{mid}"
+    raw = f"{path}/raw/{SHOT_NAME}"
+    files = manyfold.models[mid]["files"]
+    before = {fid: record.copy() for fid, record in files.items()}
+
+    def writes():
+        return [e for e in manyfold.log if e["method"] not in ("GET", "HEAD")]
+
+    def reads_since(index):
+        return [(e["method"], e["path"]) for e in manyfold.log[index:] if e["scopes"] == {"read"}]
+
     (tmp_path / "shot-qx9.png").write_bytes(SHOT)
+    (tmp_path / "replacement-qx9.png").write_bytes(REPLACEMENT)
     failed, text = sdk_call(lab, "models_preview", model_id=mid, file="shot-qx9.png")
     assert failed and "switched off" in text and "Nothing was attached" in text, text
     assert manyfold.log == [] and manyfold.token_requests == []
+    failed, text = plain.call("models_preview", model_id=mid)
+    assert not failed and text.startswith(f"No selected cover on model 'Bracket QX9' [id {mid}]."), text
+    assert "1 attached image file(s)" in text
+    assert reads_since(0) == [("GET", path)] and not writes() and manyfold.token_requests == ["read"]
 
     monkeypatch.setenv("MANYFOLD_SAVE_ENABLED", "true")
+    for blank in ("", " "):
+        size = len(manyfold.log)
+        failed, text = sdk_call(lab, "models_preview", model_id=mid, file=blank)
+        assert failed and "file must be the plain name of a PNG" in text, text
+        assert len(manyfold.log) == size and manyfold.token_requests == ["read"]
+
     failed, text = plain.call("models_preview", model_id=mid, file="shot-qx9.png")
     assert not failed and text.startswith(f"Attached {SHOT_NAME} to model 'Bracket QX9' [id {mid}]: read back"), text
-    writes = [e for e in manyfold.log if e["method"] not in ("GET", "HEAD")]
-    assert manyfold.names(mid) == sorted(["bracket-qx9.stl", SHOT_NAME])
+    assert "; selected cover" in text and sha(SHOT) in text
+    cover = manyfold.file_id(mid, SHOT_NAME)
+    assert manyfold.covers[mid] == cover
+    assert manyfold.names(mid) == sorted([*originals, SHOT_NAME])
+    upload_id, = manyfold.uploads
+    upload_path = f"/upload/{upload_id}"
+    added = writes()
+    assert [(e["method"], e["path"]) for e in added] == [
+        ("POST", "/upload"), ("PATCH", upload_path), ("POST", f"{path}/model_files"), ("PATCH", path)]
+    assert all(e["scopes"] == {"write", "upload"} for e in added)
+    assert added[0]["body"] == b"" and added[0]["headers"]["upload-length"] == str(len(SHOT))
+    assert added[0]["headers"]["upload-metadata"] == "filename " + base64.b64encode(SHOT_NAME.encode()).decode()
+    assert added[1]["body"] == SHOT
+    assert json.loads(added[2]["body"]) == {"files": [{"id": manyfold.url + upload_path, "name": SHOT_NAME}]}
+    assert json.loads(added[3]["body"]) == {"preview_file": {"@id": f"{manyfold.url}{path}/model_files/{cover}"}}
+    assert ("GET", raw) in reads_since(manyfold.log.index(added[2]) + 1)
+    assert ("GET", path) in reads_since(manyfold.log.index(added[3]) + 1)
+
+    with monkeypatch.context() as disabled:
+        disabled.delenv("MANYFOLD_SAVE_ENABLED")
+        size = len(manyfold.log)
+        failed, text = sdk_call(lab, "models_preview", model_id=mid)
+        assert not failed and text.startswith(f"Selected cover on model 'Bracket QX9' [id {mid}]: {SHOT_NAME!r}"), text
+        assert f"[file {cover}, image/png]" in text and sha(SHOT) in text
+        assert f'models_get(model_id="{mid}", file="{cover}")' in text
+        assert ("GET", raw) in reads_since(size) and writes() == added
+        assert manyfold.token_requests == ["read", "write upload"]
+
     failed, text = sdk_call(lab, "models_preview", model_id=mid, file="shot-qx9.png")
     assert not failed and text.startswith("Already attached") and "Nothing was written" in text, text
-    assert [e for e in manyfold.log if e["method"] not in ("GET", "HEAD")] == writes
+    assert writes() == added and manyfold.token_requests == ["read", "write upload"]
     failed, text = plain.call("models_preview", model_id=mid, file="../shot-qx9.png")
     assert failed
+    assert writes() == added
     failed, text = sdk_call(lab, "models_verify", model_id=mid, file=SHOT_NAME, expected=sha(SHOT))
     assert not failed and text.startswith(f"VERIFIED: file {SHOT_NAME} "), text
-    assert manyfold.models[mid]["files"][manyfold.file_id(mid, "bracket-qx9.stl")]["data"] == STL
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["shot-qx9.png"]
 
-    lines = assert_logged_privately(capfd, caplog, MARKERS + [mid, SHOT_NAME, sha(SHOT)], prometheus)
+    failed, text = sdk_call(lab, "models_preview", model_id=mid, file="replacement-qx9.png")
+    assert not failed and text.startswith(f"Replaced {SHOT_NAME} on model 'Bracket QX9' [id {mid}]"), text
+    assert "selected cover read back and matches" in text and sha(REPLACEMENT) in text
+    updated = writes()
+    assert updated[:-1] == added
+    assert updated[-1] == {"method": "PUT", "path": raw, "scopes": {"write", "upload"}, "body": REPLACEMENT}
+    checked = reads_since(manyfold.log.index(updated[-1]) + 1)
+    assert ("GET", raw) in checked and ("GET", path) in checked
+    assert manyfold.token_requests == ["read", "write upload", "write upload"]
+    assert manyfold.covers[mid] == cover and files == {**before, cover: {"filename": SHOT_NAME, "data": REPLACEMENT}}
+
+    failed, text = plain.call("models_verify", model_id=mid, file=cover, expected=sha(REPLACEMENT))
+    assert not failed and text.startswith(f"VERIFIED: file {SHOT_NAME} "), text
+    assert writes() == updated
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["replacement-qx9.png", "shot-qx9.png"]
+
+    markers = MARKERS + [mid, cover, upload_id, SHOT_NAME, sha(SHOT), sha(REPLACEMENT)]
+    lines = assert_logged_privately(capfd, caplog, markers, prometheus)
     assert [(line["tool"], line["ok"]) for line in lines if line["tool"] in NEW] == [
-        ("notes_archive", True), ("models_preview", False), ("models_preview", True), ("models_preview", True),
-        ("models_preview", False), ("models_verify", True)]
+        ("notes_archive", True), ("models_preview", False), ("models_preview", True), ("models_preview", False),
+        ("models_preview", False), ("models_preview", True), ("models_preview", True), ("models_preview", True),
+        ("models_preview", False), ("models_verify", True), ("models_preview", True), ("models_verify", True)]
     disabled, = [line for line in lines if line["tool"] == "models_preview" and not line["ok"]][:1]
     assert disabled["error"] == "ToolError" and disabled.get("run") == {"failure_kind": "disabled"}
