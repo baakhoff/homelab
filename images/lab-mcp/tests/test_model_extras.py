@@ -464,6 +464,8 @@ def bad_files(tmp_path):
     ("bcdfghjklmnp", "sub/real.png", "file must be the plain name"),
     ("bcdfghjklmnp", ".real.png", "file must be the plain name"),
     ("bcdfghjklmnp", "missing.png", "no file named 'missing.png' in the workspace"),
+    ("bcdfghjklmnp", " real.png ", "file must be the plain name"),
+    ("bcdfghjklmnp", "REAL.png", "no file named 'REAL.png' in the workspace"),
     ("bcdfghjklmnp", "notes.txt", "must be a .png"),
     ("bcdfghjklmnp", "photo.png", "is not a PNG"),
     ("bcdfghjklmnp", "broken.png", "not a valid PNG image"),

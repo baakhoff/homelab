@@ -1139,7 +1139,7 @@ async def models_verify(model_id: str, revision: str = "", file: str = "", expec
 
 def _preview_bytes(file: str) -> tuple[str, bytes]:
     """A plain workspace name of a regular PNG file (no link), and its bytes, read once and bounded."""
-    name = str(file or "").strip()
+    name = str(file or "")
     try:
         plain = core.safe_name(name)
     except ToolError:
@@ -1149,9 +1149,11 @@ def _preview_bytes(file: str) -> tuple[str, bytes]:
     if not name.lower().endswith(".png"):
         raise ToolError(f"file must be a .png image from the workspace, not {name!r}")
     try:
+        with os.scandir(core.WORK) as entries:
+            if not any(entry.name == name for entry in entries):
+                raise FileNotFoundError
         handle = os.open(core.WORK / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        core.work_path(name, must_exist=True)  # says which files there are
         raise ToolError(f"no file named {name!r} in the workspace")
     except OSError:
         raise ToolError(f"{name!r} is not a regular file in the workspace (a link or something else)")
