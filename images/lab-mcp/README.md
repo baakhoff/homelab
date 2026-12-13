@@ -74,8 +74,8 @@ flagged fallback text is returned as it is, without tables.
 ## Adding a service
 
 1. An entry in `SERVICES` in `lab_mcp/services.py`.
-2. A guide, `lab_mcp/guides/<name>.md`. Check it against the running
-   service, or its versioned API description if it is not reachable yet.
+2. A guide, `lab_mcp/guides/<name>.md`. Keep it to what was checked against
+   the running service.
 3. Its key in the Secret if it needs one, and an egress rule in
    NetworkPolicy. Add a matching ingress rule if the service's namespace
    restricts ingress (the cluster README has the steps).
