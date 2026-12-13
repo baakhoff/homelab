@@ -944,11 +944,11 @@ def _expected_one(expected: Any) -> str:
 
 async def _hash_remote(model_id: str, filename: str) -> tuple[str, int, str, str]:
     """Stream one file of the model through sha256, keeping nothing: (state, size, sha256, note)."""
-    headers = {**await services._manyfold_headers(), "Accept": "*/*"}
     limit = core.MAX_FILE_BYTES
     too_big = f"larger than the {_size(limit)} limit, so it was not read"
     digest, size = hashlib.sha256(), 0
     try:
+        headers = {**await services._manyfold_headers(), "Accept": "*/*"}
         async with core.client().stream(
             "GET", _origin() + _raw_path(model_id, filename), headers=headers,
             timeout=httpx.Timeout(120, connect=10), follow_redirects=False,
@@ -974,6 +974,8 @@ async def _hash_remote(model_id: str, filename: str) -> tuple[str, int, str, str
         return "unreadable", 0, "", f"the answer was cut off ({type(exc).__name__})"
     except httpx.HTTPError as exc:
         return "unreadable", 0, "", f"reading it failed ({type(exc).__name__})"
+    except ToolError:
+        return "unreadable", 0, "", "read authorization was unavailable"
     return "read", size, digest.hexdigest(), ""
 
 
@@ -1285,17 +1287,62 @@ async def models_preview(model_id: str, file: str) -> str:
             "attaching files to Manyfold is switched off on this server: it needs MANYFOLD_SAVE_ENABLED=true and an "
             f"API app allowed read, write and upload; see {SETUP}. Nothing was attached."
         )
-    try:
-        return await _attach_preview(model_id, file)
-    except ToolError as exc:
-        text = str(exc)
-        if text.startswith(("NOT ATTACHED", "PENDING", "UNKNOWN")) or "Nothing was" in text or "nothing was" in text:
-            raise
-        raise ToolError(f"{text.rstrip('.')}. Nothing was attached.") from None
+    return await _attach_preview(model_id, file)
 
 
 @heavy_call
 async def _attach_preview(model_id: str, file: str) -> str:
+    try:
+        model_id, part, facts, shown, early = await _preview_preflight(model_id, file)
+        if early:
+            return early
+        try:
+            token, _ = await services.manyfold_token(SAVE_SCOPE)
+        except ToolError:
+            raise ToolError(f"could not authorize a preview write; see {SETUP}") from None
+        try:
+            upload = await _upload(token, part)
+        except (_Refused, ValueError):
+            raise ToolError(f"could not complete the temporary preview upload; see {SETUP}") from None
+    except ToolError as exc:
+        raise ToolError(f"{str(exc).rstrip('.')}. Nothing was attached.") from None
+
+    headers = _write_headers(token, Accept=API, **{"Content-Type": API})
+    body_json = {"files": [{"id": upload, "name": part.filename}]}
+    status, answer, context = await _preview_write("POST", f"/models/{model_id}/model_files", headers, body_json, 201)
+    if status in (401, 403):  # OAuth rejection before Manyfold's import; 406 can follow import
+        raise ToolError(f"NOT ATTACHED: Manyfold refused the write (HTTP {status}). Nothing was added; see {SETUP}.")
+    part.file_id = _bound_file_id(model_id, {"@id": answer.get("location")})  # optional, never a proof
+    state, size, found, note = await _hash_remote(model_id, part.filename)
+    if state == "read" and found == part.sha:
+        where = f"  [file {part.file_id}]" if part.file_id else ""
+        return f"Attached {part.filename} to {shown}: read back and matches, {facts}{where}{context}"
+    if state == "read":
+        note = f"MISMATCH: read back {_size(size)}, sha256 {found}"
+    elif state == "absent":
+        note = "the bytes were not available at readback (HTTP 404)"
+    raise _preview_unknown(model_id, part, shown, note + context, pending=status == 202 and state == "absent")
+
+
+async def _preview_write(
+    method: str, path: str, headers: dict[str, str], body: dict[str, Any], success: int,
+) -> tuple[int, httpx.Headers, str]:
+    try:
+        status, answer, _ = await _request(method, path, headers, content=json.dumps(body).encode(), limit=65536)
+    except _NoAnswer as exc:
+        return 0, httpx.Headers(), f" (Manyfold gave no write response: {exc})"
+    return status, answer, "" if status == success else f" (write answered HTTP {status})"
+
+
+def _preview_unknown(model_id: str, part: _Part, shown: str, reason: str, *, pending: bool = False) -> ToolError:
+    check = f'models_verify(model_id="{model_id}", file={json.dumps(part.filename, ensure_ascii=False)}, expected="{part.sha}")'
+    return ToolError(
+        f"{'PENDING' if pending else 'UNKNOWN'}: preview write attempted for {part.filename!r} in {shown}; {reason}. "
+        f"Check with {check} (read-only). Do not retry the write based on this response."
+    )
+
+
+async def _preview_preflight(model_id: str, file: str) -> tuple[str, _Part, str, str, str]:
     model_id = _check_id(model_id)
     name, data = _preview_bytes(file)
     width, height = await asyncio.to_thread(_png_facts, data)
@@ -1311,7 +1358,9 @@ async def _attach_preview(model_id: str, file: str) -> str:
     shown = f"model {str(model.get('name') or '(no name)')!r} [id {model_id}]"
     state, _, found, note = await _hash_remote(model_id, part.filename)
     if state == "read" and found == part.sha:
-        return f"Already attached: {shown} has {part.filename} with these exact bytes ({facts}). Nothing was written."
+        return model_id, part, facts, shown, (
+            f"Already attached: {shown} has {part.filename} with these exact bytes ({facts}). Nothing was written."
+        )
     if state == "read":
         raise ToolError(
             f"NOT ATTACHED: {shown} already has a different file named {part.filename} (sha256 {found}). "
@@ -1320,64 +1369,7 @@ async def _attach_preview(model_id: str, file: str) -> str:
     if state != "absent":
         raise ToolError(f"NOT ATTACHED: could not check that {part.filename} is free ({note}). Nothing was written.")
 
-    try:
-        token, _ = await services.manyfold_token(SAVE_SCOPE)
-    except ToolError as exc:
-        raise ToolError(f"{exc} Nothing was attached.")
-    try:
-        upload = await _upload(token, part)
-    except _Refused as exc:
-        raise ToolError(
-            f"NOT ATTACHED: {exc}. Nothing was added to Manyfold: an upload is not part of any model until it is "
-            f"attached. The API app's owner needs the contributor role and the app needs the upload scope; see {SETUP}."
-        )
-    headers = _write_headers(token, Accept=API, **{"Content-Type": API})
-    body_json = {"files": [{"id": upload, "name": part.filename}]}
-    try:
-        status, answer, body = await _request(
-            "POST", f"/models/{model_id}/model_files", headers, content=json.dumps(body_json).encode(), limit=65536,
-        )
-        unclear = "" if status == 201 else f"Manyfold answered HTTP {status} when the file was attached"
-    except _NoAnswer as exc:
-        status, answer, body = 0, httpx.Headers(), b""
-        unclear = f"Manyfold gave no answer when the file was attached ({exc})"
-    if 400 <= status < 500:
-        errors = _errors_of(body)
-        raise ToolError(
-            f"NOT ATTACHED: Manyfold refused to add {part.filename} to {shown} (HTTP {status}"
-            f"{': ' + errors if errors else ''}). Nothing was added. The API app's owner needs permission to edit "
-            f"that model and the app needs the write scope; see {SETUP}."
-        )
-    location = urlsplit(answer.get("location", "")).path.rstrip("/")
-    part.file_id = _id_from(location, "/model_files/") if location.startswith(f"/models/{model_id}/model_files/") else ""
-
-    state, size, found, note = await _hash_remote(model_id, part.filename)  # once: a single attach is synchronous
-    check = f'models_verify(model_id="{model_id}", file="{part.filename}", expected="{part.sha}")'
-    if state == "read" and found == part.sha:
-        where = f"  [file {part.file_id}]" if part.file_id else ""
-        lines = [f"Attached {part.filename} to {shown}: read back and matches, {facts}{where}"]
-        if unclear:
-            lines.append(f"{unclear}; reading it back settled it.")
-        lines.append("Nothing else in the model was changed.")
-        return "\n".join(lines)
-    if state == "read":
-        raise ToolError(
-            f"NOT ATTACHED: MISMATCH: Manyfold has different bytes under {part.filename} in {shown} ({size} bytes, "
-            f"sha256 {found}; sent {len(data)} bytes, sha256 {part.sha}). Nothing was deleted; it was not retried."
-        )
-    said = f" {unclear}." if unclear else ""
-    if state == "absent":
-        raise ToolError(
-            f"PENDING: {part.filename} was sent to {shown}, but it was not in the model when read back.{said} "
-            f"Manyfold may still be adding it in a background job. Check in a few minutes with {check} (it only "
-            "reads). Only if it is still absent then, call models_preview again: it attaches nothing when the file "
-            "is already there."
-        )
-    raise ToolError(
-        f"UNKNOWN: {part.filename} was sent to {shown}, but reading it back failed ({note}).{said} Check later with "
-        f"{check} (it only reads) before attaching it again; models_preview attaches nothing when the file is "
-        "already there."
-    )
+    return model_id, part, facts, shown, ""
 
 
 MODEL_TOOLS = [models_search, models_get, models_save]

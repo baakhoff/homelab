@@ -45,6 +45,14 @@ class Faulty(Handler):
             change(data)
         return super().json(status, data, headers)
 
+    def reply(self, status, body=b"", kind="application/vnd.manyfold.v0+json", headers=None):
+        fake = self.server.fake
+        if self.command == "POST" and self.path.endswith("/model_files") and status == 201:
+            status = fake.after_attach_status or status
+            if fake.after_attach_location is not None:
+                headers = {"Location": fake.after_attach_location}
+        return super().reply(status, body, kind, headers)
+
     def route(self, method: str) -> None:
         fake: Fake = self.server.fake
         path = urlsplit(self.path).path
@@ -70,6 +78,8 @@ def manyfold(tmp_path, monkeypatch):
     fake = Fake()
     fake.faults = {}
     fake.model_answers = {}
+    fake.after_attach_status = 0
+    fake.after_attach_location = None
     server = Server(("127.0.0.1", 0), Faulty)
     server.fake = fake
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -563,7 +573,7 @@ def test_an_unclear_attach_is_settled_by_one_read_back(manyfold, saving, tmp_pat
     assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
 
 
-def test_an_attach_that_has_not_landed_is_pending_with_a_read_only_next_step(manyfold, saving, tmp_path):
+def test_no_bytes_after_an_unclear_attach_is_unknown_with_a_read_only_next_step(manyfold, saving, tmp_path):
     mid = manyfold.add_model("Bracket")
     put(tmp_path, "shot.png")
     manyfold.attach_status = 502
@@ -571,9 +581,9 @@ def test_an_attach_that_has_not_landed_is_pending_with_a_read_only_next_step(man
     with pytest.raises(core.ToolError) as caught:
         run(lambda: models.models_preview(mid, "shot.png"))
     message = str(caught.value)
-    assert message.startswith(f"PENDING: {SHOT_NAME} was sent to model 'Bracket' [id {mid}]") and "HTTP 502" in message
+    assert message.startswith("UNKNOWN:") and all(s in message for s in (SHOT_NAME, mid, "HTTP 502"))
     assert f'models_verify(model_id="{mid}", file="{SHOT_NAME}", expected="{sha(SHOT)}")' in message
-    assert "only if" in message.lower() and "attaches nothing" in message
+    assert "call models_preview again" not in message and "not in the model" not in message
     assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
     assert len(manyfold.requests("GET", f"/models/{mid}/raw/{SHOT_NAME}")) == 2  # before and after, no polling
 
@@ -582,9 +592,56 @@ def test_changed_bytes_after_the_attach_are_a_mismatch(manyfold, saving, tmp_pat
     mid = manyfold.add_model("Bracket")
     put(tmp_path, "shot.png")
     manyfold.corrupt = {".png"}
-    with pytest.raises(core.ToolError, match="NOT ATTACHED") as caught:
+    with pytest.raises(core.ToolError, match="UNKNOWN") as caught:
         run(lambda: models.models_preview(mid, "shot.png"))
-    assert "MISMATCH" in str(caught.value) and sha(SHOT) in str(caught.value)
+    assert "MISMATCH" in str(caught.value)
+    assert f'models_verify(model_id="{mid}", file="{SHOT_NAME}", expected="{sha(SHOT)}")' in str(caught.value)
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+
+
+@pytest.mark.parametrize("location", ["http://[", "", "/models/some-other-model/model_files/unrelated"])
+def test_optional_attach_location_cannot_stop_readback(manyfold, saving, tmp_path, location):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    manyfold.after_attach_location = location
+    text = run(lambda: models.models_preview(mid, "shot.png"))
+    assert "read back and matches" in text and sha(SHOT) in text
+    assert "Nothing else" not in text and "unrelated" not in text
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+    assert len(manyfold.requests("GET", f"/models/{mid}/raw/{SHOT_NAME}")) == 2
+
+
+def test_client_error_after_a_successful_attach_is_resolved_by_one_readback(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    manyfold.after_attach_status = 406  # content negotiation happens after the synchronous add
+    text = run(lambda: models.models_preview(mid, "shot.png"))
+    assert "read back and matches" in text and "HTTP 406" in text
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+    assert len(manyfold.requests("GET", f"/models/{mid}/raw/{SHOT_NAME}")) == 2
+
+
+def test_read_auth_failure_after_attach_is_unknown_not_an_invitation_to_retry(manyfold, saving, tmp_path, monkeypatch):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    original = services._manyfold_headers
+    readback_attempts = 0
+
+    async def headers():
+        nonlocal readback_attempts
+        if manyfold.requests("POST", f"/models/{mid}/model_files"):
+            readback_attempts += 1
+            raise core.ToolError("synthetic token refresh failure (do not include details)")
+        return await original()
+
+    monkeypatch.setattr(services, "_manyfold_headers", headers)
+    with pytest.raises(core.ToolError, match="UNKNOWN") as caught:
+        run(lambda: models.models_preview(mid, "shot.png"))
+    message = str(caught.value)
+    assert f'models_verify(model_id="{mid}", file="{SHOT_NAME}", expected="{sha(SHOT)}")' in message
+    assert "Nothing was attached" not in message and "do not include details" not in message
+    assert readback_attempts == 1 and len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+    assert manyfold.names(mid) == [SHOT_NAME]
 
 
 def test_preview_waits_for_nothing_while_another_heavy_call_runs(manyfold, saving, tmp_path):
