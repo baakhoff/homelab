@@ -8,12 +8,15 @@ loopback and in a temporary workspace. All data is made up.
 Run from images/lab-mcp:  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest --with reportlab pytest -q -p no:cacheprovider tests/test_model_extras.py
 """
 
+import io
+import os
 import sys
 import threading
 from http.server import ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 import pytest
+from PIL import Image
 from test_models import (  # noqa: F401  (sculta and saving are fixtures)
     HOSTS, MESH, NEWER, OLD, PNG, REV, SOURCE, Fake, Handler, outputs, run, saving, sculta, sha,
 )
@@ -357,3 +360,201 @@ def test_an_unknown_new_model_says_how_to_check_it_once_found(manyfold, sculta, 
     rev = REV.search(message).group()
     assert message.startswith("UNKNOWN") and "models_search" in message
     assert f'models_verify(model_id=<its id>, revision="{rev}")' in message
+
+
+# --- models_preview -------------------------------------------------------------------
+
+
+def png(size=(4, 3), color=(200, 30, 30), mode="RGB") -> bytes:
+    buffer = io.BytesIO()
+    Image.new(mode, size, color if mode != "1" else 1).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+SHOT = png()
+SHOT_NAME = f"preview-{sha(SHOT)[:16]}.png"
+
+
+def put(tmp_path, name: str, data: bytes = SHOT):
+    (tmp_path / name).write_bytes(data)
+    return name
+
+
+def writes(fake: Fake) -> list[dict]:
+    return [e for e in fake.log if e["method"] in WRITES]
+
+
+def test_preview_attaches_one_png_under_a_content_name_and_reads_it_back(manyfold, saving, tmp_path):
+    files = revision_files()
+    mid = manyfold.add_model("Bracket", files=files)
+    put(tmp_path, "shot.png")
+    text = run(lambda: models.models_preview(mid, "shot.png"))
+    fid = manyfold.file_id(mid, SHOT_NAME)
+    assert text.startswith(f"Attached {SHOT_NAME} to model 'Bracket' [id {mid}]: read back and matches")
+    assert f"{len(SHOT)} bytes, 4x3 px, sha256 {sha(SHOT)}  [file {fid}]" in text
+    assert manyfold.names(mid) == sorted([*(name for name, _ in files), SHOT_NAME])
+    assert manyfold.models[mid]["files"][fid]["data"] == SHOT
+    assert all(manyfold.models[mid]["files"][manyfold.file_id(mid, n)]["data"] == d for n, d in files)
+    assert [(e["method"], e["path"].split("/upload/")[0]) for e in writes(manyfold)] == [
+        ("POST", "/upload"), ("PATCH", ""), ("POST", f"/models/{mid}/model_files"),
+    ]
+    assert manyfold.token_requests.count("write upload") == 1
+    assert all(e["scopes"] == {"read"} for e in manyfold.log if e["method"] in ("GET", "HEAD"))
+    assert len(manyfold.models) == 1 and sorted(p.name for p in tmp_path.iterdir()) == ["shot.png"]
+    assert (tmp_path / "shot.png").read_bytes() == SHOT
+    again = run(lambda: models.models_verify(mid, file=SHOT_NAME, expected=sha(SHOT)))
+    assert again.startswith(f"VERIFIED: file {SHOT_NAME} ")
+
+
+def test_the_same_png_again_attaches_nothing(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket", files=revision_files())
+    put(tmp_path, "shot.png")
+    put(tmp_path, "copy of shot.png")
+    run(lambda: models.models_preview(mid, "shot.png"))
+    before, tokens = len(writes(manyfold)), list(manyfold.token_requests)
+    text = run(lambda: models.models_preview(mid, "copy of shot.png"))
+    assert text.startswith(f"Already attached: model 'Bracket' [id {mid}] has {SHOT_NAME} with these exact bytes")
+    assert "Nothing was written" in text and sha(SHOT) in text
+    assert len(writes(manyfold)) == before and manyfold.token_requests == tokens
+    assert manyfold.names(mid).count(SHOT_NAME) == 1
+
+
+def test_a_taken_name_with_other_bytes_is_never_replaced(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket", files=[(SHOT_NAME, b"\x89PNG\r\n\x1a\nsomething else")])
+    put(tmp_path, "shot.png")
+    with pytest.raises(core.ToolError, match="already has a different file named") as caught:
+        run(lambda: models.models_preview(mid, "shot.png"))
+    assert "Nothing was written" in str(caught.value)
+    assert manyfold.models[mid]["files"][manyfold.file_id(mid, SHOT_NAME)]["data"] == b"\x89PNG\r\n\x1a\nsomething else"
+    assert writes(manyfold) == [] and "write upload" not in manyfold.token_requests
+
+
+def test_preview_is_off_unless_saving_is_enabled(manyfold, tmp_path):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    with pytest.raises(core.ToolError, match="switched off") as caught:
+        run(lambda: models.models_preview(mid, "shot.png"))
+    assert "MANYFOLD_SAVE_ENABLED=true" in str(caught.value) and "Nothing was attached" in str(caught.value)
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_preview_needs_a_model_that_exists_and_writes_nothing_otherwise(manyfold, saving, tmp_path):
+    put(tmp_path, "shot.png")
+    with pytest.raises(core.ToolError, match="no model") as caught:
+        run(lambda: models.models_preview("bcdfghjklmnp", "shot.png"))
+    assert "Nothing was attached" in str(caught.value)
+    assert writes(manyfold) == [] and manyfold.token_requests == ["read"]
+
+
+def bad_files(tmp_path):
+    put(tmp_path, "notes.txt", b"plain text")
+    put(tmp_path, "photo.png", b"\xff\xd8\xff\xe0 synthetic jpeg")
+    put(tmp_path, "broken.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 40)
+    put(tmp_path, "cut.png", SHOT[:-20])
+    put(tmp_path, "wide.png", png((models.MAX_PREVIEW_SIDE + 1, 1), mode="1"))
+    put(tmp_path, "real.png")
+    os.symlink(tmp_path / "real.png", tmp_path / "link.png")
+    (tmp_path / "folder.png").mkdir()
+
+
+@pytest.mark.parametrize("model_id, file, message", [
+    ("../admin", "real.png", "model_id"),
+    ("bcdfghjklmnp", "", "file must be the plain name"),
+    ("bcdfghjklmnp", "../real.png", "file must be the plain name"),
+    ("bcdfghjklmnp", "sub/real.png", "file must be the plain name"),
+    ("bcdfghjklmnp", ".real.png", "file must be the plain name"),
+    ("bcdfghjklmnp", "missing.png", "no file named 'missing.png' in the workspace"),
+    ("bcdfghjklmnp", "notes.txt", "must be a .png"),
+    ("bcdfghjklmnp", "photo.png", "is not a PNG"),
+    ("bcdfghjklmnp", "broken.png", "not a valid PNG image"),
+    ("bcdfghjklmnp", "cut.png", "not a valid PNG image"),
+    ("bcdfghjklmnp", "wide.png", "too large"),
+    ("bcdfghjklmnp", "link.png", "not a regular file"),
+    ("bcdfghjklmnp", "folder.png", "not a regular file"),
+])
+def test_preview_refuses_a_bad_file_before_any_request(manyfold, saving, tmp_path, model_id, file, message):
+    bad_files(tmp_path)
+    with pytest.raises(core.ToolError, match=message) as caught:
+        run(lambda: models.models_preview(model_id, file))
+    assert "Nothing was attached" in str(caught.value) or message == "model_id"
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_preview_bounds_bytes_and_pixels(manyfold, saving, tmp_path, monkeypatch):
+    put(tmp_path, "shot.png")
+    monkeypatch.setattr(models, "MAX_PREVIEW_BYTES", len(SHOT) - 1)
+    with pytest.raises(core.ToolError, match="larger than"):
+        run(lambda: models.models_preview("bcdfghjklmnp", "shot.png"))
+    monkeypatch.setattr(models, "MAX_PREVIEW_BYTES", len(SHOT))
+    monkeypatch.setattr(models, "MAX_PREVIEW_PIXELS", 11)
+    with pytest.raises(core.ToolError, match="too large"):
+        run(lambda: models.models_preview("bcdfghjklmnp", "shot.png"))
+    assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_a_refused_attach_adds_nothing_and_is_not_retried(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    manyfold.attach_status = 403
+    with pytest.raises(core.ToolError, match="NOT ATTACHED") as caught:
+        run(lambda: models.models_preview(mid, "shot.png"))
+    assert "HTTP 403" in str(caught.value) and "Nothing was added" in str(caught.value)
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1 and manyfold.names(mid) == []
+
+
+def test_an_unclear_attach_is_settled_by_one_read_back(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    manyfold.attach_status = 500  # Manyfold still runs the job
+    text = run(lambda: models.models_preview(mid, "shot.png"))
+    assert text.startswith(f"Attached {SHOT_NAME} ") and "HTTP 500" in text
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+
+
+def test_an_attach_that_has_not_landed_is_pending_with_a_read_only_next_step(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    manyfold.attach_status = 502
+    manyfold.never = {".png"}
+    with pytest.raises(core.ToolError) as caught:
+        run(lambda: models.models_preview(mid, "shot.png"))
+    message = str(caught.value)
+    assert message.startswith(f"PENDING: {SHOT_NAME} was sent to model 'Bracket' [id {mid}]") and "HTTP 502" in message
+    assert f'models_verify(model_id="{mid}", file="{SHOT_NAME}", expected="{sha(SHOT)}")' in message
+    assert "only if" in message.lower() and "attaches nothing" in message
+    assert len(manyfold.requests("POST", f"/models/{mid}/model_files")) == 1
+    assert len(manyfold.requests("GET", f"/models/{mid}/raw/{SHOT_NAME}")) == 2  # before and after, no polling
+
+
+def test_changed_bytes_after_the_attach_are_a_mismatch(manyfold, saving, tmp_path):
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    manyfold.corrupt = {".png"}
+    with pytest.raises(core.ToolError, match="NOT ATTACHED") as caught:
+        run(lambda: models.models_preview(mid, "shot.png"))
+    assert "MISMATCH" in str(caught.value) and sha(SHOT) in str(caught.value)
+
+
+def test_preview_waits_for_nothing_while_another_heavy_call_runs(manyfold, saving, tmp_path):
+    from lab_mcp import sculta as real
+
+    mid = manyfold.add_model("Bracket")
+    put(tmp_path, "shot.png")
+    assert real._HEAVY.acquire(blocking=False)
+    try:
+        with pytest.raises(core.ToolError, match="busy"):
+            run(lambda: models.models_preview(mid, "shot.png"))
+    finally:
+        real._HEAVY.release()
+    assert manyfold.log == []
+
+
+def test_models_preview_is_exported_for_registration_but_the_three_tools_stay_as_they_are():
+    import asyncio
+    import inspect
+
+    assert asyncio.iscoroutinefunction(models.models_preview)
+    assert list(inspect.signature(models.models_preview).parameters) == ["model_id", "file"]
+    doc = inspect.getdoc(models.models_preview)
+    assert len(doc) < 1200 and "MANYFOLD_SAVE_ENABLED=true" in doc
+    assert [fn.__name__ for fn in models.MODEL_TOOLS] == ["models_search", "models_get", "models_save"]

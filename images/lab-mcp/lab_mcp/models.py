@@ -14,10 +14,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import re
 import secrets
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -26,6 +28,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
+from PIL import Image
 
 from . import core, services
 from .core import ToolError
@@ -43,6 +46,9 @@ SAVE_WAIT_SECONDS = 120.0  # how long models_save waits for Manyfold's import jo
 SAVE_POLL_SECONDS = 2.0
 UPLOAD_CHUNK = 16 << 20
 SAVE_SCOPE = "write upload"  # the save path's own token; never cached, never used for reads
+MAX_PREVIEW_BYTES = 16 << 20  # a PNG models_preview attaches
+MAX_PREVIEW_SIDE = 4096  # pixels, each side
+MAX_PREVIEW_PIXELS = 4096 * 4096
 
 # Manyfold's public ids (PublicIDable): 12 characters from this alphabet.
 _PUBLIC_ID = re.compile(r"[bcdfghjklmnpqrstvwxz0-9]{12}")
@@ -1126,6 +1132,165 @@ async def models_verify(model_id: str, revision: str = "", file: str = "", expec
         if check.state == "read" and check.expected:
             check.state = "match" if check.sha == check.expected else "MISMATCH"
     return _verdict(what, checks, compare_with)
+
+
+# --- attaching one preview image to an existing model ---------------------------------
+
+
+def _preview_bytes(file: str) -> tuple[str, bytes]:
+    """A plain workspace name of a regular PNG file (no link), and its bytes, read once and bounded."""
+    name = str(file or "").strip()
+    try:
+        plain = core.safe_name(name)
+    except ToolError:
+        plain = ""
+    if not name or plain != name:
+        raise ToolError(f"file must be the plain name of a PNG in the workspace, without folders, not {name[:120]!r}")
+    if not name.lower().endswith(".png"):
+        raise ToolError(f"file must be a .png image from the workspace, not {name!r}")
+    try:
+        handle = os.open(core.WORK / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        core.work_path(name, must_exist=True)  # says which files there are
+        raise ToolError(f"no file named {name!r} in the workspace")
+    except OSError:
+        raise ToolError(f"{name!r} is not a regular file in the workspace (a link or something else)")
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise ToolError(f"{name!r} is not a regular file in the workspace (a link or something else)")
+        data = bytearray()
+        while len(data) <= MAX_PREVIEW_BYTES:
+            chunk = os.read(handle, min(1 << 20, MAX_PREVIEW_BYTES + 1 - len(data)))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(handle)
+    if len(data) > MAX_PREVIEW_BYTES:
+        raise ToolError(f"{name!r} is larger than the {_size(MAX_PREVIEW_BYTES)} limit for a preview")
+    if not data.startswith(_PNG_START):
+        raise ToolError(f"{name!r} is not a PNG file")
+    return name, bytes(data)
+
+
+def _png_facts(data: bytes) -> tuple[int, int]:
+    """Width and height of a complete, decodable PNG within the pixel limits."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != "PNG":
+                raise ValueError(image.format)
+            width, height = image.size
+            if width < 1 or height < 1 or max(width, height) > MAX_PREVIEW_SIDE or width * height > MAX_PREVIEW_PIXELS:
+                return width, height
+            image.verify()
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()  # decodes every pixel: a cut-off or corrupt image fails here
+    except Exception as exc:
+        raise ToolError(f"not a valid PNG image ({type(exc).__name__})")
+    return width, height
+
+
+async def models_preview(model_id: str, file: str) -> str:
+    """Attach one PNG from the workspace to an existing 3D model (Manyfold) as an extra image, e.g. a preview for an older model. The file gets a name made from its content (preview-<hash>.png), is read back and compared before it counts as attached, and is never put over another file; attaching the same image again adds nothing. It adds no model, revision or geometry and changes no other file. Off unless the server has MANYFOLD_SAVE_ENABLED=true."""
+    if not _save_enabled():
+        _note(failure_kind="disabled")
+        raise ToolError(
+            "attaching files to Manyfold is switched off on this server: it needs MANYFOLD_SAVE_ENABLED=true and an "
+            f"API app allowed read, write and upload; see {SETUP}. Nothing was attached."
+        )
+    try:
+        return await _attach_preview(model_id, file)
+    except ToolError as exc:
+        text = str(exc)
+        if text.startswith(("NOT ATTACHED", "PENDING", "UNKNOWN")) or "Nothing was" in text or "nothing was" in text:
+            raise
+        raise ToolError(f"{text.rstrip('.')}. Nothing was attached.") from None
+
+
+@heavy_call
+async def _attach_preview(model_id: str, file: str) -> str:
+    model_id = _check_id(model_id)
+    name, data = _preview_bytes(file)
+    width, height = await asyncio.to_thread(_png_facts, data)
+    if width < 1 or height < 1 or max(width, height) > MAX_PREVIEW_SIDE or width * height > MAX_PREVIEW_PIXELS:
+        raise ToolError(
+            f"{name!r} is {width}x{height} px, too large for a preview: at most {MAX_PREVIEW_SIDE} px a side and "
+            f"{MAX_PREVIEW_PIXELS} px in all"
+        )
+    part = _Part("preview", f"preview-{hashlib.sha256(data).hexdigest()[:16]}.png", data)
+    facts = f"{_size(len(data))}, {width}x{height} px, sha256 {part.sha}"
+    await services._manyfold_headers()  # reading back must work before anything is written
+    model = await _existing_model(model_id)
+    shown = f"model {str(model.get('name') or '(no name)')!r} [id {model_id}]"
+    state, _, found, note = await _hash_remote(model_id, part.filename)
+    if state == "read" and found == part.sha:
+        return f"Already attached: {shown} has {part.filename} with these exact bytes ({facts}). Nothing was written."
+    if state == "read":
+        raise ToolError(
+            f"NOT ATTACHED: {shown} already has a different file named {part.filename} (sha256 {found}). "
+            "Nothing was written: it is never replaced."
+        )
+    if state != "absent":
+        raise ToolError(f"NOT ATTACHED: could not check that {part.filename} is free ({note}). Nothing was written.")
+
+    try:
+        token, _ = await services.manyfold_token(SAVE_SCOPE)
+    except ToolError as exc:
+        raise ToolError(f"{exc} Nothing was attached.")
+    try:
+        upload = await _upload(token, part)
+    except _Refused as exc:
+        raise ToolError(
+            f"NOT ATTACHED: {exc}. Nothing was added to Manyfold: an upload is not part of any model until it is "
+            f"attached. The API app's owner needs the contributor role and the app needs the upload scope; see {SETUP}."
+        )
+    headers = _write_headers(token, Accept=API, **{"Content-Type": API})
+    body_json = {"files": [{"id": upload, "name": part.filename}]}
+    try:
+        status, answer, body = await _request(
+            "POST", f"/models/{model_id}/model_files", headers, content=json.dumps(body_json).encode(), limit=65536,
+        )
+        unclear = "" if status == 201 else f"Manyfold answered HTTP {status} when the file was attached"
+    except _NoAnswer as exc:
+        status, answer, body = 0, httpx.Headers(), b""
+        unclear = f"Manyfold gave no answer when the file was attached ({exc})"
+    if 400 <= status < 500:
+        errors = _errors_of(body)
+        raise ToolError(
+            f"NOT ATTACHED: Manyfold refused to add {part.filename} to {shown} (HTTP {status}"
+            f"{': ' + errors if errors else ''}). Nothing was added. The API app's owner needs permission to edit "
+            f"that model and the app needs the write scope; see {SETUP}."
+        )
+    location = urlsplit(answer.get("location", "")).path.rstrip("/")
+    part.file_id = _id_from(location, "/model_files/") if location.startswith(f"/models/{model_id}/model_files/") else ""
+
+    state, size, found, note = await _hash_remote(model_id, part.filename)  # once: a single attach is synchronous
+    check = f'models_verify(model_id="{model_id}", file="{part.filename}", expected="{part.sha}")'
+    if state == "read" and found == part.sha:
+        where = f"  [file {part.file_id}]" if part.file_id else ""
+        lines = [f"Attached {part.filename} to {shown}: read back and matches, {facts}{where}"]
+        if unclear:
+            lines.append(f"{unclear}; reading it back settled it.")
+        lines.append("Nothing else in the model was changed.")
+        return "\n".join(lines)
+    if state == "read":
+        raise ToolError(
+            f"NOT ATTACHED: MISMATCH: Manyfold has different bytes under {part.filename} in {shown} ({size} bytes, "
+            f"sha256 {found}; sent {len(data)} bytes, sha256 {part.sha}). Nothing was deleted; it was not retried."
+        )
+    said = f" {unclear}." if unclear else ""
+    if state == "absent":
+        raise ToolError(
+            f"PENDING: {part.filename} was sent to {shown}, but it was not in the model when read back.{said} "
+            f"Manyfold may still be adding it in a background job. Check in a few minutes with {check} (it only "
+            "reads). Only if it is still absent then, call models_preview again: it attaches nothing when the file "
+            "is already there."
+        )
+    raise ToolError(
+        f"UNKNOWN: {part.filename} was sent to {shown}, but reading it back failed ({note}).{said} Check later with "
+        f"{check} (it only reads) before attaching it again; models_preview attaches nothing when the file is "
+        "already there."
+    )
 
 
 MODEL_TOOLS = [models_search, models_get, models_save]
