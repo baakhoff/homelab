@@ -687,9 +687,15 @@ def test_replaces_the_selected_png_in_place_even_when_its_bytes_are_unavailable(
 
 @pytest.mark.parametrize("selected, original", [
     ("mesh.3mf", MESH), ("original.jpg", b"synthetic JPEG"), (f"bracket.{NEWER}.png", png(color=(1, 2, 3))),
+    ("parts/gear.3DS", b"synthetic 3DS"), ("gear.threeds", b"synthetic 3DS"),
+    ("gear.ldr", b"synthetic LDraw"), ("gear.mpd", b"synthetic LDraw"),
 ])
 def test_switches_cover_without_writing_the_selected_original(manyfold, saving, tmp_path, monkeypatch, selected, original):
-    monkeypatch.setitem(TYPES, "jpg", "image/jpeg")
+    for ext, media in {
+        "3ds": "application/x-3ds", "threeds": "application/x-3ds",
+        "ldr": "application/x-ldraw", "mpd": "application/x-ldraw", "jpg": "image/jpeg",
+    }.items():
+        monkeypatch.setitem(TYPES, ext, media)
     other = ("design.sculta.txt", SOURCE.encode())
     mid = manyfold.add_model("Bracket", files=[(selected, original), other])
     fid = manyfold.covers[mid] = manyfold.file_id(mid, selected)
@@ -706,6 +712,30 @@ def test_switches_cover_without_writing_the_selected_original(manyfold, saving, 
     assert [e["method"] for e in writes(manyfold)] == ["POST", "PATCH", "POST", "PATCH"]
     assert "Nothing was written" in run(lambda: models.models_preview(mid, "shot.png"))
     assert len(writes(manyfold)) == 4
+
+
+@pytest.mark.parametrize("selected, media, detail, reason", [
+    ("original.3ds", "application/pdf", None, "not a supported model"),
+    ("original.3ds", "model/stl", None, "not a supported model"),
+    ("original.bin", "application/x-3ds", None, "not a supported model"),
+    ("3ds", "application/x-3ds", None, "not a supported model"),
+    (".3ds", "application/x-3ds", None, "not a supported model"),
+    ("original.gif", "image/gif", None, "not a supported model"),
+    ("original.3ds", "application/x-3ds", "image/png", "exact file name or type is unconfirmed"),
+])
+def test_cover_switch_refuses_unsupported_or_mismatched_metadata(
+    manyfold, saving, tmp_path, monkeypatch, selected, media, detail, reason,
+):
+    monkeypatch.setitem(TYPES, selected.rsplit(".", 1)[-1], media)
+    original = b"original bytes"
+    mid = manyfold.add_model("Bracket", files=[(selected, original)])
+    fid = manyfold.covers[mid] = manyfold.file_id(mid, selected)
+    if detail is not None:
+        manyfold.model_answers[f"/models/{mid}/model_files/{fid}"] = lambda data: data.update(encodingFormat=detail)
+    with pytest.raises(core.ToolError, match=reason):
+        run(lambda: models.models_preview(mid, put(tmp_path, "shot.png")))
+    assert read_only(manyfold) and manyfold.covers[mid] == fid
+    assert manyfold.models[mid]["files"] == {fid: {"filename": selected, "data": original}}
 
 
 @pytest.mark.parametrize("selected, unrelated", [("cover.jpg.png", "cover.jpg"), ("folder/a.png", ".png")])

@@ -1342,6 +1342,23 @@ def _is_png(name: str, mime: str) -> bool:
     return name.lower().endswith(".png") and mime == "image/png"
 
 
+# Manyfold v0.154.1 register_media_types.rb and FileHandlers::Three:
+# these preview-frame model formats use a canonical application/* MIME type.
+_NATIVE_MESH_MIME = {
+    "3ds": "application/x-3ds",
+    "threeds": "application/x-3ds",
+    "ldr": "application/x-ldraw",
+    "mpd": "application/x-ldraw",
+}
+
+
+def _is_switchable_non_png(name: str, media: str) -> bool:
+    stem, _, ext = name.lower().rsplit("/", 1)[-1].rpartition(".")
+    if ext in _NATIVE_MESH_MIME:
+        return bool(stem) and media == _NATIVE_MESH_MIME[ext]
+    return media.startswith("model/") or (media == "image/jpeg" and name.lower().endswith((".jpg", ".jpeg")))
+
+
 async def _cover_name(model_id: str, fid: str, media: str) -> str:
     name, detail, problem = await _exact_file(model_id, fid)
     if problem or detail.get("encodingFormat") != media:
@@ -1431,7 +1448,7 @@ async def _attach_preview(model_id: str, file: str) -> str:
                 replace = not _revision_artifact(cover_name)
                 if not replace and state != "read":
                     raise ToolError("the selected revision PNG is registered but its bytes are unavailable; inspect it in Manyfold")
-            elif not (media.startswith("model/") or (media == "image/jpeg" and cover_name.lower().endswith((".jpg", ".jpeg")))):
+            elif not _is_switchable_non_png(cover_name, media):
                 raise ToolError("the selected cover is not a supported model, JPEG, or PNG; inspect it in Manyfold")
         if replace:
             part.filename = cover_name
