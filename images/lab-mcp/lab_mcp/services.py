@@ -245,7 +245,7 @@ async def call(
         raise ToolError("method must be GET, POST, PUT, PATCH or DELETE")
     if service.read_only and method != "GET":
         raise ToolError(f"{service.name} is read only: GET requests only")
-    if not path.startswith("/") or "://" in path or ".." in path.split("?")[0].split("/"):
+    if not path.startswith("/") or "://" in path or ".." in path.split("?")[0].split("#")[0].split("/"):
         raise ToolError("path must start with / and stay inside the service's API, for example /documents/")
     headers = await _manyfold_headers() if service.name == "models" else service.headers()
     headers.setdefault("Accept", "application/json, */*;q=0.5")

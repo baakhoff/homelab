@@ -1097,6 +1097,27 @@ def test_api_call_and_find():
             run(tools.api_call(*bad))
 
 
+@pytest.mark.parametrize(("service", "path"), [
+    ("tasks", "/..#x"), ("tasks", "/tasks/../..#/admin"), ("tasks", "/tasks/7/..#"), ("alerts", "/..#top"),
+    ("tasks", "/..?a=1#b"),
+])
+def test_api_call_refuses_a_parent_component_before_a_fragment_without_a_request(service, path):
+    # The HTTP client resolves ".." before sending, so "/..#x" would leave the service's API.
+    with pytest.raises(core.ToolError, match="path must start with / and stay inside the service's API"):
+        run(tools.api_call(service, "GET", path))
+    assert SEEN == []
+
+
+@pytest.mark.parametrize(("path", "target"), [
+    ("/tasks/7", "/api/v1/tasks/7"), ("/tasks/7?q=a/../b", "/api/v1/tasks/7?q=a/../b"),
+    ("/tasks/7#/../x", "/api/v1/tasks/7"), ("/tasks/7?q=1#..", "/api/v1/tasks/7?q=1"),
+])
+def test_api_call_checks_only_the_path_for_parent_components(path, target):
+    assert run(tools.api_call("tasks", "GET", path)).startswith("HTTP 200\n")
+    request, = SEEN
+    assert request.url.raw_path.decode() == target  # what goes on the wire: never the fragment
+
+
 @pytest.mark.parametrize(("path", "answer"), [
     ("/alerts", '[{"labels":{"alertname":"ExampleQueueSlow"}}]'),
     ("/alerts/groups", '[{"receiver":{"name":"example-team"}}]'),
