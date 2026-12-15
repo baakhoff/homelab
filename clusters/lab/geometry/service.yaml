@@ -1,0 +1,15 @@
+# lab-mcp calls http://geometry.geometry.svc.cluster.local, on port 80,
+# straight to the pod. There is no Ingress: nothing outside the cluster has
+# a reason to reach the worker.
+apiVersion: v1
+kind: Service
+metadata:
+  name: geometry
+  namespace: geometry
+spec:
+  selector:
+    app.kubernetes.io/name: geometry
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

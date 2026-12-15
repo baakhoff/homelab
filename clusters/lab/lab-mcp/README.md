@@ -43,6 +43,7 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | `alerts` | Alertmanager | nothing | read only: alert groups, receivers and silences |
 | warehouse | ClickHouse | the `labmcp` user | `SELECT` on `ods`, `ads`, `dm` |
 | 3D models | Sculta's worker | nothing: it has no login and keeps nothing | the six `sculta_*` tools and `models_save` only, not `api_call` |
+| 3D geometry | the geometry worker | nothing: it has no login and keeps nothing | the geometry tools only, not `api_call`; off while `GEOMETRY_WORKER_URL` is empty |
 | web | SearXNG, cobalt, the public internet | nothing | search, read a page, download a file or a video |
 
 Through `api_call`, `models` and both monitoring services are GET-only,
@@ -169,6 +170,24 @@ Do not write concurrently or retry blindly. `models_save` and cover writes
 are off until `MANYFOLD_SAVE_ENABLED=true` is in the Secret;
 the steps, and the scopes the Manyfold key needs for it, are in
 [`clusters/lab/manyfold/README.md`](../manyfold/README.md#sculta-revisions).
+
+### Geometry
+
+The geometry tools - mesh checks, parametric CAD and Blender renders - send
+jobs to the geometry worker in the `geometry` namespace
+([`clusters/lab/geometry`](../geometry/README.md)), one at a time. Like
+Sculta's, the worker fetches nothing and keeps nothing, and lab-mcp reaches
+it only through these tools, never through `api_call`. The tools and their
+parameters are in [`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md).
+
+Two plain values in `deployment.yaml`, not in the Secret, switch them:
+
+- `GEOMETRY_WORKER_URL`: empty, and the tools are off. The owner sets it to
+  `http://geometry.geometry.svc.cluster.local` only after the worker is
+  running, and empties it before stopping the worker
+  ([the runbook](../../../docs/runbooks/geometry-worker.md)).
+- `MANYFOLD_PACKAGE_SAVE_ENABLED`: `"false"`, and `models_package_save` is
+  off. Separate from `MANYFOLD_SAVE_ENABLED`.
 
 ## What it does not reach, on purpose
 
@@ -381,7 +400,7 @@ it has an API worth giving an agent:
 3. If the service's namespace has an ingress policy, a matching rule
    there. Today those are Outline, Vikunja, Karakeep, Immich, Manyfold,
    Mealie, Dawarich, BMM (in its HelmRelease), Forgejo, SearXNG, `firefly-broker`,
-   Sculta and ClickHouse.
+   Sculta, the geometry worker and ClickHouse.
 4. A row in the services table above. If it needs a key, also add it to
    the Secret and the keys table.
 
@@ -409,4 +428,8 @@ kubectl -n lab-mcp logs deploy/lab-mcp --tail=50
   missing. "Sculta is busy" means the worker's queue is full. "Sculta tools
   are busy" means lab-mcp is still processing another file or revision.
   In either case, try again when the other work finishes.
+- **A geometry tool says the worker cannot be reached:** it is off
+  (`kubectl -n geometry get deploy geometry` shows `0/0`), restarting, or
+  the egress rule to it is missing. If it is off, `GEOMETRY_WORKER_URL`
+  should be empty too (`docs/runbooks/geometry-worker.md`).
 - **Restart it:** `kubectl -n lab-mcp delete pod -l app.kubernetes.io/name=lab-mcp`

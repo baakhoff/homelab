@@ -1,0 +1,108 @@
+# The geometry worker (README.md): meshes, CAD and Blender jobs in, results
+# out, nothing kept. The image is images/geometry: a small HTTP supervisor
+# that runs one job at a time in a short-lived child process.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: geometry
+  namespace: geometry
+spec:
+  # Off until the owner turns it on: zero pods, so nothing is pulled,
+  # scheduled or reserved. Turning it on is a commit that makes this 1, then
+  # one that gives lab-mcp the worker's address, in that order
+  # (docs/runbooks/geometry-worker.md). It is never more than 1: the
+  # supervisor runs one job at a time and a job's state lives in its pod.
+  replicas: 0
+  # The old pod stops before the new one starts, so two of them never hold
+  # 6 GiB at once. lab-mcp sees a short gap during a rollout and answers that
+  # the worker cannot be reached; a job running at that moment ends as lost.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: geometry
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: geometry
+    spec:
+      enableServiceLinks: false
+      # It calls nothing, least of all the Kubernetes API.
+      automountServiceAccountToken: false
+      # Below every service and never preempting (priorityclass.yaml).
+      priorityClassName: geometry
+      securityContext:
+        runAsNonRoot: true
+        # The image's USER.
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: geometry
+          # Published by CI only after its tests pass. Until the tag exists a
+          # new pod waits in ErrImagePull and lab-mcp's tools stay off,
+          # because the address is given to lab-mcp only after this pod is
+          # ready.
+          image: ghcr.io/baakhoff/geometry:0.1.0
+          # Here so the entry point the Service reaches is visible; the
+          # supervisor listens on 8080.
+          command: [python, -m, geometry_worker]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            # The only writable path: jobs' files, and the caches the CAD
+            # kernel and Blender write under HOME. The root is read-only.
+            - name: TMPDIR
+              value: /tmp
+            - name: HOME
+              value: /tmp
+          ports:
+            - name: http
+              containerPort: 8080
+          # A job runs in a child process; the supervisor keeps answering
+          # /health while it runs. The timeout allows for a render holding
+          # all four cores.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Two minutes without an answer is a wedged supervisor, not a long
+          # job: jobs have their own time limits, enforced by the supervisor,
+          # which kills the child's whole process group.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            # What the idle supervisor needs. Nothing is reserved for jobs:
+            # a job borrows room under the limits while it runs, and the
+            # supervisor refuses to start one (503) when the node or this
+            # container lacks the memory its profile needs.
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            # The ceiling for supervisor and job together. A job past it is
+            # throttled (CPU) or killed with the pod (memory); nothing is
+            # lost, because nothing is kept here.
+            limits:
+              cpu: "4"
+              memory: 6Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # Job inputs, outputs and the engines' scratch. On the node's disk,
+        # not in memory, where it would count against the 6 GiB; capped, and
+        # gone with the pod.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi

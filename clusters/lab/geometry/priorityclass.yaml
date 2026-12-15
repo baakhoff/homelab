@@ -1,0 +1,16 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: geometry
+# Below the default of 0 that every service here runs at, and above the
+# agent pods (clusters/lab/agents/priorityclass.yaml), which stay the first
+# to go. The worker asks for little and borrows up to 6 GiB while a job
+# runs, so under memory pressure the kubelet finds it over its requests and
+# evicts it before any service. A job lost that way is answered as failed;
+# nothing else is lost, because the worker keeps nothing.
+value: -50
+globalDefault: false
+# The worker must never bump another pod off a node to make room for itself.
+# With this the scheduler waits for room instead.
+preemptionPolicy: Never
+description: "The geometry worker: below every service, above the agent pods, never preempting."
