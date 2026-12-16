@@ -140,7 +140,9 @@ Limits and safety:
   `params` must be finite JSON, up to 1 MiB; the request up to 48 MiB.
   Everything is checked before a byte is sent.
 - Answers are read up to 64 KiB (job state, refusals) or 68 MiB (a
-  result), as finite JSON only. Every request asks for
+  result). The client checks structure and nesting before parsing and
+  accepts only UTF-8 JSON with finite numbers and no repeated keys.
+  Every request asks for
   `Accept-Encoding: identity`: an answer that comes compressed anyway is
   refused unread (a refusal is kept, without its code), and the limits hold
   on the raw bytes as they arrive, chunked or not. A result's report must

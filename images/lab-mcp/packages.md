@@ -1,9 +1,9 @@
 # Packages in Manyfold
 
-`lab_mcp/packages.py` stores a design in Manyfold as one append-only **package**: the
+`lab_mcp/packages.py` adds a design revision to Manyfold as one **package**: the
 editable source, its parameters and QA facts, a preview, the exported files, and a manifest
 that pins all of them by sha256. A package counts only after reading it back confirms it.
-Nothing in the module deletes, renames or replaces a Manyfold file.
+The tool sends no delete, rename or replace request. Use one writer per model.
 
 It exports `PACKAGE_TOOLS = [models_package_save, models_package_verify]`, and the image's
 `tools.py` registers them right after the model tools. Both are always listed; `app.py`
@@ -51,7 +51,9 @@ which do not stand alone. Each export is also checked for its type's signature (
 `.txt` for the same reason.
 
 The same job also *replaces* a file that has the same name. Before anything is written to an
-existing model, every new name is therefore checked to be free. A model that would end up
+existing model, the tool checks every new name against the model's complete file list and
+file details. A missing download alone does not prove that a name is free. This check is
+not a lock: another writer could take a name before attachment. A model that would end up
 with more than 50 files is refused, because a package there could not be checked exactly.
 
 ## Manifest (`lab-mcp.package/1`)
@@ -83,8 +85,8 @@ a copy in another model never verifies.
 | Answer | Meaning |
 |---|---|
 | `Saved package … as a new model / added to the existing model` | the manifest and every file it lists read back exactly; the reply ends with the verify call and the manifest's sha256 |
-| `NOT SAVED:` | refused, or something did not read back; there is no valid manifest, so the package does not count |
-| `UNKNOWN:` | creating the model got an unclear answer; not retried; check with `models_search` |
+| `NOT SAVED:` | the package does not count; some files may still arrive. If the reply gives a verify call after a refused manifest attachment, run it before doing anything else |
+| `UNKNOWN:` | creation may have succeeded without a usable model id. Check with `models_search` and `models_get`; if not found, inspect Manyfold directly before any new save |
 | `PENDING:` | every content file was verified, but the manifest is not readable yet; run the printed `models_package_verify` call before saving again |
 | `NOT VERIFIED:` | written, but the final check did not confirm it |
 
