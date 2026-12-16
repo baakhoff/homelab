@@ -114,6 +114,7 @@ def test_cpu_render_edits_actual_geometry_from_json(tmp_path):
     out = [tmp_path / 'first', tmp_path / 'revision']
     for directory in out:
         directory.mkdir()
+    coverage = []
     common = {'materials': {'Red': {'color': [.5, .02, .03]}},
               'camera': {'location': [0, -25, 0], 'ortho_scale': 16}}
     for index, width in enumerate((2, 8)):
@@ -123,9 +124,20 @@ def test_cpu_render_edits_actual_geometry_from_json(tmp_path):
         result = run('blender_render', {'resolution': 128, 'samples': 1}, {src.name: src}, out[index])
         assert result['files'] == ['render.png']
         assert result['dimensions_mm'] == pytest.approx([width, 2, 6])
+        coverage.append(result['coverage']['render.png'])
     first, revised = (png_pixels(directory / 'render.png', 128) for directory in out)
+    assert coverage == pytest.approx([sum(a > 0 for _, _, _, a in pixels) / len(pixels)
+                                      for pixels in (first, revised)])
     assert any(r > g + .08 and r > b + .08 and a > .95 for r, g, b, a in revised)
     assert sum(a > .95 for _, _, _, a in revised) > 3 * sum(a > .95 for _, _, _, a in first) > 0
+
+
+def test_off_target_camera_rejects_fully_transparent_png(tmp_path):
+    scene = {'objects': [{'type': 'box', 'size': [2, 2, 2]}],
+             'camera': {'location': [1000, -25, 0], 'target': [1000, 0, 0], 'ortho_scale': 10}}
+    with pytest.raises(ValueError, match='render contains no visible geometry'):
+        run('blender_render', {**scene, 'resolution': 64, 'samples': 1}, {}, tmp_path)
+    assert not any(image.source == 'FILE' for image in bpy.data.images)
 
 
 def test_multiview_renders_distinct_actual_views_and_styles(tmp_path):
@@ -135,7 +147,10 @@ def test_multiview_renders_distinct_actual_views_and_styles(tmp_path):
                                       'views': ['front', 'right']}, {}, tmp_path)
     expected = [f'{view}-{mode}.png' for view in ('front', 'right') for mode in ('color', 'clay', 'wireframe')]
     assert result['files'] == expected
+    assert not any(image.source == 'FILE' for image in bpy.data.images)
     pix = {name: png_pixels(tmp_path / name, 64) for name in expected}
+    assert result['coverage'] == pytest.approx({name: sum(a > 0 for _, _, _, a in pixels) / len(pixels)
+                                                for name, pixels in pix.items()})
     assert pix['front-color.png'] != pix['right-color.png']
     assert any(b > r + .1 and a > .95 for r, _, b, a in pix['front-color.png'])
     assert all(abs(r - b) < .02 for r, _, b, a in pix['front-clay.png'] if a > .95)
@@ -157,6 +172,8 @@ def test_turntable_renders_unique_frames_in_orbit_order(tmp_path):
     result = run('blender_turntable', {**scene, 'resolution': 64, 'samples': 1, 'frames': 4}, {}, tmp_path)
     assert result['files'] == ['frame-001.png', 'frame-002.png', 'frame-003.png', 'frame-004.png']
     assert result['azimuth_degrees'] == [0, 90, 180, 270]
+    assert list(result['coverage']) == result['files']
+    assert all(0 < v < 1 for v in result['coverage'].values())
     silhouettes = {tuple(a > .5 for _, _, _, a in png_pixels(tmp_path / name, 64))
                    for name in result['files']}
     assert len(silhouettes) == 4
@@ -219,6 +236,33 @@ def test_export_formats_reopen_with_evaluated_geometry_and_correct_units(tmp_pat
     assert bpy.data.objects['Block'].modifiers[0].type == 'SUBSURF'
 
 
+def test_glb_position_accessor_and_applied_node_scale(tmp_path):
+    box = {'type': 'box', 'size': [10, 20, 30], 'location': [15, 30, 45]}
+    run('blender_export', {'objects': [box], 'formats': ['glb']}, {}, tmp_path)
+    data = (tmp_path / 'scene.glb').read_bytes()
+    assert struct.unpack_from('<4sII', data) == (b'glTF', 2, len(data))
+    json_size, kind = struct.unpack_from('<I4s', data, 12)
+    assert kind == b'JSON'
+    bin_header = 20 + json_size
+    doc = json.loads(data[20:bin_header])
+    assert struct.unpack_from('<I4s', data, bin_header)[1] == b'BIN\0'
+    node_index, = doc['scenes'][doc['scene']]['nodes']
+    node = doc['nodes'][node_index]
+    primitive, = doc['meshes'][node['mesh']]['primitives']
+    accessor = doc['accessors'][primitive['attributes']['POSITION']]
+    assert (accessor['type'], accessor['componentType']) == ('VEC3', 5126)
+    view = doc['bufferViews'][accessor['bufferView']]
+    offset = bin_header + 8 + view.get('byteOffset', 0) + accessor.get('byteOffset', 0)
+    stride = view.get('byteStride', 12)
+    raw = [struct.unpack_from('<3f', data, offset + i * stride) for i in range(accessor['count'])]
+    # Blender (x, y, z) maps to glTF (x, z, -y); only the node changes mm to m.
+    assert_bounds(raw, {'bounds_mm': [[10, 30, -40], [20, 60, -20]]}, 1)
+    assert node['scale'] == pytest.approx([.001, .001, .001])
+    assert 'matrix' not in node and 'rotation' not in node and 'translation' not in node
+    transformed = [tuple(co * factor for co, factor in zip(point, node['scale'])) for point in raw]
+    assert_bounds(transformed, {'bounds_mm': [[.01, .03, -.04], [.02, .06, -.02]]}, 1)
+
+
 def assert_bounds(vertices, result, scale):
     for extreme, expected in zip((min, max), result['bounds_mm']):
         assert [extreme(vertex[i] for vertex in vertices) for i in range(3)] == pytest.approx(
@@ -238,6 +282,32 @@ def test_geometry_budget_rejects_aggregate_curve_cost(tmp_path):
     with pytest.raises(ValueError, match='geometry budget'):
         run('blender_build', {'objects': [rail] * 6}, {}, tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_transformed_world_geometry_rejects_bounds_overflow(tmp_path, sign):
+    box = {'type': 'box', 'size': [2, 4, 6], 'scale': [2, 1, 1], 'location': [sign * 9999, 0, 0]}
+    with pytest.raises(ValueError, match='evaluated coordinates exceed world bounds'):
+        run('blender_build', {'objects': [box]}, {}, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_world_geometry_allows_vertices_at_inclusive_limit(tmp_path):
+    box = {'type': 'box', 'size': [2, 4, 6], 'scale': [2, 1, 1], 'location': [9998, 0, 0]}
+    report = run('blender_inspect', {'objects': [box]}, {}, tmp_path)
+    assert report['bounds_mm'][1] == pytest.approx([10000, 2, 3])
+
+
+@pytest.mark.parametrize(('second_face', 'conflicts'), [([0, 2, 3], 0), ([0, 3, 2], 1)],
+                         ids=['consistent-open', 'mixed-winding'])
+def test_inspect_reports_shared_edge_winding(tmp_path, second_face, conflicts):
+    plate = {'type': 'mesh', 'vertices': [[0, 0, 0], [1, 0, 0], [1, 2, 0], [0, 2, 0]],
+             'faces': [[0, 1, 2], second_face]}
+    box = {'type': 'box', 'size': [1, 1, 1], 'location': [2, 0, 0]}
+    report = run('blender_inspect', {'objects': [plate, box]}, {}, tmp_path)
+    assert report['triangles'] == 14
+    assert report['winding_conflict_edges'] == conflicts
+    assert [row['winding_conflict_edges'] for row in report['objects']] == [conflicts, 0]
 
 
 def test_existing_output_is_not_overwritten(tmp_path):

@@ -23,9 +23,12 @@ in `params`. No `.blend` or mesh imports, external assets, scripts, or raw Blend
 Every report carries `units: "mm"`, `bounds_mm: [[xmin,ymin,zmin],[xmax,ymax,zmax]]`,
 `dimensions_mm: [x,y,z]`, totals `vertices`, `faces`, `triangles`, and `objects` in input order.
 Each object has `name`, `bounds_mm` and the same three counts. Counts and bounds come from the
-actual evaluated mesh after curves, modifiers and transforms, not the input control cage. They
-do not establish printability, manifoldness or lack of intersections. `files` lists the output
-basenames; rendering also reports `resolution` and `samples`.
+actual evaluated mesh after curves, modifiers and transforms, not the input control cage.
+`winding_conflict_edges` is reported both per object and as a scene total. It counts evaluated
+edges that faces traverse more than once in the same direction. A conflict is a warning, not
+a rejection; open boundary edges are not conflicts. Zero does not establish outward normals,
+watertightness, lack of intersections, or printability. `files` lists the output basenames;
+rendering also reports `resolution`, `samples` and `coverage`.
 
 ## Scene JSON
 
@@ -35,7 +38,8 @@ Object names are unique and default to `Object 01`, `Object 02`, and so on. All 
 `location` (default `[0,0,0]`), `rotation_deg` (XYZ Euler, default `[0,0,0]`, each within
 −360..360), `scale` (default `[1,1,1]`, each within 0.01..10), and an optional `material` name.
 Distances are in millimetres. Position components, including vertices and curve points, are
-limited to −10,000..10,000 mm.
+limited to −10,000..10,000 mm. Every evaluated vertex must also be finite and within that range
+on each world axis after modifiers and transforms. Outside coordinates are rejected, not clamped.
 
 - **`box`** requires a centred `size: [x,y,z]` with each dimension in 0.01..10,000 mm.
 - **`mesh`** requires `vertices: [[x,y,z],...]` (3–16,000) and `faces: [[i,j,k,...],...]`
@@ -84,6 +88,10 @@ engine also checks the evaluated sum of each object's greater of vertex and tria
 Renders are square, transparent RGBA PNGs. `resolution` is an integer in 64..1024 (default 256),
 `samples` in 1..32 (default 8), and total `image_count × resolution² × samples` at most 8,388,608.
 Cycles runs on the CPU with two render threads, at most four bounces, and no adaptive sampling or denoising.
+The worker reopens each PNG it just rendered and checks its dimensions and alpha. The `coverage`
+report maps each filename to the fraction of pixels with nonzero alpha (0–1). A fully transparent
+image, for example from a camera pointed away from the scene, fails the job. Positive coverage
+does not mean the entire scene is in frame.
 `blender_render` and `blender_turntable` accept `mode: "color"` (default), `"clay"` (neutral matte),
 or `"wireframe"` (visible triangle edges, not an X-ray). Multiview takes unique ordered `modes` and
 `views` lists, defaulting to `['color','clay','wireframe']` and `['front','right','top','iso']`.
@@ -93,7 +101,9 @@ the duplicate closing frame.
 
 - **BLEND** retains editable meshes, curve control points, transforms, modifiers, materials and the
   studio. **JSON** from `blender_build` is the worker's editable source; edit it and resubmit to rerender.
-- **GLB** has baked triangles and materials; coordinates are converted to metres with glTF Y-up.
+- **GLB** has baked triangles and materials in glTF Y-up. The raw `POSITION` accessor keeps
+  millimetre-valued coordinates; the node's uniform scale of 0.001 converts them to metres.
+  Apply the node transform before measuring, or the geometry will appear 1,000 times too large.
 - **OBJ** and binary **STL** have the same baked world-space triangles in Z-up millimetres (both
   formats are unitless). No MTL, texture, camera or light files accompany interchange exports.
   Feed the STL to `geometry_inspect` to check the exported mesh separately.
@@ -109,8 +119,10 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.11 \
   pytest -q -p no:cacheprovider tests/test_art.py
 ```
 
-The tests render with real CPU Cycles, reopen generated BLEND/GLB/OBJ in Blender, parse binary STL,
-and compare geometry and units. Only generated test files are reopened; the worker accepts JSON only.
+At runtime the engine checks evaluated geometry, reads back generated PNGs, and checks export
+operator success and that each export exists and is nonempty. Only tests reopen generated
+BLEND/GLB/OBJ, check GLB positions and node scale, and parse the binary STL triangle count and
+bounds. The worker accepts JSON scene input only.
 
 ## Changes in 0.1.0
 

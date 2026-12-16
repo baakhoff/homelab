@@ -3,6 +3,7 @@
 import json
 import math
 import re
+from array import array
 from pathlib import Path
 from typing import TypedDict
 
@@ -34,6 +35,7 @@ class _ObjectReport(TypedDict):
     vertices: int
     faces: int
     triangles: int
+    winding_conflict_edges: int
     bounds_mm: list[list[float]]
 
 
@@ -338,6 +340,21 @@ def _make_objects(scene, source):
     return objects
 
 
+def _winding_conflicts(mesh):
+    # One byte per evaluated edge: each direction gets a bit, plus a repeated-use bit.
+    directions = bytearray(len(mesh.edges))
+    loops = mesh.loops
+    for polygon in mesh.polygons:
+        vertices = polygon.vertices[:]
+        for i, start in enumerate(vertices):
+            end = vertices[(i + 1) % len(vertices)]
+            index = loops[polygon.loop_start + i].edge_index
+            direction = 1 if start < end else 2
+            previous = directions[index]
+            directions[index] = previous | direction | (4 if previous & direction else 0)
+    return sum(state >= 4 for state in directions)
+
+
 def _geometry(objects):
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -357,12 +374,15 @@ def _geometry(objects):
                 for axis, value in enumerate(matrix @ vert.co):
                     if not math.isfinite(value):
                         raise ValueError('nonfinite evaluated coordinates')
+                    if abs(value) > _LIMIT_MM:
+                        raise ValueError('evaluated coordinates exceed world bounds')
                     lo[axis] = min(lo[axis], value)
                     hi[axis] = max(hi[axis], value)
             if not mesh.loop_triangles:
                 raise ValueError('no evaluated triangles')
             rows.append({'name': obj.name, 'vertices': len(mesh.vertices), 'faces': len(mesh.polygons),
-                         'triangles': len(mesh.loop_triangles), 'bounds_mm': [lo, hi]})
+                         'triangles': len(mesh.loop_triangles), 'bounds_mm': [lo, hi],
+                         'winding_conflict_edges': _winding_conflicts(mesh)})
         finally:
             evaluated.to_mesh_clear()
     lo = [min(row['bounds_mm'][0][axis] for row in rows) for axis in range(3)]
@@ -370,6 +390,7 @@ def _geometry(objects):
     return {'units': 'mm', 'bounds_mm': [lo, hi], 'dimensions_mm': [b - a for a, b in zip(lo, hi)],
             'vertices': sum(row['vertices'] for row in rows), 'faces': sum(row['faces'] for row in rows),
             'triangles': sum(row['triangles'] for row in rows),
+            'winding_conflict_edges': sum(row['winding_conflict_edges'] for row in rows),
             'objects': rows}
 
 
@@ -467,6 +488,23 @@ def _wire_material():
     return material
 
 
+def _png_coverage(path, resolution):
+    """Read one generated PNG; the checked resolution bounds the float buffer to 16 MiB."""
+    image = bpy.data.images.load(str(path), check_existing=False)
+    try:
+        count = resolution * resolution
+        if tuple(image.size) != (resolution, resolution) or image.channels != 4 or len(image.pixels) != 4 * count:
+            raise RuntimeError('unexpected Blender PNG dimensions or channels')
+        pixels = array('f', [0]) * (4 * count)
+        image.pixels.foreach_get(pixels)
+        visible = sum(alpha > 0 for alpha in memoryview(pixels)[3::4])
+        if not visible:
+            raise ValueError('render contains no visible geometry')
+        return visible / count
+    finally:
+        bpy.data.images.remove(image)
+
+
 def _render(scene, report, plan, out_dir):
     resolution, samples, shots, azimuth = plan
     render = scene.render
@@ -475,7 +513,7 @@ def _render(scene, report, plan, out_dir):
     center, radius = _framing(report)
     layer = bpy.context.view_layer
     materials = {'color': None}
-    files = []
+    coverage = {}
     for name, mode, direction in shots:
         if direction is not None:
             _frame(scene.camera, center, radius, direction)
@@ -488,8 +526,8 @@ def _render(scene, report, plan, out_dir):
         if bpy.ops.render.render(write_still=True) != {'FINISHED'}:
             raise RuntimeError('Blender render failed')
         _check_output(path)
-        files.append(name)
-    return {**report, 'files': files, 'resolution': resolution, 'samples': samples,
+        coverage[name] = _png_coverage(path, resolution)
+    return {**report, 'files': list(coverage), 'resolution': resolution, 'samples': samples, 'coverage': coverage,
             **({'azimuth_degrees': azimuth} if azimuth else {})}
 
 
