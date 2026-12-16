@@ -2,9 +2,9 @@
 #
 # Every field here is explained in the annotated template, homelab.yaml, which
 # was retired with its pod: `git show 0958c79:clusters/lab/agents/homelab.yaml`.
-# Nothing structural varies. What varies per file is the name - PVC,
-# Deployment, two label blocks, PROJECT, claimName - and whether there is a
-# REPO_URL.
+# This file differs from it in the name - PVC, Deployment, two label blocks,
+# PROJECT, claimName - in having no REPO_URL and no git identity, in its 6Gi
+# memory limit, and in the Xray sidecar (both below).
 #
 # A general slot: no REPO_URL, so it starts with an empty ~/work and you clone
 # whatever you want from inside a session. It gives up --spawn worktree, which

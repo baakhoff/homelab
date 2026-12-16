@@ -43,13 +43,17 @@ spec:
     # here, so growing a claim needs no change to this file.
     #
     # The limits are far above the requests: they are for build spikes, and
-    # idle use is under the requests. That is safe HERE and would not be
-    # anywhere else in this cluster, because agent pods are the only workload
-    # at negative priority - under memory pressure the kubelet evicts them
-    # first, and preemptionPolicy: Never means they never push anything else
-    # off a node to get scheduled in the first place. The quota bounds the
-    # blast radius; the priority decides who pays when a node cannot back a
-    # spike.
+    # idle use is under the requests. Priority makes that a risk the agents
+    # mostly carry themselves, not one they are guaranteed to carry alone.
+    # They run at -100 (priorityclass.yaml), the lowest in this repository;
+    # the geometry worker is below zero too, at -50. Under memory pressure
+    # the kubelet ranks first the pods using more memory than they request,
+    # then by priority: an agent over its requests goes before other pods over
+    # theirs, but an agent within its requests does not go first, and the
+    # kernel's OOM killer does not read priority at all. preemptionPolicy:
+    # Never means they never push anything else off a node to get scheduled.
+    # The quota bounds the blast radius; nothing here decides for certain who
+    # pays when a node cannot back a spike.
     #
     # A quota on a resource also forces every container in the namespace to
     # DECLARE that resource - a project file without requests and limits is

@@ -188,10 +188,13 @@ Six agent homes left the list when their pods were retired: `homelab`,
 `brand`, `epicurus`, `scratch`, `slot-1` and `slot-4`. Their claims went with
 their manifests, and `ceph-block` deletes the volume behind a deleted claim
 (`reclaimPolicy: Delete`), so their last snapshots here, under
-`/data/agents/<name>`, are the only copy. They stay, like those of any dropped
-volume ([Known limitations](#known-limitations)). Getting one back is
-[Restoring](#restoring) into a fresh claim; that has been rehearsed on
-Grafana's volume, never on an agent's.
+`/data/agents/<name>`, are the only copy. The forget policy keeps them
+([Known limitations](#known-limitations)) for as long as that policy and the
+repository last; that is not a promise. Getting one back cannot follow
+[Restoring](#restoring) as written, which assumes a root pod: `agents`
+admits only `restricted` pods. The steps for an agent volume, never yet
+tried, are in
+[the agent pods runbook](../../../docs/runbooks/agent-pods.md#getting-files-back).
 
 The `data` namespace allows no internet by default, so the restic pod gets
 its way to the bucket from a policy of its own there

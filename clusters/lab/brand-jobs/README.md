@@ -34,13 +34,14 @@ it is a token for nothing. No job can reach the Kubernetes API at all.
 
 ## What a job may reach
 
-Cluster DNS, the internet, the Firefly API broker, Vikunja's API and
-Immich's API (`networkpolicy.yaml`, with matching rules in those three
-services' own policies) - so a scheduled post fetches its photo when it
-fires, with the key in the Secret `immich` here (`IMMICH_API_KEY`, the same
-key as brand's, made by the owner: `clusters/lab/immich/README.md`, step
-9; the jobs still use it, so it is not revoked with the brand pod). Not the
-house LAN, the tailnet or any other lab service. Nothing can reach a job.
+Cluster DNS, the internet, the Firefly API broker, Vikunja's API, Immich's
+API, ClickHouse's HTTP port (8123) and Outline's API (`networkpolicy.yaml`,
+with matching rules in those five services' own policies) - so a scheduled
+post fetches its photo when it fires, with the key in the Secret `immich`
+here (`IMMICH_API_KEY`, the same key as brand's, made by the owner:
+`clusters/lab/immich/README.md`, step 9; the jobs still use it, so it is not
+revoked with the brand pod). Not the house LAN, the tailnet or any other lab
+service. Nothing can reach a job.
 
 ## Writing a CronJob that is admitted
 

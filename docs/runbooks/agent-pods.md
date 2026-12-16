@@ -9,7 +9,9 @@ HTTPS calls to Anthropic and polls for work.
 
 **Why server mode.** A pod has no terminal. `claude remote-control` is the mode
 built for that: it serves sessions to the app and does nothing else. One server
-serves many concurrent sessions, each in its own git worktree of the project.
+serves many concurrent sessions. In a pod with a repository each gets its own
+git worktree of it; a general slot has none, so its sessions share one
+directory ([Known limits](#known-limits)).
 
 **Why one pod per project.** Each one gets its own limits, its own replica
 count (0 = parked), and the scheduler places it on whichever node has room. So
@@ -141,8 +143,10 @@ kubectl -n agents logs deploy/slot-2 -f
 ```
 
 What a healthy server prints: a `Connected · slot-2` line, the capacity
-(`1/32` with one session), a note that new sessions get an isolated worktree,
-and a claude.ai/code link.
+(`1/32` with one session) and a claude.ai/code link. A pod with a repository
+also notes that new sessions get an isolated worktree; a general slot such as
+slot-2 runs without `--spawn worktree` (`images/claude-agent/entrypoint.sh`),
+so it has no such line and its sessions share `~/work`.
 
 Open claude.ai/code or the app: the session is listed under the project name
 with a green dot. For permission prompts on your phone, run `/config` in a
@@ -255,19 +259,33 @@ it does so silently.
 Deleting a pod's manifest is final. Flux prunes the Deployment and the claim,
 and `ceph-block` deletes the volume behind a deleted claim
 (`reclaimPolicy: Delete`): the login, the checkouts, every session's
-transcript and unpushed work go with it. The backup's snapshots of it are
+transcript and unpushed work go with it. Reverting the change brings back the
+manifest and a new, empty claim, not the data. The backup's snapshots are
 then the only copy.
 
 Before the merge:
 
 1. Push or copy out anything that matters from the pod.
-2. Check that the backup has a recent snapshot of the volume: the listing in
-   [Verification](../../clusters/lab/backup/README.md#verification) should
-   show `/data/agents/<name>` from the last night.
-3. Take the name out of `BACKUP_TARGETS` in
+2. Merge in a quiet window: well before the nightly backup starts (02:00,
+   Europe/Copenhagen) and never while it runs -
+   `kubectl -n backup get cronjob backup` should show `ACTIVE` `0`. A run
+   already going keeps the old list and fails on the claim it no longer
+   finds.
+3. Check that no run left anything behind:
+   `kubectl -n agents get jobs,pvc,volumesnapshots` should list no `bk-…`
+   name. The backup clears its leftovers only for names still in its list,
+   so one left for a retired volume would stay for good.
+4. Record the snapshot a restore would use. The
+   [Verification](../../clusters/lab/backup/README.md#verification) command
+   with `"args":["snapshots","--latest","1","--path","/data/agents/<name>"]`
+   prints its ID and time, which should be from the last night; with
+   `"args":["stats","<id>"]` it must print a file count and a size above
+   zero, which proves the snapshot's tree reads. A completed backup Job
+   proves neither. Keep the ID and time with the change.
+5. In the same change, take the name out of `BACKUP_TARGETS` in
    `clusters/lab/backup/cronjob-backup.yaml` and lower
-   `agents/resourcequota.yaml` in the same change; a name left in the list
-   fails that night's backup.
+   `agents/resourcequota.yaml`; a name left in the list fails that night's
+   backup.
 
 After it, from the workstation:
 
@@ -278,16 +296,99 @@ kubectl -n agents describe resourcequota agents
 ```
 
 expects only the pods that are left, no volume of the retired one, and the
-quota's `Used` within its `Hard`.
+quota's `Used` within its `Hard`. A retired volume still listed, `Released`
+or `Terminating`, is something to ask about; do not delete it by hand.
 
-What a restore can and cannot do. Snapshots of a volume dropped from the
-backup stay in the repository (the weekly prune keeps a dropped volume's
-newest snapshots, and is suspended for now). Restoring one is the procedure
-in [Restoring](../../clusters/lab/backup/README.md#restoring) into a fresh
-claim in `agents`. It has been rehearsed on Grafana's volume, never on an
-agent's, so treat it as untested here. Its pod must declare requests and
-limits within the quota, and it takes the backup's room: run it outside the
-nightly backup.
+The snapshots last only as long as the repository's rules keep them. Under
+the current forget policy (`cronjob-prune.yaml`, suspended for now) a
+dropped volume keeps its newest snapshots, because nothing newer joins their
+group. That is policy, not protection: a changed policy, a `forget` aimed at
+the path, or a lost repository takes them.
+
+### Getting files back
+
+This has never been done on an agent volume.
+[Restoring](../../clusters/lab/backup/README.md#restoring) was rehearsed on
+Grafana's volume, as root. `agents` admits only `restricted` pods, so both
+pods below run as uid and gid 1000, the owner of everything on an agent
+volume. The quota leaves room for one such pod, the backup's: run them one at
+a time, outside the nightly backup, each within 100m and 256Mi requested and
+a 1Gi limit, or admission refuses it. They reach the repository through the
+namespace's `egress-dns-and-internet`, as the nightly restic pods there do;
+no policy changes. Restore only into a claim made for it, never into one a
+pod has mounted.
+
+1. A claim `restore-<name>` in `agents`: `ceph-block`, `ReadWriteOnce`, at
+   least the retired claim's size
+   (`git show 0958c79:clusters/lab/agents/<name>.yaml`). Its bytes come out
+   of the same Ceph pool the retirement freed.
+2. This Job, with the ID recorded above, never `latest`.
+   `<id>:/data/agents/<name>` puts the volume's contents at the claim's root
+   rather than under `data/agents/<name>/`, and `fsGroup` makes the fresh
+   volume writable for uid 1000:
+
+   ```yaml
+   apiVersion: batch/v1
+   kind: Job
+   metadata:
+     name: restore-<name>
+     namespace: agents
+   spec:
+     backoffLimit: 0
+     template:
+       spec:
+         restartPolicy: Never
+         securityContext:
+           runAsNonRoot: true
+           runAsUser: 1000
+           runAsGroup: 1000
+           fsGroup: 1000
+           seccompProfile:
+             type: RuntimeDefault
+         containers:
+           - name: restic
+             image: restic/restic:0.19.1
+             args: ["restore", "<id>:/data/agents/<name>", "--target", "/restore"]
+             envFrom:
+               - secretRef:
+                   name: restic-repo
+             env:
+               - name: RESTIC_CACHE_DIR
+                 value: /tmp/restic-cache
+             securityContext:
+               allowPrivilegeEscalation: false
+               capabilities:
+                 drop: [ALL]
+             resources:
+               requests: {cpu: 100m, memory: 256Mi}
+               limits: {memory: 1Gi}
+             volumeMounts:
+               - name: target
+                 mountPath: /restore
+         volumes:
+           - name: target
+             persistentVolumeClaim:
+               claimName: restore-<name>
+   ```
+
+3. Once the Job has completed, a bare Pod with the same `securityContext`,
+   resources and claim, the mount `readOnly: true`, and
+   `command: ["sleep", "3600"]`. In it, `ls -A /restore` shows the dotfiles
+   too (`.claude`, which holds the session transcripts) beside `work`;
+   `find /restore -mindepth 1 -path /restore/lost+found -prune -o ! -user 1000 -print`
+   prints nothing; and `find /restore -type f | wc -l` and `du -sb /restore`
+   come close to the `stats` figures. Copy out what you need with
+   `kubectl cp`.
+4. Delete the pod, the Job and, when you are done, the claim: it holds the
+   retired pod's Claude login, no backup covers it, and Flux never removes
+   it.
+
+Bringing a retired pod back is a change of its own, not a revert: the
+manifest, its room in `resourcequota.yaml`, and its name back in
+`BACKUP_TARGETS`. Flux creates an empty claim, and the backup refuses an
+empty volume whose path already has snapshots (backup README,
+Verification), so restore into that claim, with the Deployment at
+`replicas: 0`, before its first night.
 
 ## Restart a pod
 
@@ -506,8 +607,10 @@ the problem in miniature.
   any uncommitted work go with it. Commit or push first.
 - The volumes are in the nightly backup
   ([`clusters/lab/backup/`](../../clusters/lab/backup/README.md)), every one,
-  last in the run. They were left out at first as "a clone, a login, or a
-  cache", which overlooked what only they hold: every Claude Code session's
-  full transcript, and work not yet pushed. The restic pod there runs as uid
-  1000 under the `restricted` profile this namespace enforces, and the
-  quota keeps one pod's room for it (`resourcequota.yaml`).
+  after the rest of the list in `cronjob-backup.yaml`; targets added through
+  the ConfigMap `backup-extra` run after them. They were left out at first
+  as "a clone, a login, or a cache", which overlooked what only they hold:
+  every Claude Code session's full transcript, and work not yet pushed. The
+  restic pod there runs as uid 1000 under the `restricted` profile this
+  namespace enforces, and the quota keeps one pod's room for it
+  (`resourcequota.yaml`).
