@@ -15,6 +15,7 @@ This page is about the code.
 | `lab_mcp/tools.py` | the tools, one function each |
 | `lab_mcp/web_tables.py` | `web_read`'s tables: each HTML table of a page as a Markdown table |
 | `lab_mcp/sculta.py` | the six Sculta tools, and `revision_outputs`, the 3MF and preview `models_save` stores |
+| `lab_mcp/geometry.py` | the geometry worker's tools: one per operation, and `geometry_submit`, `geometry_status`, `geometry_result`, `geometry_cancel`; registered only when `GEOMETRY_WORKER_URL` is set |
 | `lab_mcp/models.py` | the model library tools on Manyfold: `models_search`, `models_get`, `models_save`, `models_verify`, `models_preview` |
 | `lab_mcp/metrics.py` | `metrics_query`: one PromQL query to Prometheus, as compact rows |
 | `lab_mcp/wiki.py` | `notes_backlinks` and `notes_archive` on Outline |
@@ -36,9 +37,9 @@ So a new feature of a service is usable the day it ships, through
 `api_call`, and gets a named tool only when it is used often enough to
 deserve one.
 
-Workers that make files, cobalt and Sculta, are the exception: they have
-named tools only and no `api_call` entry, so what reaches them and where
-their output goes stays fixed in the code.
+Workers that make files, cobalt, Sculta and the geometry worker, are the
+exception: they have named tools only and no `api_call` entry, so what
+reaches them and where their output goes stays fixed in the code.
 
 ## Reading web pages
 
@@ -79,6 +80,91 @@ tables built by JavaScript. Complex spans, nested tables and multiple
 header rows may not retain their original layout or header relationships.
 When the reader view finds no text, the plain-text fallback is returned
 without reconstructed tables.
+
+## 0.3.0
+
+What changed: the geometry worker's tools (`lab_mcp/geometry.py`), a client
+of the geometry service's internal protocol v1 (`images/geometry/`). They
+are registered only when `GEOMETRY_WORKER_URL` names the worker
+(`http://geometry.geometry.svc.cluster.local` in the cluster); with it
+absent or empty the server lists none of them, `lab_services` does not
+mention them, and a direct call answers that geometry is not set up. The
+Deployment's tag and the variable come with the manifests change, not
+with this image.
+
+| Tool | Takes | Gives | Writes |
+|---|---|---|---|
+| one per operation: `geometry_inspect`, `geometry_measure`, `geometry_clearance`, `geometry_collision`, `geometry_assembly`, `geometry_thickness`, `geometry_printability`, `geometry_compare`, `geometry_reference`, `cad_evaluate`, `cad_import`, `cad_inspect`, `cad_parameters`, `cad_section`, `cad_export`, `blender_build`, `blender_inspect`, `blender_render`, `blender_multiview`, `blender_turntable`, `blender_export` | `params` (a JSON object; omitted means `{}`), `files` (workspace names, sent in the order given; omitted means none) | the job's `id`, `state` and `operation`, and what to call next | nothing |
+| `geometry_submit` | `operation` (one of the above), `params`, `files` | the same, by operation name | nothing |
+| `geometry_status` | `id` (32 lowercase hex digits) | `id`, `state` (`running`, `succeeded`, `failed`, `timed_out`, `cancelled`), `operation`, and the worker's short `error` code if it gave one | nothing |
+| `geometry_result` | `id` | on success, the report and each file's workspace name, worker name, size, sha256 and download address; otherwise the state | the job's files, once |
+| `geometry_cancel` | `id` | the state after cancelling | nothing |
+
+Each operation's description carries an example. Those of
+`geometry_inspect` (one STL, `params={}`), `cad_inspect` (a STEP file
+alone), `cad_export` and `blender_render` are the contract's minimal
+examples, word for word; the others show the shape of the inputs, and the
+engine's own documentation has each operation's params. A job the worker
+cannot run is refused with a short code, which the tools pass on.
+
+Limits and safety:
+
+- Only the contract's 21 operation names, a job id of 32 lowercase hex
+  digits and the configured address reach the worker: no caller-chosen
+  address, path, script or code. Redirects are not followed.
+- Inputs: up to 16 files, 32 MiB together, each a plain workspace file
+  (links are not followed) named in ASCII letters, digits, `_`, `.` and `-`,
+  starting with a letter or digit, up to 120 characters, without `..`. A
+  name listed twice, or two names that differ only in case, are refused.
+  `params` must be finite JSON, up to 1 MiB; the request up to 48 MiB.
+  Everything is checked before a byte is sent.
+- Answers are read up to 64 KiB (job state, refusals) or 68 MiB (a
+  result), as finite JSON only. A result's report must be an object up to
+  256 KiB, its files up to 32, 48 MiB together, with names of the input
+  form; all are checked and decoded before anything is written, so a bad
+  answer leaves the workspace as it was.
+- A submit with files and every result take the one large-transfer slot
+  the process shares with Sculta's heavy calls; a second one meanwhile is
+  told the tools are busy.
+- `geometry_result` saves a file as `geo-<first 12 hex of the id>-<name>`,
+  cut from the front of the name to 120 characters, so the geometry tools
+  take it back as an input. A name already holding other bytes is never
+  replaced: the file goes to `geo-<12 hex>.<6 hex>-<name>` instead. Asked
+  again, the tool finds the files with the same sha256 and writes nothing
+  (`"saved": "already in the workspace"`). A report longer than 12,000
+  characters is saved the same way as `geo-<12 hex>.report.json`.
+- Status and cancel wait 30 s for an answer, a submit or a result 120 s.
+  The worker answers 409 while it runs another job, 503 without room for
+  one, 400 or 413 for an invalid one and 404 for an unknown or expired id.
+
+### What a geometry call logs
+
+All 25 tools are private and projected (`PRIVATE_TOOLS`, `PROJECTED_TOOLS`
+in `lab_mcp/app.py`): their line has `args` as sizes only
+(`"params": "<2 items>"`, `"id": "<32 chars>"`), an error as its class
+only, a `run_id`, and under `run` these facts, with no file names, params,
+report, sha256 or job id:
+
+| Field | What |
+|---|---|
+| `run_id` | drawn for each call, 16 hex digits |
+| `operation` | the contract operation the job runs |
+| `job_ref` | the first 16 hex digits of the SHA-256 of the job id: joins the calls of one job, cannot fetch its result |
+| `state` | the job's state in the worker's answer |
+| `params_bytes` | `params` as compact JSON, in bytes |
+| `input_files`, `input_bytes` | the files sent and their bytes before encoding |
+| `request_bytes` | the request body sent |
+| `requests` | worker requests made, including one that timed out before an answer |
+| `worker_status` | the HTTP status of the last answer; absent when none came |
+| `worker_error` | the worker's short error code, only when it is one (`[a-z][a-z0-9_.-]`, up to 64 characters) |
+| `report_bytes` | the result's report as compact JSON, in bytes |
+| `output_files`, `output_bytes` | the result's files and their decoded bytes |
+| `saved_files`, `reused_files` | files written by this call, and files found already in the workspace |
+| `failure_kind` | for a failed call: `disabled`, `invalid_input`, `too_large`, `busy`, `admission`, `not_found`, `rejected`, `timeout`, `unreachable`, `worker_error`, `bad_answer`, `exists`, `workspace_error` or `tool_error` |
+
+A job that failed, timed out or was cancelled is a successful call with
+that `state`. Nothing in `pipelines/` reads these lines yet: a typed model
+for them, like `ods.sculta_runs`, can project the fields above.
 
 ## 0.2.1
 
@@ -192,6 +278,18 @@ bytes, one in-place replacement, read-back, untouched unrelated files and no
 input text in the log. The confirmed archive itself is tested in
 `tests/test_wiki.py`. It needs no worker or external network, so CI
 runs it as it is.
+
+`tests/test_geometry.py` runs the geometry tools against a pretend
+geometry worker on a real loopback socket, in the shape of internal
+protocol v1: its four routes, job answers, base64 files and short error
+codes. It checks that the tools are registered only with
+`GEOMETRY_WORKER_URL` set (in a child interpreter, absent, empty and set),
+their published inputs and examples, every refusal before a request, the
+worker's refusals, malformed and oversized answers leaving the workspace
+untouched, repeat results finding the same files, files in the way never
+replaced, and log lines with run facts and no names. A worker that is down
+or hangs uses an httpx mock. It needs no geometry service; CI runs it with
+the rest.
 
 `tests/test_sculta_worker.py`, and the real-worker half of
 `tests/test_revisions.py`, run against the real worker instead and are

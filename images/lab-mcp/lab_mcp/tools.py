@@ -81,6 +81,7 @@ async def lab_services() -> str:
         "and only when the server allows saving. Omit file from models_preview to inspect the selected cover without "
         "writing; api_call on models stays read only.",
         "",
+        *([geometry.SERVICE_NOTE, ""] if geometry.enabled() else []),
         "Files: tools that produce a file save it in a scratch workspace on the server (files_list shows it). "
         f"The person downloads one with GET {core.PUBLIC_URL}/files/NAME and uploads one with "
         f"PUT {core.PUBLIC_URL}/files/NAME, both with the same Authorization header as this server. "
@@ -1397,6 +1398,7 @@ async def pdf_ocr(file: str, languages: str = "eng+rus", save_as: str = "") -> s
 
 # --- 3D models: the model library (Manyfold), then Sculta -------------------------
 
+from . import geometry  # noqa: E402
 from .inspection import files_inspect  # noqa: E402
 from .metrics import metrics_query  # noqa: E402
 from .models import MODEL_TOOLS, models_preview, models_verify  # noqa: E402
@@ -1408,3 +1410,5 @@ TOOLS.extend([metrics_query, notes_backlinks, notes_archive, files_inspect])
 TOOLS.extend(MODEL_TOOLS)
 TOOLS.extend([models_verify, models_preview])
 TOOLS.extend(SCULTA_TOOLS)
+# The geometry tools only on a server with a geometry worker (GEOMETRY_WORKER_URL).
+TOOLS.extend(geometry.registered_tools())

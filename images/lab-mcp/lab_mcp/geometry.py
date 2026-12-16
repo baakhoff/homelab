@@ -1,0 +1,642 @@
+"""Geometry: mesh checks, CAD solids and Blender scenes on the lab's geometry worker.
+
+The worker is the geometry service (images/geometry, internal protocol v1)
+at GEOMETRY_WORKER_URL. With that absent or empty none of these tools is
+registered, and a direct call answers that geometry is not set up. The
+worker runs one job at a time in a short-lived process, reads no disk and
+fetches nothing: every input file comes in the request, and every file it
+makes comes back in the job's result, which it keeps for a while.
+
+One tool per operation starts a job and gives its id; geometry_submit does
+the same by operation name. geometry_status, geometry_result and
+geometry_cancel follow a job by id. geometry_result writes the job's files
+into the scratch workspace under names made from the job id, never over
+another file; asked again, it finds the same files instead of writing
+copies.
+
+Like the Sculta tools, these are not an api_call service: the address is
+fixed, the operation is one of the contract's and a job id is 32 hex
+digits, so no caller-chosen address, path or code reaches the worker. A
+large transfer (a submit with files, any result) holds the same one-at-a-time
+slot as Sculta's heavy calls, so the process holds one large chain at most.
+
+The examples in the descriptions are the contract's minimal ones where it
+names one (geometry_inspect, cad_inspect, cad_export, blender_render); the
+others show the shape of the inputs. The worker refuses a job it cannot run
+with a short code, which the tools pass on.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import contextlib
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import stat
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any, Literal, NoReturn
+
+import httpx
+
+from . import core
+from .core import ToolError
+from .sculta import _HEAVY, RUN, _note
+
+WORKER_URL = os.environ.get("GEOMETRY_WORKER_URL", "").strip().rstrip("/")
+
+# Internal protocol v1's limits. A job takes 16 input files, 32 MiB
+# together, and params up to 1 MiB as JSON, in a request of up to 48 MiB;
+# its result has up to 32 files, 48 MiB together, a report up to 256 KiB
+# and comes in an answer of up to 68 MiB.
+MAX_INPUT_FILES = 16
+MAX_INPUT_BYTES = 32 * 1024 * 1024
+MAX_PARAMS_BYTES = 1024 * 1024
+MAX_REQUEST_BYTES = 48 * 1024 * 1024
+MAX_OUTPUT_FILES = 32
+MAX_OUTPUT_BYTES = 48 * 1024 * 1024
+MAX_REPORT_BYTES = 256 * 1024
+MAX_RESPONSE_BYTES = 68 * 1024 * 1024
+MAX_STATUS_BYTES = 64 * 1024  # job info and refusals are short
+INLINE_REPORT_CHARS = core.DEFAULT_CHARS  # a longer report is saved as a workspace file
+TIMEOUT = 120  # seconds for a request that carries files: a submit or a result
+STATUS_TIMEOUT = 30  # seconds for a status or a cancel
+
+STATES = ("running", "succeeded", "failed", "timed_out", "cancelled")
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
+_JOB_ID = re.compile(r"[0-9a-f]{32}")
+_CODE = re.compile(r"[a-z][a-z0-9_.-]{0,63}")  # the worker's short safe error codes
+
+_JOB_NOTE = (
+    "Starts a job on the lab's geometry worker and gives its id at once; then geometry_status(id) until it is "
+    "not running, and geometry_result(id) for the report and the files it made (saved in the workspace). "
+    "files: workspace file names (files_list), sent in the order given: ASCII letters, digits, _ . - only. "
+    "params: a JSON object. Units are mm. A refused job names the problem with a short code."
+)
+_BOX_RECIPE = {"recipe": [{"op": "box", "size": [10, 20, 3]}]}
+_BOX_SCENE = {"objects": [{"type": "box", "size": [10, 20, 3]}]}
+
+# operation: (what it does, example files, example params)
+OPERATIONS: dict[str, tuple[str, list[str], dict[str, Any]]] = {
+    "geometry_inspect": ("Inspect one mesh (STL, OBJ, GLB or 3MF, with its build transforms and units): size, volume, "
+                         "surface area, watertightness and components.", ["part.stl"], {}),
+    "geometry_measure": ("Measure one mesh in mm: bounding box, size, volume, surface area and centre.", ["part.stl"], {}),
+    "geometry_clearance": ("Measure the clearance between two meshes, in file order: the smallest gap, or the contact "
+                           "and how deep they overlap.", ["a.stl", "b.stl"], {}),
+    "geometry_collision": ("Check whether two meshes, in file order, collide: interference, contact or one inside the "
+                           "other.", ["a.stl", "b.stl"], {}),
+    "geometry_assembly": ("Check meshes placed together as an assembly, in file order: gaps, contacts and "
+                          "interferences between the parts.", ["base.stl", "lid.stl"], {}),
+    "geometry_thickness": ("Sample the wall thickness of one mesh: the thinnest walls and where they are.",
+                           ["part.stl"], {}),
+    "geometry_printability": ("Check one mesh for 3D printing: bed contact, thin walls and overhangs, as findings.",
+                              ["part.stl"], {}),
+    "geometry_compare": ("Compare two revisions of a mesh, in file order (old, then new): what changed in size, volume "
+                         "and shape.", ["old.stl", "new.stl"], {}),
+    "geometry_reference": ("Compare a mesh with a reference by their silhouettes, in file order (the mesh, then the "
+                           "reference).", ["part.stl", "reference.stl"], {}),
+    "cad_evaluate": ("Build a parameterised CAD solid (CadQuery) from a JSON recipe of steps (boxes, holes, fillets, "
+                     "booleans, transforms, profile extrusions) and report its size and volume.", [], _BOX_RECIPE),
+    "cad_import": ("Import a STEP file as a CAD solid the other cad_* operations can modify.", ["part.step"], {}),
+    "cad_inspect": ("Inspect a CAD solid, from a recipe or a STEP file alone: size, volume, faces.", ["part.step"], {}),
+    "cad_parameters": ("List a recipe's parameters, the numbers that can be edited, and their values.", [], _BOX_RECIPE),
+    "cad_section": ("Cut a CAD solid with a plane and report the section.", [], _BOX_RECIPE),
+    "cad_export": ("Export a CAD solid as STEP, STL and 3MF files.", [],
+                   {"recipe": [{"op": "box", "size": [10, 20, 3]}], "formats": ["step", "stl", "3mf"]}),
+    "blender_build": ("Build a Blender scene (.blend) from an editable JSON scene graph: meshes, curves, transforms, "
+                      "modifiers, materials, cameras and lights.", [], _BOX_SCENE),
+    "blender_inspect": ("Inspect a scene graph's geometry in Blender: objects, sizes, vertices and materials.", [],
+                        _BOX_SCENE),
+    "blender_render": ("Render a scene graph to a PNG with Cycles on the CPU.", [],
+                       {"objects": [{"type": "box", "size": [10, 20, 3]}], "resolution": 128, "samples": 1}),
+    "blender_multiview": ("Render the standard views of a scene graph: clay, colour or wireframe.", [], _BOX_SCENE),
+    "blender_turntable": ("Render turntable frames around a scene graph.", [], _BOX_SCENE),
+    "blender_export": ("Export a scene graph as BLEND, GLB, OBJ or STL.", [], _BOX_SCENE),
+}
+Operation = Literal[tuple(OPERATIONS)]  # type: ignore[valid-type]
+
+SERVICE_NOTE = (
+    "Geometry (the lab's geometry worker, one job at a time): " + ", ".join(n for n in OPERATIONS if n.startswith("geometry_"))
+    + " check meshes; " + ", ".join(n for n in OPERATIONS if n.startswith("cad_"))
+    + " build, read, cut and export CAD solids (STEP, STL, 3MF); " + ", ".join(n for n in OPERATIONS if n.startswith("blender_"))
+    + " build, inspect, render and export Blender scenes from a JSON scene graph. Each starts a job and gives its id; "
+    "geometry_status, geometry_result (the report, and the files saved in the workspace with their sha256) and "
+    "geometry_cancel follow it, and geometry_submit starts any of them by operation name. Inputs are workspace files "
+    "and a params object; units are mm."
+)
+
+
+def enabled() -> bool:
+    return bool(WORKER_URL)
+
+
+def _fail(kind: str, message: str) -> NoReturn:
+    _note(failure_kind=kind)
+    raise ToolError(message)
+
+
+def _size(count: int) -> str:
+    return f"{count >> 20} MB" if count >= 1 << 20 else f"{count} bytes"
+
+
+def _worker() -> str:
+    """The worker's base address, or a refusal when the server has none."""
+    url = WORKER_URL
+    try:
+        parsed = httpx.URL(url) if url else None
+    except (httpx.InvalidURL, TypeError, ValueError):
+        parsed = None
+    if (parsed is None or parsed.scheme not in ("http", "https") or not parsed.host or parsed.userinfo
+            or parsed.query or parsed.fragment):
+        _fail("disabled", "geometry is not set up on this server (GEOMETRY_WORKER_URL is empty or not an http address)")
+    return url
+
+
+@contextlib.contextmanager
+def _heavy(needed: bool = True) -> Iterator[None]:
+    """The one large-transfer slot this process shares with Sculta's heavy calls."""
+    if not needed:
+        yield
+        return
+    if not _HEAVY.acquire(blocking=False):
+        _fail("busy", "lab-mcp is busy moving another large file (a Sculta or geometry job); try again when it finishes")
+    try:
+        yield
+    finally:
+        _HEAVY.release()
+
+
+# --- checking what goes out --------------------------------------------------------
+
+
+def _plain(name: Any) -> bool:
+    """A flat name the worker takes, and one the workspace keeps as it is."""
+    if not isinstance(name, str) or not _NAME.fullmatch(name) or ".." in name:
+        return False
+    try:
+        return core.safe_name(name) == name
+    except ToolError:
+        return False
+
+
+def _job_id(job_id: Any) -> str:
+    if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        _fail("invalid_input", "id must be the job id a geometry tool gave: 32 lowercase hex digits")
+    _note(job_ref=_ref(job_id))
+    return job_id
+
+
+def _ref(job_id: str) -> str:
+    """What the log keeps of a job id: enough to join one job's lines, not enough to fetch its result."""
+    return hashlib.sha256(job_id.encode()).hexdigest()[:16]
+
+
+def _params(params: Any) -> bytes:
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        _fail("invalid_input", 'params must be a JSON object, e.g. {} or {"recipe": [...]}')
+    try:
+        data = json.dumps(params, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        _fail("invalid_input", "params must be finite JSON: numbers, text, true/false, null, lists and objects "
+                               "(no NaN or infinity)")
+    if len(data) > MAX_PARAMS_BYTES:
+        _fail("too_large", f"params come to {len(data)} bytes as JSON, over the {_size(MAX_PARAMS_BYTES)} a job takes")
+    _note(params_bytes=len(data))
+    return data
+
+
+def _inputs(files: Any) -> list[tuple[str, Path]]:
+    """The workspace files to send, checked before any is read."""
+    if files is None:
+        files = []
+    if not isinstance(files, (list, tuple)) or not all(isinstance(name, str) for name in files):
+        _fail("invalid_input", 'files must be a list of workspace file names, e.g. ["part.stl"]')
+    if len(files) > MAX_INPUT_FILES:
+        _fail("too_large", f"a job takes at most {MAX_INPUT_FILES} files")
+    folded: dict[str, str] = {}
+    staged: list[tuple[str, Path]] = []
+    total = 0
+    for name in files:
+        if not _plain(name):
+            _fail("invalid_input", "file names for the geometry worker are 1 to 120 ASCII letters, digits, _ . or -, "
+                                   f"starting with a letter or digit and without '..'; {name!r} is not one")
+        if name in folded.values():
+            _fail("invalid_input", f"{name!r} is listed more than once")
+        if name.casefold() in folded:
+            _fail("invalid_input", f"{folded[name.casefold()]!r} and {name!r} differ only in case; the worker would "
+                                   "take them for one file")
+        folded[name.casefold()] = name
+        try:
+            path = core.work_path(name, must_exist=True)
+        except ToolError:
+            _note(failure_kind="invalid_input")
+            raise
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            _fail("invalid_input", f"{name} is not a plain file in the workspace")
+        total += info.st_size
+        if total > MAX_INPUT_BYTES:
+            _fail("too_large", f"the files come to more than {_size(MAX_INPUT_BYTES)}, the most one job takes")
+        staged.append((name, path))
+    return staged
+
+
+def _read_input(name: str, path: Path, budget: int) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        _fail("invalid_input", f"{name} is not a plain file in the workspace")
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            _fail("invalid_input", f"{name} is not a plain file in the workspace")
+        data = stream.read(budget + 1)
+    if len(data) > budget:
+        _fail("too_large", f"the files come to more than {_size(MAX_INPUT_BYTES)}, the most one job takes")
+    return data
+
+
+def _request_body(operation: str, params: bytes, inputs: list[tuple[str, Path]]) -> bytes:
+    """POST /v1/jobs's body, built one file at a time: each is read, encoded and
+    added, so only the body and one file are in memory at once."""
+    parts = [b'{"operation":', json.dumps(operation).encode(), b',"params":', params, b',"files":{']
+    size = sum(map(len, parts)) + 2
+    read = 0
+    for index, (name, path) in enumerate(inputs):
+        data = _read_input(name, path, MAX_INPUT_BYTES - read)
+        read += len(data)
+        encoded = base64.b64encode(data)
+        del data
+        entry = [b"," if index else b"", json.dumps(name).encode(), b':"', encoded, b'"']
+        size += sum(map(len, entry))
+        if size > MAX_REQUEST_BYTES:
+            _fail("too_large", f"the request would be over the geometry worker's limit of {_size(MAX_REQUEST_BYTES)}; "
+                               "send fewer or smaller files")
+        parts += entry
+    parts.append(b"}}")
+    _note(input_files=len(inputs), input_bytes=read)
+    return b"".join(parts)
+
+
+# --- the wire -------------------------------------------------------------------------
+
+
+def _reject_constant(name: str) -> NoReturn:
+    raise ValueError(f"not finite: {name}")
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"not finite: {text}")
+    return value
+
+
+def _decode(data: bytes | bytearray) -> Any:
+    return json.loads(data, parse_constant=_reject_constant, parse_float=_finite)
+
+
+def _bad_answer(what: str) -> NoReturn:
+    _fail("bad_answer", f"unexpected answer from the geometry worker: {what}; nothing was saved")
+
+
+def _json(data: bytes | bytearray) -> Any:
+    try:
+        return _decode(data)
+    except (ValueError, RecursionError):
+        _bad_answer("it is not finite JSON")
+
+
+def _code(data: bytes | bytearray) -> str | None:
+    """The worker's error code, when it is one of its short safe codes."""
+    try:
+        found = _decode(data)
+    except (ValueError, RecursionError):
+        return None
+    code = found.get("error") if isinstance(found, dict) else None
+    return code if isinstance(code, str) and _CODE.fullmatch(code) else None
+
+
+async def _read(response: httpx.Response, limit: int, strict: bool) -> bytearray:
+    declared = response.headers.get("content-length", "")
+    if strict and declared.isdigit() and int(declared) > limit:
+        _fail("too_large", f"the geometry worker's answer is larger than {_size(limit)}; nothing was saved")
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > limit:
+            if strict:
+                _fail("too_large", f"the geometry worker's answer is larger than {_size(limit)}; nothing was saved")
+            body += chunk[: limit - len(body)]
+            break
+        body += chunk
+    return body
+
+
+async def _call(method: str, path: str, *, body: bytes | None = None, limit: int | None = None,
+                timeout: float | None = None, job: bool = True) -> Any:
+    """One worker request with a Content-Length, no redirects and a bounded
+    answer. A refusal becomes a ToolError here; an answer is decoded JSON."""
+    base = _worker()
+    limit = MAX_STATUS_BYTES if limit is None else limit
+    timeout = STATUS_TIMEOUT if timeout is None else timeout
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    run = RUN.get()
+    if run is not None:
+        run.pop("worker_status", None)
+        run["requests"] = run.get("requests", 0) + 1
+    try:
+        async with asyncio.timeout(timeout):
+            async with core.client().stream(method, base + path, content=body, headers=headers, follow_redirects=False,
+                                             timeout=httpx.Timeout(timeout, connect=10)) as response:
+                status = response.status_code
+                _note(worker_status=status)
+                ok = 200 <= status < 300
+                data = await _read(response, limit if ok else MAX_STATUS_BYTES, strict=ok)
+    except (TimeoutError, httpx.TimeoutException):
+        _fail("timeout", f"the geometry worker did not answer in time ({timeout} s); geometry_status tells whether "
+                         "the job still runs")
+    except httpx.HTTPError as exc:
+        _fail("unreachable", f"cannot reach the geometry worker ({type(exc).__name__}); it may be down or restarting")
+    if ok:
+        return _json(data)
+    code = _code(data)
+    _note(worker_error=code)
+    said = f": {code}" if code else ""
+    if status == 404 and job:
+        _fail("not_found", "no job with that id on the geometry worker: the id is wrong, or the job's result has expired")
+    if status == 409:
+        _fail("busy", "the geometry worker is running another job (it runs one at a time); try again when it finishes")
+    if status == 503:
+        _fail("admission", "the geometry worker has no room for this job right now (memory or disk); try again later "
+                           "or with smaller files")
+    if status == 413:
+        _fail("too_large", f"the geometry worker refused the job as too large (files up to {_size(MAX_INPUT_BYTES)} "
+                           f"together, params up to {_size(MAX_PARAMS_BYTES)})")
+    if status == 400:
+        _fail("rejected", f"the geometry worker refused the job{said}")
+    _fail("worker_error", f"the geometry worker answered HTTP {status}{said}")
+
+
+def _job(data: Any, *, job_id: str | None = None, operation: str | None = None) -> dict[str, Any]:
+    """The id, state and operation of a job answer, checked against what was asked."""
+    if not isinstance(data, dict):
+        _bad_answer("it is not a job")
+    found, state, op = data.get("id"), data.get("state"), data.get("operation")
+    if not isinstance(found, str) or not _JOB_ID.fullmatch(found) or (job_id is not None and found != job_id):
+        _bad_answer("the job id is not the one asked for")
+    if not isinstance(state, str) or state not in STATES:
+        _bad_answer("the job state is not one of " + ", ".join(STATES))
+    if not isinstance(op, str) or op not in OPERATIONS or (operation is not None and op != operation):
+        _bad_answer("the job's operation is not the one asked for")
+    _note(job_ref=_ref(found), operation=op, state=state)
+    shown: dict[str, Any] = {"id": found, "state": state, "operation": op}
+    error = data.get("error")
+    if isinstance(error, str) and _CODE.fullmatch(error):
+        _note(worker_error=error)
+        shown["error"] = error
+    return shown
+
+
+def _next(job: dict[str, Any]) -> str:
+    quoted = json.dumps(job["id"])
+    if job["state"] == "running":
+        return (f"geometry_status(id={quoted}) until the state is not running, then geometry_result(id={quoted}); "
+                f"geometry_cancel(id={quoted}) stops it.")
+    if job["state"] == "succeeded":
+        return f"geometry_result(id={quoted}) shows the report and saves the files in the workspace."
+    if job["state"] == "timed_out":
+        return "The job ran out of time and made no result; try smaller inputs or lighter params in a new job."
+    return "The job made no result; change the files or params and start a new job."
+
+
+def _text(shown: dict[str, Any]) -> str:
+    return json.dumps(shown, ensure_ascii=False)
+
+
+# --- results ----------------------------------------------------------------------------
+
+
+def _result_parts(data: dict[str, Any]) -> tuple[dict[str, Any], bytes, list[tuple[str, bytes]]]:
+    """A finished job's report and files, every one checked and decoded before
+    anything is written: a bad answer leaves the workspace as it was."""
+    report = data.get("report")
+    if not isinstance(report, dict):
+        _bad_answer("its report is not a JSON object")
+    report_json = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    if len(report_json) > MAX_REPORT_BYTES:
+        _fail("too_large", f"the job's report is larger than {_size(MAX_REPORT_BYTES)}; nothing was saved")
+    _note(report_bytes=len(report_json))
+    files = data.get("files")
+    if not isinstance(files, dict):
+        _bad_answer("its files are not a map of names to base64")
+    if len(files) > MAX_OUTPUT_FILES:
+        _fail("too_large", f"the job made more than {MAX_OUTPUT_FILES} files; nothing was saved")
+    folded: set[str] = set()
+    estimate = 0
+    for name, encoded in files.items():
+        if not _plain(name) or name.casefold() in folded:
+            _bad_answer("an unsafe file name")
+        folded.add(name.casefold())
+        if not isinstance(encoded, str):
+            _bad_answer("a file that is not base64")
+        estimate += len(encoded) // 4 * 3 - encoded[-2:].count("=")
+    if estimate > MAX_OUTPUT_BYTES:
+        _fail("too_large", f"the job's files are larger than {_size(MAX_OUTPUT_BYTES)} together; nothing was saved")
+    outputs: list[tuple[str, bytes]] = []
+    total = 0
+    for name in list(files):
+        try:
+            blob = base64.b64decode(files.pop(name), validate=True)
+        except (binascii.Error, ValueError):
+            _bad_answer("a file that is not base64")
+        total += len(blob)
+        if total > MAX_OUTPUT_BYTES:
+            _fail("too_large", f"the job's files are larger than {_size(MAX_OUTPUT_BYTES)} together; nothing was saved")
+        outputs.append((name, blob))
+    _note(output_files=len(outputs), output_bytes=total)
+    return report, report_json, outputs
+
+
+def _fit(prefix: str, name: str) -> str:
+    """prefix + name, cut from the front of the name to 120 characters so the
+    worker takes the file back as an input."""
+    return prefix + name[-(120 - len(prefix)):]
+
+
+def _same(path: Path, blob: bytes, digest: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size != len(blob):
+        return False
+    found = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            found.update(chunk)
+    return found.hexdigest() == digest
+
+
+def _keep(primary: str, alternate: Callable[[str], str], blob: bytes) -> tuple[Path, str, bool]:
+    """A workspace file holding blob: the one already there under the job's
+    name or an alternate, or a new one linked into a free name. Nothing is
+    replaced. Returns the path, the sha256 and whether it was written now."""
+    digest = hashlib.sha256(blob).hexdigest()
+    target = core.WORK / primary
+    if _same(target, blob, digest):
+        return target, digest, False
+    shape = re.compile(re.escape(alternate("@@@@@@")).replace("@@@@@@", "[0-9a-f]{6}"))
+    for other in sorted(core.WORK.iterdir()):
+        if shape.fullmatch(other.name) and _same(other, blob, digest):
+            return other, digest, False
+    temporary = core.WORK / f".geometry-{secrets.token_hex(8)}.part"
+    try:
+        with temporary.open("xb") as out:
+            out.write(blob)
+        for name in [primary] + [alternate(secrets.token_hex(3)) for _ in range(8)]:
+            path = core.WORK / name
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                if _same(path, blob, digest):
+                    return path, digest, False
+                continue
+            return path, digest, True
+    except OSError as exc:
+        _fail("workspace_error", f"could not write the job's files into the workspace ({type(exc).__name__})")
+    finally:
+        temporary.unlink(missing_ok=True)
+    _fail("exists", "every name for this file is taken in the workspace; nothing was replaced")
+
+
+def _entry(path: Path, digest: str, new: bool, **extra: Any) -> dict[str, Any]:
+    return {"name": path.name, **extra, "bytes": path.stat().st_size, "sha256": digest,
+            "saved": "new" if new else "already in the workspace", "url": f"{core.PUBLIC_URL}/files/{path.name}"}
+
+
+# --- the tools ----------------------------------------------------------------------------
+
+
+async def _submit(operation: Any, params: Any, files: Any) -> str:
+    _worker()
+    if not isinstance(operation, str) or operation not in OPERATIONS:
+        _fail("invalid_input", "operation must be one of: " + ", ".join(OPERATIONS))
+    _note(operation=operation)
+    params_json = _params(params)
+    inputs = _inputs(files)
+    with _heavy(bool(inputs)):
+        body = _request_body(operation, params_json, inputs)
+        _note(request_bytes=len(body))
+        data = await _call("POST", "/v1/jobs", body=body, timeout=TIMEOUT, job=False)
+        del body
+    job = _job(data, operation=operation)
+    return _text({**job, "next": _next(job)})
+
+
+async def geometry_submit(operation: Operation, params: dict[str, Any] | None = None, files: list[str] | None = None) -> str:
+    """Start a job on the lab's geometry worker by operation name: any geometry_*, cad_* or blender_* operation, the same as calling that tool. files: workspace file names, sent in the order given; params: a JSON object. Gives the job's id, state and operation; then geometry_status(id) and geometry_result(id). Example: geometry_submit(operation="cad_export", params={"recipe":[{"op":"box","size":[10,20,3]}],"formats":["step","stl","3mf"]})."""
+    return await _submit(operation, params, files)
+
+
+async def geometry_status(id: str) -> str:
+    """The state of a geometry job by its id: running, succeeded, failed (with a short error code), timed_out or cancelled. Safe to repeat. Example: geometry_status(id="<the 32 hex digits the starting tool gave>")."""
+    _worker()
+    job_id = _job_id(id)
+    job = _job(await _call("GET", f"/v1/jobs/{job_id}"), job_id=job_id)
+    return _text({**job, "next": _next(job)})
+
+
+async def geometry_result(id: str) -> str:
+    """The result of a finished geometry job by its id: its report and its files, saved in the workspace under names made from the job id, each with its size and sha256. Nothing in the workspace is replaced, and asking again finds the same files instead of writing copies. A running job has no result yet; the worker keeps results for a while only. Example: geometry_result(id="<the 32 hex digits the starting tool gave>")."""
+    _worker()
+    job_id = _job_id(id)
+    with _heavy():
+        data = await _call("GET", f"/v1/jobs/{job_id}/result", limit=MAX_RESPONSE_BYTES, timeout=TIMEOUT)
+        job = _job(data, job_id=job_id)
+        if job["state"] != "succeeded":
+            return _text({**job, "next": _next(job)})
+        report, report_json, outputs = _result_parts(data)
+        del data
+        core.sweep()
+        stem = f"geo-{job_id[:12]}"
+        files, saved, reused = [], 0, 0
+        for name, blob in outputs:
+            path, digest, new = _keep(_fit(f"{stem}-", name), lambda token, n=name: _fit(f"{stem}.{token}-", n), blob)
+            saved, reused = saved + new, reused + (not new)
+            files.append(_entry(path, digest, new, **{"from": name}))
+        _note(saved_files=saved, reused_files=reused)
+        shown: dict[str, Any] = {**job, "files": files}
+        if len(report_json.decode()) <= INLINE_REPORT_CHARS:
+            shown["report"] = report
+        else:
+            path, digest, new = _keep(f"{stem}.report.json", lambda token: f"{stem}.{token}-report.json", report_json)
+            shown["report_file"] = _entry(path, digest, new)
+    shown["next"] = (f"The files are in the workspace (files_list) and are deleted after {core.KEEP_SECONDS // 3600} "
+                     "hours; download what should be kept. Geometry tools take them back as inputs by these names.")
+    return _text(shown)
+
+
+async def geometry_cancel(id: str) -> str:
+    """Stop a running geometry job by its id and give its state afterwards; a finished job stays as it is. Example: geometry_cancel(id="<the 32 hex digits the starting tool gave>")."""
+    _worker()
+    job_id = _job_id(id)
+    job = _job(await _call("POST", f"/v1/jobs/{job_id}/cancel", body=b"{}"), job_id=job_id)
+    return _text({**job, "next": _next(job)})
+
+
+def _operation_tool(operation: str) -> Callable[..., Any]:
+    summary, files, params = OPERATIONS[operation]
+
+    async def start(params: dict[str, Any] | None = None, files: list[str] | None = None) -> str:
+        return await _submit(operation, params, files)
+
+    example = f"Example: {operation}(files={json.dumps(files)}, params={json.dumps(params, separators=(',', ':'))})."
+    start.__name__ = start.__qualname__ = operation
+    start.__doc__ = f"{summary} {_JOB_NOTE} {example}"
+    return start
+
+
+geometry_inspect = _operation_tool("geometry_inspect")
+geometry_measure = _operation_tool("geometry_measure")
+geometry_clearance = _operation_tool("geometry_clearance")
+geometry_collision = _operation_tool("geometry_collision")
+geometry_assembly = _operation_tool("geometry_assembly")
+geometry_thickness = _operation_tool("geometry_thickness")
+geometry_printability = _operation_tool("geometry_printability")
+geometry_compare = _operation_tool("geometry_compare")
+geometry_reference = _operation_tool("geometry_reference")
+cad_evaluate = _operation_tool("cad_evaluate")
+cad_import = _operation_tool("cad_import")
+cad_inspect = _operation_tool("cad_inspect")
+cad_parameters = _operation_tool("cad_parameters")
+cad_section = _operation_tool("cad_section")
+cad_export = _operation_tool("cad_export")
+blender_build = _operation_tool("blender_build")
+blender_inspect = _operation_tool("blender_inspect")
+blender_render = _operation_tool("blender_render")
+blender_multiview = _operation_tool("blender_multiview")
+blender_turntable = _operation_tool("blender_turntable")
+blender_export = _operation_tool("blender_export")
+
+GEOMETRY_TOOLS = [
+    geometry_submit, geometry_status, geometry_result, geometry_cancel,
+    geometry_inspect, geometry_measure, geometry_clearance, geometry_collision, geometry_assembly, geometry_thickness,
+    geometry_printability, geometry_compare, geometry_reference,
+    cad_evaluate, cad_import, cad_inspect, cad_parameters, cad_section, cad_export,
+    blender_build, blender_inspect, blender_render, blender_multiview, blender_turntable, blender_export,
+]
+TOOL_NAMES = frozenset(fn.__name__ for fn in GEOMETRY_TOOLS)
+
+
+def registered_tools() -> list[Callable[..., Any]]:
+    """The tools to register: all of them with a worker address, none without."""
+    return list(GEOMETRY_TOOLS) if enabled() else []
