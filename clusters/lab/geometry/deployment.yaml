@@ -7,13 +7,11 @@ metadata:
   name: geometry
   namespace: geometry
 spec:
-  # Off until the owner turns it on: zero pods, so nothing is pulled,
-  # scheduled or reserved. Turning it on is a commit that makes this 1, then
-  # one that gives lab-mcp the worker's address, in that order
-  # (docs/runbooks/geometry-worker.md). It is never set above 1. One job at
-  # a time is a promise of each supervisor about its own pod, not of the
+  # Start one worker before connecting lab-mcp. To stop it, disconnect
+  # lab-mcp first, then set replicas to zero (docs/runbooks/geometry-worker.md).
+  # Never set this above 1. The one-job limit applies per pod, not to the
   # Service: a job and its result live only in the pod that ran it.
-  replicas: 0
+  replicas: 1
   # Recreate orders rollouts only: when the template changes, the old pod is
   # gone before a new one is created, so a rollout never doubles the worker.
   # It fences nothing else. When a pod is deleted, evicted (a kured drain,

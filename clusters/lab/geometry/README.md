@@ -11,10 +11,10 @@ The image, `ghcr.io/baakhoff/geometry:0.1.0`, is built from
 (`python -m geometry_worker`, port 8080) that runs one job at a time in a
 short-lived child process. It holds no credentials and keeps nothing.
 
-**It is off.** The Deployment has zero replicas and lab-mcp's
-`GEOMETRY_WORKER_URL` is empty, so nothing runs, nothing is reserved and the
-tools are not offered. The owner turns it on with two commits, worker
-first, as [the runbook](../../../docs/runbooks/geometry-worker.md) says.
+The Deployment requests one worker. The tools stay hidden while lab-mcp's
+`GEOMETRY_WORKER_URL` is empty. Set the address only after the worker is
+ready, and clear it before scaling down to zero. See
+[the runbook](../../../docs/runbooks/geometry-worker.md) for the order.
 Why it is built this way: [ADR 0011](../../../docs/decisions/0011-geometry-runs-as-a-gated-worker-with-no-network.md).
 
 ## Who reaches it
