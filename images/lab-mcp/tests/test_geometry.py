@@ -327,6 +327,15 @@ def test_the_descriptions_name_what_the_engines_need(name, words):
     assert "Check whether two meshes" not in doc and "other cad_* operations can modify" not in doc
 
 
+def test_the_collision_description_promises_only_what_sampled_poses_show():
+    """The engine samples poses: clear is not certified_clear, and a first contact
+    is proven first only when no earlier interval is left uncertain."""
+    doc = inspect.getdoc(geometry.geometry_collision) or ""
+    for word in ("sampled poses", "clear means", "certified_clear", "uncertain_intervals", "proven_first"):
+        assert word in doc, word
+    assert "and find the first contact" not in doc
+
+
 def test_an_operation_tool_works_over_mcp_and_refuses_untyped_inputs(worker, tmp_path):
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError as SdkToolError

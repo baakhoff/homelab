@@ -115,9 +115,12 @@ OPERATIONS: dict[str, tuple[str, list[str], dict[str, Any]]] = {
     "geometry_clearance": ("Measure the clearance between two meshes, in file order: separated, in contact or "
                            "interfering, the smallest gap, the overlap volume and whether one is inside the other.",
                            ["a.stl", "b.stl"], {}),
-    "geometry_collision": ("Move one mesh past another along a path and find the first contact, in file order (the "
-                           "fixed mesh, then the moving one). params.motion is required: a translate by a vector, or "
-                           "a rotate about an axis by an angle.", ["fixed.stl", "moving.stl"],
+    "geometry_collision": ("Move one mesh past another along a path, in file order (the fixed mesh, then the moving "
+                           "one), and look for the first contact among sampled poses. params.motion is required: a "
+                           "translate by a vector, or a rotate about an axis by an angle. clear means no checked pose "
+                           "touched; only certified_clear proves the whole path free of contact. first_contact "
+                           "brackets the first touching pose found, and its proven_first is false while an earlier "
+                           "interval is left in uncertain_intervals.", ["fixed.stl", "moving.stl"],
                            {"motion": {"type": "translate", "vector": [0, 0, -10]}}),
     "geometry_assembly": ("Check meshes placed together as an assembly, in file order: gaps, contacts and "
                           "interferences between the parts.", ["base.stl", "lid.stl"], {}),

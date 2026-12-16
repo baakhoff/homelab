@@ -251,6 +251,35 @@ def test_the_runbook_steps_move_the_checkout_one_phase_at_a_time(checkout):
     assert back == ORDER[::-1]
 
 
+def emergency_steps():
+    """The "Turning it off" steps the emergency stop sends the reader to, in its order."""
+    text = section(RUNBOOK.read_text(), "Emergency stop")
+    found = re.search(r'(?:steps|commits)\s+(\d+(?:,\s+\d+)*(?:,?\s+and\s+\d+)?)\s+of\s+"Turning\s+it\s+off"', text)
+    assert found, 'the emergency stop names no steps of "Turning it off"'
+    return [int(number) for number in re.findall(r"\d+", found[1])]
+
+
+@pytest.mark.parametrize("start", ["saving", "tools"])
+def test_the_emergency_stop_follows_every_step_of_turning_it_off_in_order(phases, start):
+    """After the immediate stop, the commits it names take saving or tools to off
+    through documented phases only: package saving first, then the URL, then replicas."""
+    _, off = runbook_steps()
+    numbers = emergency_steps()
+    _, seen = walk(phases[start], [off[number - 1] for number in numbers])
+    indexes = [ORDER.index(phase) for phase in seen]
+    assert all(b - a in (0, -1) for a, b in itertools.pairwise(indexes)), seen
+    assert seen[-1] == "off", seen
+    assert numbers == list(range(1, len(off) + 1)), numbers
+    assert off[numbers[0] - 1][0] == SAVE_ENV
+
+
+def test_the_emergency_stop_runs_its_two_commands_one_fence_each():
+    text = section(RUNBOOK.read_text(), "Emergency stop")
+    fences = [block.strip() for block in re.findall(r"^```bash\n(.*?)^```", text, re.M | re.S)]
+    assert fences == ["kubectl -n geometry scale deploy/geometry --replicas=0",
+                      "kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --timeout=2m"]
+
+
 @pytest.mark.parametrize("state", [
     pytest.param((0, SERVICE_URL, "false"), id="tools-without-a-worker"),
     pytest.param((0, SERVICE_URL, "true"), id="saving-without-a-worker"),

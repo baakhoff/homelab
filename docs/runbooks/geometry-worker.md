@@ -145,18 +145,28 @@ previous one: turn it off as above.
 
 ## Emergency stop
 
-A worker that misbehaves is stopped at once with:
+A worker that misbehaves is stopped at once, before any commit, with:
 
 ```bash
 kubectl -n geometry scale deploy/geometry --replicas=0
+```
+
+Then wait until its pod is gone:
+
+```bash
 kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --timeout=2m
 ```
 
 The pod gets SIGTERM: the worker kills the running job at once, deletes its
-storage and exits; one that has not exited 15 seconds later is killed. Flux
-puts `replicas` back to what git says within ten
-minutes, so follow it straight away with commits 2 and 3 of "Turning it
-off". Until then the tools answer that the worker cannot be reached.
+storage and exits; one that has not exited 15 seconds later is killed.
+
+This stop is not in git. Flux puts `replicas` back to what git says within
+ten minutes, and a pod starts again; until `replicas: 0` is applied from
+git, reconciliation can bring the worker back at any time, and the tools
+reach it whenever it runs. So follow the stop straight away with steps 1, 2
+and 3 of "Turning it off", in that order, one commit each, each applied
+before the next: package saving back to `"false"` first, if it is on, then
+the empty `GEOMETRY_WORKER_URL`, then `replicas: 0`.
 
 ## When a replacement is ambiguous
 
@@ -232,7 +242,11 @@ Switched on:
       output files open.
 - [ ] A second job sent while one runs is refused as busy, not queued.
 - [ ] `kubectl -n geometry logs deploy/geometry --tail=50` shows one JSON
-      object per line, metadata only (`listening` first, then `request`,
-      `job_started`, `job_finished`): no file name, no job parameters, no
-      file contents and no exception message.
+      object per line, each with `ts` and an `event` from the worker's log
+      table, metadata only: no file name, no job parameters, no file
+      contents and no exception message. The jobs above show as `request`
+      lines and `job_started`/`job_finished` events, in no fixed order; the
+      refused second job is a `request` with status 409 and no
+      `job_started`. `listening` opens the pod's log and need not be among
+      the last 50 lines.
 - [ ] After the jobs, `kubectl -n geometry get pod` still shows 0 restarts.
