@@ -61,7 +61,7 @@ spec:
             # "true" lets models_package_save add revisions to Manyfold;
             # "false" keeps it off. Separate from MANYFOLD_SAVE_ENABLED.
             - name: MANYFOLD_PACKAGE_SAVE_ENABLED
-              value: "false"
+              value: "true"
           # MCP_TOKEN, the warehouse password and one key per service, all
           # made by hand (README.md). A service whose key is missing is
           # simply not offered; only MCP_TOKEN is required to start.
