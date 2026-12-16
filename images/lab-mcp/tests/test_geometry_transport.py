@@ -297,7 +297,7 @@ def test_a_submit_whose_answer_is_unusable_says_the_job_may_have_started(worker,
 
 
 @pytest.mark.parametrize("status, code, message", [
-    (409, "busy", "running another job"),
+    (409, "busy", "receiving another submission or running another job"),
     (503, "insufficient_memory", "no room"),
     (400, "invalid_params", "refused the job: invalid_params"),
     (413, "files_too_large", "too large"),
@@ -312,7 +312,7 @@ def test_a_refused_submit_is_a_refusal_not_a_lost_job(worker, status, code, mess
 def test_a_refusal_whose_body_breaks_off_is_still_a_refusal(worker):
     # 409 with a Content-Length of 100, then 9 bytes and the connection closes.
     worker.replies.append(lambda h: h.send(409, b'{"error":', {"Content-Length": "100"}))
-    with pytest.raises(core.ToolError, match="running another job") as caught:
+    with pytest.raises(core.ToolError, match="receiving another submission or running another job") as caught:
         run(geometry.cad_evaluate(params={}))
     assert LOST not in str(caught.value)
 
@@ -467,7 +467,7 @@ def test_an_in_memory_refusal_over_the_limit_is_still_a_refusal(tmp_path, monkey
     def respond(request):
         return httpx.Response(409, json={"error": "busy", "pad": "x" * (200 * 1024)})
 
-    with pytest.raises(core.ToolError, match="running another job"):
+    with pytest.raises(core.ToolError, match="receiving another submission or running another job"):
         in_memory(monkeypatch, tmp_path, respond, lambda: geometry.cad_evaluate(params={}))
 
 

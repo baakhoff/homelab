@@ -174,9 +174,10 @@ Limits and safety:
   that name holds other bytes; neither shape can be an output file's
   workspace name, so a report and an output never share a file.
 - Status and cancel wait 30 s for an answer, a submit or a result 120 s.
-  The worker answers 409 while it runs another job, 503 when its memory
-  admission refuses one or it cannot start it or is stopping, 400 or 413
-  for an invalid one and 404 for an unknown or expired id.
+  The worker answers 409 while it receives another submission or runs
+  another job, 503 when its memory admission refuses one or it cannot
+  start it or is stopping, 400 or 413 for an invalid one and 404 for an
+  unknown or expired id.
 
 ### What a geometry call logs
 

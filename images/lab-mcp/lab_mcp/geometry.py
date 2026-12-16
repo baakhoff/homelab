@@ -529,7 +529,8 @@ async def _call(method: str, path: str, *, body: bytes | None = None, limit: int
     if status == 404 and job:
         _fail("not_found", "no job with that id on the geometry worker: the id is wrong, or the job's result has expired")
     if status == 409:
-        _fail("busy", "the geometry worker is running another job (it runs one at a time); try again when it finishes")
+        _fail("busy", "the geometry worker is busy receiving another submission or running another job (it takes one "
+                      "at a time); try again when that is done")
     if status == 503:
         _fail("admission", "the geometry worker has no room for this job right now (memory or disk); try again later "
                            "or with smaller files")

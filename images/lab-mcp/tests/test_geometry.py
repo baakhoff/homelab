@@ -676,7 +676,7 @@ def test_one_large_transfer_at_a_time_in_this_process(worker, tmp_path):
 
 
 @pytest.mark.parametrize("status, body, message", [
-    (409, {"error": "busy"}, "running another job"),
+    (409, {"error": "busy"}, "receiving another submission or running another job"),
     (503, {"error": "admission"}, "no room"),
     (400, {"error": "invalid_params"}, "refused the job: invalid_params"),
     (413, {"error": "too_large"}, "too large"),
