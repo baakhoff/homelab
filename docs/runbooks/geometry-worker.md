@@ -1,10 +1,9 @@
 # Geometry worker: turning it on and off
 
-The worker in [clusters/lab/geometry](../../clusters/lab/geometry/README.md)
-ships switched off on both sides: its Deployment has `replicas: 0`, and
-lab-mcp's Deployment gives it an empty worker address, which keeps the
-geometry tools off. Each switch is a line in git, so turning it on or off is
-a commit to `main` that Flux applies; nothing here is changed with
+The [geometry worker](../../clusters/lab/geometry/README.md) and lab-mcp
+have separate switches. To start from the off state, check for `replicas: 0`,
+an empty worker address and package saving set to `"false"`. Each switch
+is a line in git. Flux applies each commit to `main`; nothing here is changed with
 `kubectl edit`. The owner runs every `kubectl` command below.
 
 The order matters. The worker comes up before lab-mcp is told where it is,
