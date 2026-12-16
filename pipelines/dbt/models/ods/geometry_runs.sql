@@ -88,9 +88,15 @@ select
   ) then raw_failure_kind end as failure_kind,
   case when match(raw_worker_status, '^[1-5][0-9]{2}$') then toUInt16OrNull(raw_worker_status) end as worker_status,
   -- The client's short-code pattern also accepts a private slug or basename.
-  -- Unknown codes are intentionally discarded, even when they match the short-code pattern.
-  case when raw_worker_error in ('not_found', 'busy', 'admission', 'invalid_params', 'too_large', 'internal')
-    then raw_worker_error end as worker_error,
+  -- Match geometry.py's WORKER_ERRORS. Unknown codes are intentionally discarded.
+  case when raw_worker_error in (
+    'invalid_json', 'invalid_request', 'length_required', 'unknown_operation', 'invalid_params', 'invalid_file_name',
+    'invalid_base64', 'not_found', 'method_not_allowed', 'busy', 'request_too_large', 'params_too_large',
+    'too_many_files', 'files_too_large', 'result_unavailable', 'insufficient_memory', 'memory_unknown',
+    'start_failed', 'shutting_down',
+    'invalid_input', 'engine_error', 'engine_unavailable', 'engine_crashed', 'killed', 'memory_limit',
+    'invalid_report', 'invalid_output', 'output_too_large', 'internal_error', 'timeout', 'cancelled'
+  ) then raw_worker_error end as worker_error,
   {% for key, column in counters -%}
   {{ column }},
   {% endfor -%}

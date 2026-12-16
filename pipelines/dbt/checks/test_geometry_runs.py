@@ -29,6 +29,58 @@ def assigned_value(tree, name):
     raise AssertionError(f"Missing emitter assignment: {name}")
 
 
+def emitter_worker_errors():
+    geometry = ast.parse((MCP / "geometry.py").read_text())
+    declaration = assigned_value(geometry, "WORKER_ERRORS")
+    assert isinstance(declaration, ast.Call) and isinstance(declaration.func, ast.Name)
+    assert declaration.func.id == "frozenset" and len(declaration.args) == 1 and not declaration.keywords
+    literals = declaration.args[0]
+    assert isinstance(literals, ast.Set), "Expected literal worker error codes"
+    codes = [ast.literal_eval(item) for item in literals.elts]
+    assert all(isinstance(code, str) for code in codes), "Expected string worker error codes"
+    return codes
+
+
+def failure_values(expr, scope):
+    """Resolve only string literals, both arms of a ternary, or a single prior local assignment."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return {expr.value}
+    if isinstance(expr, ast.IfExp):
+        return failure_values(expr.body, scope) | failure_values(expr.orelse, scope)
+    if isinstance(expr, ast.Name) and isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        writes = [node for node in ast.walk(scope) if isinstance(node, ast.Name) and node.id == expr.id
+                  and isinstance(node.ctx, (ast.Store, ast.Del))]
+        if len(writes) == 1:
+            for statement in scope.body:
+                if isinstance(statement, ast.Assign) and statement.targets == writes and statement.lineno < expr.lineno:
+                    return failure_values(statement.value, scope)
+    raise AssertionError(f"Cannot resolve failure kind on line {expr.lineno}: {ast.unparse(expr)}")
+
+
+def geometry_failures(tree):
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    failures = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in ("_fail", "_note"):
+            continue
+        scope = parents.get(node)
+        while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            scope = parents.get(scope)
+        if node.func.id == "_fail":
+            kind = node.args[0] if node.args else next(kw.value for kw in node.keywords if kw.arg == "kind")
+            failures.update(failure_values(kind, scope))
+        else:
+            for kw in node.keywords:
+                if kw.arg != "failure_kind":
+                    continue
+                # _fail itself forwards its first argument; its callers are checked above.
+                if (isinstance(scope, ast.FunctionDef) and scope.name == "_fail" and parents[node] is scope.body[0]
+                        and isinstance(kw.value, ast.Name) and kw.value.id == scope.args.args[0].arg):
+                    continue
+                failures.update(failure_values(kw.value, scope))
+    return failures
+
+
 def emitter_contract():
     # Read the declarations and emission sites without importing the service.
     geometry = ast.parse((MCP / "geometry.py").read_text())
@@ -46,24 +98,13 @@ def emitter_contract():
                 raise AssertionError(f"Unknown tool declaration for {entry.id}")
             tools.append(ast.literal_eval(factory.args[0]))
     states = ast.literal_eval(assigned_value(geometry, "STATES"))
-    failures = set()
-    forwarded = set(ast.walk(next(node for node in geometry.body
-                                  if isinstance(node, ast.FunctionDef) and node.name == "_fail")))
-    for node in ast.walk(geometry):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-            continue
-        if node.func.id == "_fail":
-            kind = node.args[0] if node.args else next(kw.value for kw in node.keywords if kw.arg == "kind")
-            failures.add(ast.literal_eval(kind))
-        if node.func.id == "_note" and node not in forwarded:
-            failures.update(ast.literal_eval(kw.value) for kw in node.keywords if kw.arg == "failure_kind")
     logged = next(node for node in app.body if isinstance(node, ast.FunctionDef) and node.name == "_logged")
     fallbacks = [ast.literal_eval(node.args[1]) for node in ast.walk(logged)
                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                  and node.func.attr == "setdefault" and len(node.args) == 2
                  and isinstance(node.args[0], ast.Constant) and node.args[0].value == "failure_kind"]
     assert len(fallbacks) == 1, "MCP runner's default failure category changed"
-    return operations, tools, states, failures | set(fallbacks)
+    return operations, tools, states, geometry_failures(geometry) | set(fallbacks)
 
 
 class MaxOrNull:
@@ -155,15 +196,26 @@ class GeometryRuns(unittest.TestCase):
         self.db.execute("insert into logs values (10, 'lab-mcp', 'lab-mcp', '{', 100)")
         self.assertCountEqual([row["tool"] for row in self.rows()], tools)
 
+    def assert_sql_allowlist(self, sql, field, expected):
+        enum = re.search(re.escape(field) + r"\s+in\s+\(([^)]+)\)", sql)
+        if enum is None:
+            self.fail(f"No SQL allowlist for {field}")
+        self.assertCountEqual(ast.literal_eval("(" + enum[1] + ",)"), expected)
+
     def test_allowlists_match_the_emitter(self):
         sql = self.projection()
         fields = ("raw_operation", "JSONExtractString(body, 'tool')", "raw_state", "raw_failure_kind")
         for field, expected in zip(fields, emitter_contract(), strict=True):
             with self.subTest(field=field):
-                enum = re.search(re.escape(field) + r"\s+in\s+\(([^)]+)\)", sql)
-                if enum is None:
-                    self.fail(f"No SQL allowlist for {field}")
-                self.assertCountEqual(ast.literal_eval("(" + enum[1] + ",)"), expected)
+                self.assert_sql_allowlist(sql, field, expected)
+
+    def test_worker_error_allowlist_matches_the_emitter(self):
+        codes = emitter_worker_errors()
+        self.assert_sql_allowlist(self.projection(), "raw_worker_error", codes)
+        for index, code in enumerate(codes):
+            run_id = f"{index:016x}"
+            self.log(run_id, ok=False, run={"run_id": run_id, "worker_error": code})
+        self.assertCountEqual([row["worker_error"] for row in self.rows()], codes)
 
     def test_event_prefilter_matches_core_log_serialization(self):
         self.log("1" * 16)
