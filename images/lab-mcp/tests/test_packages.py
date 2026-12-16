@@ -18,11 +18,11 @@ import os
 import re
 import threading
 from http.server import ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 from PIL import Image
-from test_models import HOSTS, MESH, OLD, TYPES, Fake, Handler, run, sha
+from test_models import EXTERNAL, HOSTS, MESH, OLD, TYPES, Fake, Handler, display, kind, public_id, run, sha
 
 from lab_mcp import core, models, packages, sculta, services
 
@@ -60,6 +60,7 @@ class PackageFake(Fake):
         self.waiting: list[tuple[str, dict]] = []
         self.answers: dict[str, int] = {}  # name ending -> status for an attach naming it
         self.faults: dict[str, int] = {}  # raw name ending -> status for GET and HEAD
+        self.details: dict[str, int | dict] = {}  # file id -> status, or changes to its details (None drops a key)
 
     def attach(self, mid: str, upload: dict) -> str | None:
         name = upload["name"]
@@ -87,6 +88,16 @@ class PackageFake(Fake):
             for e in self.log if e["method"] == "POST" and e["path"] == "/upload"
         ]
 
+    def writes(self) -> list[dict]:
+        return [e for e in self.log if e["method"] not in ("GET", "HEAD")]
+
+    def attaches(self, mid: str) -> list[list[str]]:
+        """The file names of each attach request to the model, in order."""
+        return [
+            [f["name"] for f in json.loads(e["body"])["files"]]
+            for e in self.log if e["method"] == "POST" and e["path"] == f"/models/{mid}/model_files"
+        ]
+
 
 class PackageHandler(Handler):
     def files(self, body: bytes) -> list[dict] | None:
@@ -98,15 +109,38 @@ class PackageHandler(Handler):
             )
         return listed
 
+    def logged(self, fake: "PackageFake", method: str, path: str) -> None:
+        scopes = fake.tokens.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+        fake.log.append({"method": method, "path": path, "query": {}, "scopes": scopes, "body": b"", "headers": {}})
+
     def route(self, method: str) -> None:
         fake: PackageFake = self.server.fake
         path = urlsplit(self.path).path
+        parts = path.strip("/").split("/")
+        if method == "GET" and len(parts) == 4 and parts[0] == "models" and parts[2] == "model_files" and parts[3] in fake.details:
+            with fake.lock:
+                self.logged(fake, method, path)
+                change, stored = fake.details[parts[3]], fake.models[parts[1]]["files"][parts[3]]
+            if isinstance(change, int):
+                return self.reply(change, b"<html>broken</html>", "text/html")
+            mid, fid = parts[1], parts[3]
+            detail = {
+                "@id": f"{EXTERNAL}/models/{mid}/model_files/{fid}", "@type": "3DModel",
+                "name": display(stored["filename"]), "isPartOf": {"@id": f"{EXTERNAL}/models/{mid}", "@type": "3DModel"},
+                "contentUrl": f"{EXTERNAL}/models/{mid}/raw/{quote(stored['filename'], safe='/')}",
+                "encodingFormat": kind(stored["filename"]), "contentSize": len(stored["data"]),
+            }
+            for key, value in change.items():
+                if value is None:
+                    detail.pop(key, None)
+                else:
+                    detail[key] = value
+            return self.json(200, detail)
         fault = next((s for end, s in fake.faults.items() if "/raw/" in path and unquote(path).endswith(end)), None)
         if fault is None or method not in ("GET", "HEAD"):
             return super().route(method)
         with fake.lock:
-            scopes = fake.tokens.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
-            fake.log.append({"method": method, "path": path, "query": {}, "scopes": scopes, "body": b"", "headers": {}})
+            self.logged(fake, method, path)
         self.reply(fault, b"<html>broken</html>", "text/html")
 
 
@@ -215,6 +249,8 @@ def test_the_two_tools_are_exported_for_registration():
     assert [fn.__name__ for fn in packages.PACKAGE_TOOLS] == ["models_package_save", "models_package_verify"]
     assert all(asyncio.iscoroutinefunction(fn) and fn.__doc__ for fn in packages.PACKAGE_TOOLS)
     assert "MANYFOLD_PACKAGE_SAVE_ENABLED=true" in packages.models_package_save.__doc__
+    # Checks before writing cannot exclude another writer; both docstrings say so.
+    assert "another writer" in packages.__doc__ and "another writer" in packages.models_package_save.__doc__
     assert [fn.__name__ for fn in models.MODEL_TOOLS] == ["models_search", "models_get", "models_save"]
 
 
@@ -364,6 +400,71 @@ def test_a_taken_name_is_refused_before_writing(manyfold, workspace, packaging, 
     assert manyfold.uploaded() == [] and manyfold.stored(mid) == {f"{STEM}.{REV}.manifest.txt": b"someone else's\n"}
 
 
+TAKEN = {
+    # Listed with its exact name, but its bytes are gone: a raw HEAD answers 404, yet the attach would replace it.
+    "bytes-missing": (f"{STEM}.{REV}.qa.txt", {".qa.txt": 404}),
+    "other-case": (f"{STEM.upper()}.{REV}.QA.TXT", {}),
+    "compatibility-form": (f"{STEM}.{REV}.\uff51\uff41.txt", {}),  # fullwidth "qa"
+    "route-alias": (f"{STEM}.{REV}.qa", {}),  # what get_file tries for .../qa.txt split as filename + format
+    "route-taken-over": (f"{STEM}.{REV}.qa.txt.bak", {}),  # its own raw route could reach the new file
+}
+
+
+@pytest.mark.parametrize("case", TAKEN, ids=list(TAKEN))
+def test_a_listed_name_a_new_file_would_replace_or_shadow_stops_the_save_before_uploading(
+    manyfold, workspace, packaging, monkeypatch, case,
+):
+    name, faults = TAKEN[case]
+    monkeypatch.setattr(packages, "_package_tag", lambda: REV)
+    original = b"someone else's bytes\n"
+    mid = manyfold.add_model("Wall bracket", files=[(name, original), ("photo.png", SHOT)])
+    manyfold.faults.update(faults)
+    message = refused(model_id=mid)
+    assert message.startswith("NOT SAVED:") and "already has a file named" in message and repr(name) in message
+    assert "Nothing was uploaded" in message
+    assert manyfold.uploaded() == [] and manyfold.writes() == [] and manyfold.token_requests == ["read"]
+    assert not manyfold.requests("HEAD")  # settled by the model-bound file list, not by raw HEAD answers
+    assert manyfold.stored(mid) == {name: original, "photo.png": SHOT}
+
+
+DETAILS = {
+    "unavailable": 404,
+    "broken": 500,
+    "other-type": {"encodingFormat": "model/x-other"},
+    "other-name": {"name": "Something Else"},
+    "other-model": {"isPartOf": {"@id": f"{EXTERNAL}/models/bcdfghjklmnp", "@type": "3DModel"}},
+    "no-model": {"isPartOf": None},
+    "no-content-url": {"contentUrl": None},
+    "foreign-content-url": {"contentUrl": f"{EXTERNAL}/models/bcdfghjklmnp/raw/notes.txt"},
+}
+
+
+@pytest.mark.parametrize("case", DETAILS, ids=list(DETAILS))
+def test_incomplete_or_mismatched_file_details_stop_the_save_before_uploading(manyfold, workspace, packaging, case):
+    mid = manyfold.add_model("Wall bracket", files=[("photo.png", SHOT), ("notes.txt", b"synthetic\n")])
+    manyfold.details[manyfold.file_id(mid, "notes.txt")] = DETAILS[case]
+    message = refused(model_id=mid)
+    assert message.startswith("NOT SAVED:") and "Nothing was uploaded" in message
+    assert manyfold.uploaded() == [] and manyfold.writes() == [] and manyfold.token_requests == ["read"]
+    assert manyfold.stored(mid) == {"photo.png": SHOT, "notes.txt": b"synthetic\n"}
+
+
+def test_two_listed_files_with_one_name_stop_the_save_before_uploading(manyfold, workspace, packaging):
+    mid = manyfold.add_model("Wall bracket", files=[("notes.txt", b"one\n")])
+    manyfold.models[mid]["files"][public_id()] = {"filename": "notes.txt", "data": b"two\n"}
+    message = refused(model_id=mid)
+    assert message.startswith("NOT SAVED:") and "more than one file" in message and "Nothing was uploaded" in message
+    assert manyfold.uploaded() == [] and manyfold.writes() == []
+
+
+def test_a_malformed_file_list_stops_the_save_before_uploading(manyfold, workspace, packaging, monkeypatch):
+    mid = manyfold.add_model("Wall bracket", files=[("notes.txt", b"one\n")])
+    monkeypatch.setattr(models, "_model_parts", lambda *_: (_ for _ in ()).throw(core.ToolError("hasPart is malformed")))
+    message = refused(model_id=mid)
+    assert "hasPart is malformed" in message and "Nothing was uploaded" in message
+    assert manyfold.uploaded() == [] and manyfold.writes() == []
+
+
 def test_a_refused_upload_adds_nothing(manyfold, workspace, packaging):
     manyfold.patch_status = 500
     message = refused()
@@ -371,20 +472,54 @@ def test_a_refused_upload_adds_nothing(manyfold, workspace, packaging):
     assert manyfold.models == {} and not [e for e in manyfold.log if e["path"] == "/models"]
 
 
-def test_an_unclear_new_model_is_not_retried_and_gets_no_manifest(manyfold, workspace, packaging):
-    manyfold.create_status = 500
+def test_a_refused_new_model_is_not_sent_again_and_claims_nothing_beyond_the_answer(manyfold, workspace, packaging):
+    manyfold.create_status = 422
     message = refused()
-    assert message.startswith("UNKNOWN:") and "not retried" in message and "no manifest" in message
-    assert len([e for e in manyfold.log if e["method"] == "POST" and e["path"] == "/models"]) == 1
+    assert message.startswith("NOT SAVED:") and "HTTP 422" in message and "not sent again" in message
+    assert "Nothing was added" not in message and "save again" not in message.lower()
+    assert [e["path"] for e in manyfold.writes() if not e["path"].startswith("/upload")] == ["/models"]
     assert not any(name.endswith(".manifest.txt") for name in manyfold.uploaded())
+
+
+def test_a_refused_attach_to_an_existing_model_is_not_sent_again(manyfold, workspace, packaging):
+    mid = manyfold.add_model("Wall bracket", files=[("photo.png", SHOT)])
+    manyfold.attach_status = 403
+    message = refused(model_id=mid)
+    assert message.startswith("NOT SAVED:") and "HTTP 403" in message and "not sent again" in message
+    assert "Nothing was added" not in message and "save again" not in message.lower()
+    assert len(manyfold.attaches(mid)) == 1
+    assert not any(name.endswith(".manifest.txt") for name in manyfold.uploaded())
+    assert manyfold.stored(mid) == {"photo.png": SHOT}
+
+
+def test_a_model_created_despite_an_error_answer_is_not_retried_and_no_new_save_is_advised(manyfold, workspace, packaging):
+    manyfold.create_status = 500  # the fake still creates the model and queues its files, as Manyfold can
+    message = refused()
+    assert message.startswith("UNKNOWN:") and "not repeated" in message and "no manifest" in message
+    # A search that misses the model is not taken as proof that it was not made.
+    assert "does not find" in message and "save again" not in message.lower()
+    rev = PACKAGE_REV.search(message)[0]
+    writes = manyfold.writes()
+    assert [e["path"] for e in writes if e["path"] == "/models"] == ["/models"]
+    assert writes[-1]["path"] == "/models"  # nothing was written after the unclear answer
+    assert not any(e["path"].endswith("/model_files") for e in writes)
+    assert sorted(manyfold.uploaded()) == sorted(content(rev))  # the manifest was never uploaded
+    manyfold.run_jobs()
+    (mid,) = manyfold.models
+    assert set(manyfold.stored(mid)) == set(content(rev))  # the model exists after all, without a manifest
+    report = verify(mid, rev, "0" * 64)
+    assert report.startswith("NOT VERIFIED:") and "manifest: absent" in report
+    assert report.count("no manifest lists it") == len(content(rev))
 
 
 def test_content_that_reads_back_different_gets_no_manifest(manyfold, workspace, packaging):
     manyfold.corrupt.add(".preview.png")
     message = refused()
-    assert message.startswith("NOT SAVED:") and "MISMATCH" in message and "manifest was not written" in message
+    assert message.startswith("NOT SAVED:") and "MISMATCH" in message and "manifest was not uploaded" in message
+    assert "save again" not in message.lower()
     assert not any(name.endswith(".manifest.txt") for name in manyfold.uploaded())
     (mid,) = manyfold.models
+    assert manyfold.attaches(mid) == []  # created with its files once; nothing attached afterwards
     rev = PACKAGE_REV.search(message)[0]
     later = verify(mid, rev, "0" * 64)
     assert later.startswith("NOT VERIFIED:") and "manifest: absent" in later and "no manifest lists it" in later
@@ -392,18 +527,22 @@ def test_content_that_reads_back_different_gets_no_manifest(manyfold, workspace,
 
 def test_a_content_file_that_never_arrives_gets_no_manifest(manyfold, workspace, packaging, monkeypatch):
     monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 0.5)
+    mid = manyfold.add_model("Wall bracket")
     manyfold.never.add(".bracket.step")
-    message = refused()
+    message = refused(model_id=mid)
     assert message.startswith("NOT SAVED:") and "pending" in message and "6 of 7 files" in message
+    assert "save again" not in message.lower() and "may still arrive" in message
     assert not any(name.endswith(".manifest.txt") for name in manyfold.uploaded())
+    assert len(manyfold.attaches(mid)) == 1  # one attach, never repeated
 
 
 def test_a_late_manifest_is_pending_and_verifies_once_it_arrives(manyfold, workspace, packaging, monkeypatch):
     monkeypatch.setattr(models, "SAVE_WAIT_SECONDS", 0.5)
     manyfold.held.add(".manifest.txt")
     message = refused()
-    assert message.startswith("PENDING:") and "Before saving again" in message
+    assert message.startswith("PENDING:") and "it was not sent again" in message and "save again" not in message.lower()
     mid, rev, digest = call_in(message)
+    assert manyfold.attaches(mid) == [[f"{STEM}.{rev}.manifest.txt"]]  # attached once, not repeated
     assert verify(mid, rev, digest).startswith("NOT VERIFIED:")
     manyfold.release()
     assert verify(mid, rev, digest).startswith(f"VERIFIED: package {rev}")
@@ -414,17 +553,35 @@ def test_unclear_attach_answers_are_settled_by_reading_back(manyfold, workspace,
     manyfold.answers = {"": 502}
     out = save(model_id=mid)
     assert out.startswith("Saved package") and "only reading back tells" in out
+    rev = PACKAGE_REV.search(out)[0]
+    # Each attach was sent once, whatever it answered.
+    assert manyfold.attaches(mid) == [list(content(rev)), [f"{STEM}.{rev}.manifest.txt"]]
+    assert len(manyfold.uploaded()) == len(content(rev)) + 1
     assert verify(*call_in(out)).startswith("VERIFIED: ")
 
 
-def test_a_refused_manifest_leaves_an_incomplete_package_that_never_verifies(manyfold, workspace, packaging):
+def test_a_refused_manifest_points_to_a_read_only_check_not_a_new_save(manyfold, workspace, packaging):
     mid = manyfold.add_model("Wall bracket")
     manyfold.answers = {".manifest.txt": 422}
     message = refused(model_id=mid)
     assert message.startswith("NOT SAVED:") and "refused to add its manifest" in message
-    rev = PACKAGE_REV.search(message)[0]
-    assert set(manyfold.stored(mid)) == set(content(rev))
-    assert verify(mid, rev, "1" * 64).startswith("NOT VERIFIED:")
+    assert "save again" not in message.lower()
+    found, rev, digest = call_in(message)
+    assert found == mid and set(manyfold.stored(mid)) == set(content(rev))
+    assert manyfold.attaches(mid) == [list(content(rev)), [f"{STEM}.{rev}.manifest.txt"]]
+    report = verify(mid, rev, digest)
+    assert report.startswith("NOT VERIFIED:") and "manifest: absent" in report
+
+
+def test_a_manifest_that_reads_back_different_is_not_retried(manyfold, workspace, packaging):
+    mid = manyfold.add_model("Wall bracket")
+    manyfold.corrupt.add(".manifest.txt")
+    message = refused(model_id=mid)
+    assert message.startswith("NOT SAVED:") and "different bytes for its manifest" in message
+    assert "save again" not in message.lower()
+    _, rev, digest = call_in(message)
+    assert len(manyfold.attaches(mid)) == 2 and manyfold.uploaded().count(f"{STEM}.{rev}.manifest.txt") == 1
+    assert "MISMATCH" in verify(mid, rev, digest)
 
 
 def test_a_final_check_that_cannot_read_the_model_is_not_verified(manyfold, workspace, packaging, monkeypatch):
@@ -438,7 +595,9 @@ def test_a_final_check_that_cannot_read_the_model_is_not_verified(manyfold, work
     monkeypatch.setattr(models, "_existing_model", failing_after_the_manifest)
     message = refused()
     assert message.startswith("NOT VERIFIED:") and "could not read the model" in message
+    assert "save again" not in message.lower() and "saving again" not in message.lower()
     mid, rev, digest = call_in(message)
+    assert manyfold.attaches(mid) == [[f"{STEM}.{rev}.manifest.txt"]]
     monkeypatch.setattr(models, "_existing_model", real)
     assert verify(mid, rev, digest).startswith(f"VERIFIED: package {rev}")
 

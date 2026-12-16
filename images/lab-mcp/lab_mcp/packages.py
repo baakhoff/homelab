@@ -16,6 +16,21 @@ p20261216T120000Z-1a2b3c4d. Every request goes through the Manyfold helpers
 in models.py, to the fixed Manyfold address only. Saving is off unless the
 server has MANYFOLD_PACKAGE_SAVE_ENABLED=true as well as
 MANYFOLD_SAVE_ENABLED=true. See images/lab-mcp/packages.md.
+
+Manyfold's import job replaces a file that has the same name, so before
+anything is uploaded to an existing model its complete file list is read and
+every file is tied, through its own details, to one exact name in this
+model. A new name that matches one of them (ignoring case and Unicode form),
+or that shares a raw download route with one, stops the save. A model whose
+list or details are incomplete or disagree stops it too. A raw HEAD that
+answers 404 is never taken as proof that a name is free, because a listed
+file whose bytes are missing answers 404 as well.
+
+Limit: no check made before writing can exclude another writer adding such
+a name between the check and the attach. The 32 random bits in each revision
+make that unlikely, not impossible, and verification reports what Manyfold
+then holds. An answer that leaves the outcome of a write unclear is never
+retried: it is settled by reading back, or reported as UNKNOWN or PENDING.
 """
 
 from __future__ import annotations
@@ -27,7 +42,9 @@ import re
 import secrets
 import stat
 import time
+import unicodedata
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -230,24 +247,101 @@ def _exports(named: list[tuple[str, str, str]], budget: int) -> list[tuple[str, 
     return found
 
 
+# --- names in a model ----------------------------------------------------------------
+
+
+def _fold(name: str) -> str:
+    """A name as a lookup that ignores case and Unicode form would see it."""
+    return unicodedata.normalize("NFKC", name).casefold()
+
+
+def _route_keys(name: str) -> set[str]:
+    """The stored names a raw read of `name` may return: itself, or what Manyfold's get_file
+    tries when the route splits off the last extension as a format (models._raw_aliases)."""
+    folded = _fold(name)
+    return {folded, *models._raw_aliases(folded)}
+
+
+def _clash(name: str, others: Iterable[str]) -> str:
+    """The first other name that `name` would replace, or whose raw route and `name`'s could reach each other."""
+    folded, keys = _fold(name), _route_keys(name)
+    return next((other for other in others if _fold(other) in keys or folded in _route_keys(other)), "")
+
+
+async def _exact_names(model_id: str, listed: dict[str, dict[str, Any]]) -> tuple[dict[str, str], str]:
+    """Every listed file's exact name, from its own details bound to this model; or why not all of them.
+
+    A file counts only when its details name the same file id in this model, belong to this model
+    (isPartOf), give a raw address inside it, and agree with the file list on name and type.
+    """
+    if len(listed) > models._EXACT_DETAILS:
+        return {}, f"too many files for a complete exact-name check (limit {models._EXACT_DETAILS})"
+    model_path = f"/models/{model_id}"
+    names, problems = {}, []
+    for fid, name, detail, problem in await models._exact_files(model_id, list(listed)):
+        part_of = detail.get("isPartOf")
+        if problem:
+            problems.append(f"file {fid}: {problem}")
+        elif detail.get("encodingFormat") != listed[fid]["encodingFormat"]:
+            problems.append(f"file {fid}: its type differs between the file list and its details")
+        elif detail.get("name") != listed[fid]["name"]:
+            problems.append(f"file {fid}: its name differs between the file list and its details")
+        elif not isinstance(part_of, dict) or models._resource_path(part_of.get("@id")) != model_path:
+            problems.append(f"file {fid}: its details do not name this model as its own")
+        else:
+            names[fid] = name
+    if problems:
+        return names, f"the exact file listing is incomplete or inconsistent ({len(problems)} file(s); {problems[0]})"
+    twice = sorted(name for name, count in Counter(names.values()).items() if count > 1)
+    if twice:
+        return names, f"more than one file is named {twice[0]!r}"
+    return names, ""
+
+
 # --- writing -------------------------------------------------------------------------
 
 
 async def _check_existing(model_id: str, parts: list[models._Part], manifest_name: str) -> str:
-    """The model can hold the package and still be checked exactly, and none of its names is taken."""
+    """Before any upload: the whole model is tied to exact names, and no new name is taken.
+
+    Every listed file must have one exact, model-bound name (see _exact_names). A new name must not
+    equal any of them or Manyfold's special files when case and Unicode form are ignored, since
+    the attach would replace that file, nor share a raw download route with one. The raw HEAD
+    check of models._check_target runs afterwards as a second layer only. None of this can exclude
+    another writer between this check and the attach.
+    """
+    stop = "Nothing was uploaded."
     try:
         model = await models._existing_model(model_id)
         listed = models._model_parts(model_id, model)
     except ToolError as exc:
-        raise ToolError(f"{exc}. Nothing was saved.")
-    count = len(listed) + len(parts) + 1
+        raise ToolError(f"NOT SAVED: {exc}. {stop}")
+    new_names = [part.filename for part in parts] + [manifest_name]
+    count = len(listed) + len(new_names)
     if count > models._EXACT_DETAILS:
         raise ToolError(
-            f"model {model_id} has {len(listed)} files; with this package's {len(parts) + 1} it would hold {count}, "
-            f"more than the {models._EXACT_DETAILS} files a package can be verified against exactly. Nothing was "
-            "saved. Save the package as a new model (without model_id) instead."
+            f"NOT SAVED: model {model_id} has {len(listed)} files; with this package's {len(new_names)} it would hold "
+            f"{count}, more than the {models._EXACT_DETAILS} files a package can be verified against exactly. {stop} "
+            "Save the package as a new model (without model_id) instead."
         )
-    await models._check_target(model_id, [*parts, models._Part("manifest", manifest_name, b"")])
+    names, problem = await _exact_names(model_id, listed)
+    if problem:
+        raise ToolError(
+            f"NOT SAVED: model {model_id}: {problem}, so it cannot be ruled out that a new file would replace one of "
+            f"its files. {stop}"
+        )
+    existing = [*names.values(), *sorted(models._SPECIAL_FILENAMES)]
+    for name in new_names:
+        taken = _clash(name, existing)
+        if taken:
+            raise ToolError(
+                f"NOT SAVED: model {model_id} already has a file named {taken!r}, and the package's {name!r} would "
+                f"replace it or share its download route (names are compared ignoring case and Unicode form). {stop}"
+            )
+    try:
+        await models._check_target(model_id, [*parts, models._Part("manifest", manifest_name, b"")])
+    except ToolError as exc:
+        raise ToolError(f"NOT SAVED: {exc}. {stop}")
     return str(model.get("name") or "")
 
 
@@ -277,18 +371,21 @@ async def _create(token: str, name: str, files: list[dict[str, str]], tags: list
         errors = models._errors_of(body)
         raise ToolError(
             f"NOT SAVED: Manyfold refused to create the model (HTTP {status}{': ' + errors if errors else ''}). "
-            f"Nothing was added. The API app's owner needs the contributor role and the app needs the write scope; see {models.SETUP}."
+            f"The request was not sent again and no manifest was written, so package {rev} never counts. The API "
+            f"app's owner needs the contributor role and the app needs the write scope; see {models.SETUP}."
         )
     location = urlsplit(answer.get("location", "")).path.rstrip("/")
     model_id = models._id_from(location, "/models/") if status == 201 and location.count("/") == 2 else ""
     if not model_id:
         unclear = unclear or (f"answered HTTP {status}" if status != 201 else "did not say which model it made")
         raise ToolError(
-            f"UNKNOWN: Manyfold {unclear} when asked to create the model {name!r}, so it is not known whether it "
-            f"exists. It was not retried, to avoid a second copy, and no manifest was written, so package {rev} does "
-            f"not count. Its files would be named {stem}.{rev}.*. Look with models_search(query={name!r}); if the "
-            "model is there, models_package_save with its model_id writes a complete package under new names; if it "
-            "is not there after a few minutes, save again."
+            f"UNKNOWN: Manyfold {unclear} when asked to create the model {name!r}. It may have created the model "
+            f"anyway, with the content files of package {rev} (named {stem}.{rev}.*), so the request was not "
+            f"repeated, and no manifest was written: package {rev} never counts. If models_search does not find the "
+            "model, that does not prove it was not created, so do not start a new save on that basis. Look with "
+            f"models_search(query={name!r}); if the model is there, models_get with its id lists its files, and "
+            "models_package_save with that model_id adds a complete package under new names. If it is not there, "
+            "the owner has to look in Manyfold before anything new is saved."
         )
     return model_id
 
@@ -310,7 +407,7 @@ async def models_package_save(
     model_id: str = "",
     tags: list[str] | str | None = None,
 ) -> str:
-    """Save a design into the 3D model library (Manyfold) as one package under new unique names: the editable source (text: Sculta code, a geometry recipe as JSON, ...), params and qa (JSON objects, e.g. the parameters used and inspection results), preview (a workspace PNG) and exports (1 to 8 workspace files: .3mf .stl .step .stp .obj .glb .ply), plus a manifest that pins every file by sha256. Without model_id it makes a new model called `name`; with model_id it adds the package to that model and never replaces its files. Every file is read back before the manifest is written, and the package counts only once the manifest and every file it lists read back exactly. Off unless the server has MANYFOLD_PACKAGE_SAVE_ENABLED=true and MANYFOLD_SAVE_ENABLED=true."""
+    """Save a design into the 3D model library (Manyfold) as one package under new unique names: the editable source (text: Sculta code, a geometry recipe as JSON, ...), params and qa (JSON objects, e.g. the parameters used and inspection results), preview (a workspace PNG) and exports (1 to 8 workspace files: .3mf .stl .step .stp .obj .glb .ply), plus a manifest that pins every file by sha256. Without model_id it makes a new model called `name`; with model_id it adds the package to that model, after checking that none of its files would be replaced. Every file is read back before the manifest is written, and the package counts only once the manifest and every file it lists read back exactly. No check before writing can exclude another writer adding the same names at the same moment. A write whose outcome is unclear is never repeated. Off unless the server has MANYFOLD_PACKAGE_SAVE_ENABLED=true and MANYFOLD_SAVE_ENABLED=true."""
     if not _enabled():
         _note(failure_kind="disabled")
         raise ToolError(
@@ -377,9 +474,10 @@ async def _save_package(
         if 400 <= status < 500:
             errors = models._errors_of(body)
             raise ToolError(
-                f"NOT SAVED: Manyfold refused to add the files to model {model_id} (HTTP {status}"
-                f"{': ' + errors if errors else ''}). Nothing was added. The API app's owner needs permission to edit "
-                f"that model and the app needs the write scope; see {models.SETUP}."
+                f"NOT SAVED: Manyfold refused to add the files of package {rev} to model {model_id} (HTTP {status}"
+                f"{': ' + errors if errors else ''}). The request was not sent again and no manifest was written, so "
+                f"package {rev} never counts. The API app's owner needs permission to edit that model and the app "
+                f"needs the write scope; see {models.SETUP}."
             )
         notes += [note] if note else []
     shown = f"{shown_name!r} [id {model_id}]"
@@ -387,43 +485,46 @@ async def _save_package(
     await models._verify(model_id, parts)
     verified = sum(part.state == "verified" for part in parts)
     if verified < len(parts):
-        again = f' with model_id="{model_id}"'
+        late = any(part.state not in ("verified", "MISMATCH") for part in parts)
         raise ToolError("\n".join([
             f"NOT SAVED: package {rev} was sent to {'a new' if new else 'the existing'} model {shown}, but only "
-            f"{verified} of {len(parts)} files were verified by reading them back, so its manifest was not written "
-            "and the package does not count:",
+            f"{verified} of {len(parts)} files were verified by reading them back, so its manifest was not uploaded "
+            "and the package never counts:",
             *notes,
             *(models._part_line(part) for part in parts),
-            "Nothing was deleted or overwritten. Files that still arrive stay in the model as an incomplete package "
-            "without a manifest, which models_package_verify never reports as verified. To keep the design, call "
-            f"models_package_save again{again}: a new package gets new names and leaves these files alone.",
+            "This save sent no delete or replace request, and nothing was sent again. "
+            + ("Manyfold adds files in background jobs, so a pending file may still arrive. " if late else "")
+            + f"Files of package {rev} stay in the model without a manifest, and models_package_verify never reports "
+            f'them as verified. models_get(model_id="{model_id}") shows what the model holds; a new save would be a '
+            "separate package under new names, not a repeat or completion of this one.",
         ]))
 
     manifest = models._Part("manifest", manifest_name, _manifest(model_id, rev, name, stem, parts))
-    incomplete = (
-        f"so the package does not count. Nothing was deleted or overwritten. Save again with "
-        f'model_id="{model_id}": a new package gets new names and leaves these files alone.'
-    )
+    call = _verify_call(model_id, rev, manifest.sha)
     try:
         upload = await models._upload(token, manifest)
     except models._Refused as exc:
         raise ToolError(
             f"NOT SAVED: package {rev} in model {shown}: every content file was verified, but {exc}, so the manifest "
-            f"was not written and {incomplete}"
+            "was never attached and the package never counts. This save sent no delete or replace request. "
+            f'models_get(model_id="{model_id}") shows what the model holds.'
         )
     status, body, note = await _attach(token, model_id, [{"id": upload, "name": manifest.filename}])
     if 400 <= status < 500:
         errors = models._errors_of(body)
         raise ToolError(
             f"NOT SAVED: package {rev} in model {shown}: every content file was verified, but Manyfold refused to add "
-            f"its manifest (HTTP {status}{': ' + errors if errors else ''}), {incomplete}"
+            f"its manifest (HTTP {status}{': ' + errors if errors else ''}). It was not sent again. Unless Manyfold "
+            "added it anyway, the package does not count; before anything else, this call settles it by reading "
+            f"only: {call}"
         )
     notes += [note] if note else []
     await models._verify(model_id, [manifest])
-    call = _verify_call(model_id, rev, manifest.sha)
     if manifest.state == "MISMATCH":
         raise ToolError("\n".join([
-            f"NOT SAVED: package {rev} in model {shown}: Manyfold holds different bytes for its manifest than were sent, {incomplete}",
+            f"NOT SAVED: package {rev} in model {shown}: Manyfold holds different bytes for its manifest than were "
+            "sent, so the package does not count. The manifest was not sent again, and this save sent no delete or "
+            f"replace request. Read-only check: {call}",
             *notes, models._part_line(manifest),
         ]))
     if manifest.state != "verified":
@@ -431,8 +532,9 @@ async def _save_package(
         raise ToolError("\n".join([
             f"PENDING: package {rev} in model {shown}: every content file was verified by reading it back, but its "
             f"manifest {manifest.filename} was not readable yet{last}. Manyfold adds files in background jobs, so it "
-            f"may still arrive. Before saving again, check in a few minutes with this call (it only reads and is safe "
-            f"to repeat): {call}",
+            "may still arrive; it was not sent again. Check in a few minutes with this call (it only reads and is "
+            f"safe to repeat): {call}. A new save would be a separate package under new names, not a completion of "
+            "this one.",
             *notes,
         ]))
 
@@ -441,15 +543,16 @@ async def _save_package(
     except ToolError as exc:
         raise ToolError(
             f"NOT VERIFIED: package {rev} was written to model {shown} and its manifest read back, but the final "
-            f"read-only check could not read the model ({exc}), so it does not count yet. Nothing was deleted or "
-            f"overwritten. Before saving again, check with: {call}"
+            f"read-only check could not read the model ({exc}), so it does not count yet. This save sent no delete "
+            f"or replace request, and nothing was sent again. Check with this call, which only reads: {call}"
         )
     checks = await _package_checks(model_id, model, rev, manifest.sha)
     ok, report = _report(f"package {rev} of model {shown}", checks, call)
     if not ok:
         raise ToolError(
             f"NOT VERIFIED: package {rev} was written to model {shown}, but the final read-only check did not confirm "
-            f"it, so it does not count yet. Nothing was deleted or overwritten.\n{report}"
+            f"it, so it does not count yet. This save sent no delete or replace request, and nothing was sent "
+            f"again.\n{report}"
         )
     source_ref = checks[1].file_id or checks[1].filename
     lines = [f"Saved package {rev} {'as a new model' if new else 'added to the existing model'} {shown}."]
@@ -647,7 +750,7 @@ def _report(what: str, checks: list[models._Check], call: str) -> tuple[bool, st
 
 
 async def models_package_verify(model_id: str, revision: str, manifest_sha256: str) -> str:
-    """Check a package saved by models_package_save; it only reads, so it is safe to repeat. Give the model_id, the package revision (like p20261216T120000Z-1a2b3c4d) and the manifest_sha256 the save printed. The manifest is read by its exact name, must match that sha256 and name this very model and revision; then every file it lists is read and compared. Reported as VERIFIED only when all match and no other file carries the revision; otherwise NOT VERIFIED with each file as match, MISMATCH, absent (may still be pending), unreadable or unconfirmed. Use it after a save reported PENDING or NOT VERIFIED, before saving again."""
+    """Check a package saved by models_package_save; it only reads, so it is safe to repeat. Give the model_id, the package revision (like p20261216T120000Z-1a2b3c4d) and the manifest_sha256 the save printed. The manifest is read by its exact name, must match that sha256 and name this very model and revision; then every file it lists is read and compared. Reported as VERIFIED only when all match and no other file carries the revision; otherwise NOT VERIFIED with each file as match, MISMATCH, absent (may still be pending), unreadable or unconfirmed. Use it after a save reported PENDING, NOT SAVED or NOT VERIFIED: a new save is always a separate package, never a completion of an earlier one."""
     model_id = models._check_id(model_id)
     rev = _check_package_revision(revision)
     digest = _check_digest(manifest_sha256)
