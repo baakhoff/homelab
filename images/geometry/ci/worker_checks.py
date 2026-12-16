@@ -2,13 +2,16 @@
 
     python worker_checks.py http://127.0.0.1:8080 [--startup-timeout S] [--timeout S] [--job-timeout S]
 
-Standard library only, so it runs in any Python 3.11+ without installing
-anything. CI runs it against the real worker in the image, started with no
-network, from inside the worker's network namespace. Each check pins only
-what contract v1 fixes - the job protocol, millimetres, the 10 x 20 x 3 mm
-box of the minimal examples, the 128 px render - and looks at the files and
-reports the worker really returned. The run stops at the first failure and
-exits 1. It prints check names and short findings, never a payload.
+CI runs it inside the geometry image, against the real worker, started with
+no network, from inside the worker's network namespace. It needs the
+standard library and, to reopen STEP files, the CAD kernel (OCP) the image
+carries; without OCP the STEP check fails rather than passing on less.
+Each check pins only what contract v1 fixes - the job protocol,
+millimetres, the 10 x 20 x 3 mm box of the minimal examples, the 128 px
+render - and opens the files and reports the worker really returned: STEP
+through the CAD kernel, 3MF as a package from its root relationships on.
+The run stops at the first failure and exits 1. It prints check names and
+short findings, never a payload.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import http.client
 import io
 import json
 import math
+import posixpath
 import re
 import struct
 import sys
@@ -29,6 +33,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections import Counter
+from contextlib import contextmanager
 
 CHECK_NAMES = ("startup", "health", "missing-job", "cad-export", "mesh-inspect", "blender-render")
 
@@ -45,6 +50,12 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 MAX_RESPONSE = 68 * 1024 * 1024
 THREEMF_NS = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+OPC_TYPES_NS = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+OPC_RELS_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+START_PART = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
+MODEL_TYPE = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+RELS_TYPE = "application/vnd.openxmlformats-package.relationships+xml"
+THREEMF_UNITS = ("micron", "millimeter", "centimeter", "inch", "foot", "meter")
 
 
 class CheckFailed(AssertionError):
@@ -59,6 +70,25 @@ def expect(condition, message):
 # -- HTTP -------------------------------------------------------------------
 
 
+def _finite_float(text):
+    value = float(text)
+    expect(math.isfinite(value), f"JSON number {text[:24]} is not finite as a double")
+    return value
+
+
+def _finite_int(text):
+    value = int(text)
+    try:
+        float(value)
+    except OverflowError:
+        raise CheckFailed(f"JSON number {text[:24]}... is not finite as a double") from None
+    return value
+
+
+def _no_constant(name):
+    raise CheckFailed(f"JSON constant {name} is not a finite number")
+
+
 class Response:
     def __init__(self, status, headers, body):
         self.status = status
@@ -70,9 +100,13 @@ class Response:
         return self.headers.get("content-type", "")
 
     def json(self, what):
+        """The body as JSON, refusing NaN, the infinities and any number a
+        double cannot hold, as strict JSON does."""
         expect(self.content_type.startswith("application/json"), f"{what}: content type {self.content_type!r}, not JSON")
         try:
-            return json.loads(self.body)
+            return json.loads(self.body, parse_float=_finite_float, parse_int=_finite_int, parse_constant=_no_constant)
+        except CheckFailed as e:
+            raise CheckFailed(f"{what}: {e}") from None
         except ValueError as e:
             raise CheckFailed(f"{what}: body is not JSON ({e})") from None
 
@@ -161,7 +195,13 @@ def _matrix(text):
     except ValueError:
         raise CheckFailed("3mf: a transform does not parse") from None
     expect(len(m) == 12 and all(math.isfinite(v) for v in m), "3mf: a transform is not 12 finite numbers")
+    expect(abs(_det(m)) > 1e-12, "3mf: a transform is singular")
     return m
+
+
+def _det(m):
+    return (m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+            + m[2] * (m[3] * m[7] - m[4] * m[6]))
 
 
 def _compose(a, b):
@@ -185,20 +225,84 @@ def _apply(m, p):
 IDENTITY = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0, 0, 0, 0]
 
 
+def _xml(what, data):
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as e:
+        raise CheckFailed(f"3mf: {what} does not parse ({e})") from None
+
+
+def _part_name(target):
+    """The part a relationship of the package root points at, resolved
+    against the root as OPC resolves it: an absolute, case-insensitive
+    name."""
+    parsed = urllib.parse.urlsplit(target)
+    expect(target and not (parsed.scheme or parsed.netloc or parsed.query or parsed.fragment),
+           f"3mf: relationship target {target!r} is not a part of the package")
+    name = posixpath.normpath(posixpath.join("/", urllib.parse.unquote(parsed.path)))
+    expect(name not in ("/", "//") and not name.endswith("/"), f"3mf: relationship target {target!r} names no part")
+    return name
+
+
+def threemf_model(data):
+    """The name and bytes of a 3MF package's model part, found as a consumer
+    finds it: the root relationships' one StartPart relationship to a 3D
+    model names it, wherever it is, and the content types say what it is."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as e:
+        raise CheckFailed(f"3mf: not a ZIP package ({e})") from None
+    with z:
+        expect(z.testzip() is None, "3mf: a member fails its CRC")
+        members = {urllib.parse.unquote(n).lower(): n for n in z.namelist() if not n.endswith("/")}
+
+        def read(name):
+            member = members.get(name.lstrip("/").lower())
+            expect(member, f"3mf: {name} is not in the package")
+            return z.read(member)
+
+        expect("[content_types].xml" in members, "3mf: no [Content_Types].xml, so no part has a content type")
+        types = _xml("[Content_Types].xml", read("[Content_Types].xml"))
+        expect(types.tag == f"{OPC_TYPES_NS}Types", "3mf: [Content_Types].xml is not an OPC content types part")
+        defaults = {d.get("Extension", "").lower(): d.get("ContentType", "") for d in types.findall(f"{OPC_TYPES_NS}Default")}
+        overrides = {o.get("PartName", "").lower(): o.get("ContentType", "") for o in types.findall(f"{OPC_TYPES_NS}Override")}
+
+        def content_type(name):
+            # The extension is what follows the last dot of the last segment: "rels" for "/_rels/.rels".
+            last = name.rsplit("/", 1)[-1]
+            ext = last.rpartition(".")[2].lower() if "." in last else ""
+            return overrides.get(name.lower(), defaults.get(ext, "")).lower()
+
+        expect("_rels/.rels" in members, "3mf: no root relationships part (_rels/.rels), so nothing names the model")
+        expect(content_type("/_rels/.rels") == RELS_TYPE,
+               f"3mf: _rels/.rels has content type {content_type('/_rels/.rels')!r}, expected {RELS_TYPE}")
+        rels = _xml("_rels/.rels", read("/_rels/.rels"))
+        expect(rels.tag == f"{OPC_RELS_NS}Relationships", "3mf: _rels/.rels is not an OPC relationships part")
+        starts = [r for r in rels.findall(f"{OPC_RELS_NS}Relationship") if r.get("Type") == START_PART]
+        expect(len(starts) == 1, f"3mf: {len(starts)} StartPart relationships to a 3D model, expected exactly one")
+        expect(starts[0].get("TargetMode", "Internal") == "Internal",
+               "3mf: the StartPart relationship points outside the package")
+        name = _part_name(starts[0].get("Target", ""))
+        model = read(name)
+        expect(content_type(name) == MODEL_TYPE,
+               f"3mf: the model part {name} has content type {content_type(name)!r}, expected {MODEL_TYPE}")
+        return name, model
+
+
 def threemf_triangles(data):
     """The unit and the world-space triangles of every build item of a 3MF
-    package, components and transforms applied."""
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            expect(z.testzip() is None, "3mf: a member fails its CRC")
-            model = z.read("3D/3dmodel.model")
-    except (zipfile.BadZipFile, KeyError) as e:
-        raise CheckFailed(f"3mf: not a 3MF package ({e})") from None
-    try:
-        root = ET.fromstring(model)
-    except ET.ParseError as e:
-        raise CheckFailed(f"3mf: model does not parse ({e})") from None
-    objects = {o.get("id"): o for o in root.iter(f"{THREEMF_NS}object")}
+    package's model part, components and transforms applied."""
+    name, model = threemf_model(data)
+    root = _xml(f"model part {name}", model)
+    expect(root.tag == f"{THREEMF_NS}model", f"3mf: {name} is not a 3MF core model")
+    required = root.get("requiredextensions", "").split()
+    expect(not required, f"3mf: the model requires extensions {required}, which this check does not read")
+    unit = root.get("unit", "millimeter")
+    expect(unit in THREEMF_UNITS, f"3mf: unit {unit!r} is not a 3MF unit")
+    resources = root.find(f"{THREEMF_NS}resources")
+    build = root.find(f"{THREEMF_NS}build")
+    expect(resources is not None and build is not None, "3mf: the model has no resources or no build")
+    objects = {o.get("id"): o for o in resources.findall(f"{THREEMF_NS}object")}
 
     def flatten(obj_id, m, depth):
         expect(depth < 8 and obj_id in objects, f"3mf: object {obj_id!r} is missing or nested too deep")
@@ -211,52 +315,121 @@ def threemf_triangles(data):
                 idx = [tuple(int(t.get(a, "")) for a in ("v1", "v2", "v3")) for t in mesh.iter(f"{THREEMF_NS}triangle")]
             except ValueError:
                 raise CheckFailed("3mf: a vertex or triangle does not parse") from None
+            expect(all(math.isfinite(c) for v in verts for c in v), "3mf: a vertex is not finite")
             expect(all(0 <= i < len(verts) for t in idx for i in t), "3mf: a triangle names a vertex that does not exist")
+            expect(all(len(set(t)) == 3 for t in idx), "3mf: a triangle's three vertices are not distinct")
             world = [_apply(m, v) for v in verts]
-            tris += [(world[a], world[b], world[c]) for a, b, c in idx]
-        for comp in obj.iter(f"{THREEMF_NS}component"):
+            # A mirroring transform must not turn the shape inside out (3MF core 4.1).
+            order = (0, 2, 1) if _det(m) < 0 else (0, 1, 2)
+            tris += [tuple(world[t[k]] for k in order) for t in idx]
+        components = obj.find(f"{THREEMF_NS}components")
+        for comp in components.findall(f"{THREEMF_NS}component") if components is not None else ():
             local = _matrix(comp.get("transform")) if comp.get("transform") else IDENTITY
             tris += flatten(comp.get("objectid"), _compose(local, m), depth + 1)
         return tris
 
     tris = []
-    for item in root.iter(f"{THREEMF_NS}item"):
+    for item in build.findall(f"{THREEMF_NS}item"):
         m = _matrix(item.get("transform")) if item.get("transform") else IDENTITY
         tris += flatten(item.get("objectid"), m, 0)
     expect(tris, "3mf: the build holds no triangles")
-    return root.get("unit", "millimeter"), tris
+    return unit, tris
 
 
-STEP_ENTITY = re.compile(r"#(\d+)\s*=\s*((?:'[^']*'|[^;'])*);", re.S)
+# Strings (with '' for a quote) and comments, where a '#' is not a reference.
+STEP_TEXT = re.compile(r"'(?:[^']|'')*'|/\*.*?\*/", re.S)
+STEP_ENTITY = re.compile(r"^\s*#(\d+)\s*=([^;]*);", re.M)
+
+
+def step_references(data):
+    """Check that a STEP file is one Part 21 exchange structure in which
+    every entity is defined once and every reference names an entity."""
+    text = data.decode("latin-1")
+    expect(text.lstrip().startswith("ISO-10303-21;"), "step: no ISO-10303-21 header")
+    expect(text.rstrip().endswith("END-ISO-10303-21;"), "step: no END-ISO-10303-21 trailer")
+    text = STEP_TEXT.sub(lambda m: "''" if m.group(0).startswith("'") else " ", text)
+    m = re.search(r"\bDATA\s*;(.*?)\bENDSEC\s*;", text, re.S)
+    expect(m, "step: no DATA section")
+    entities = STEP_ENTITY.findall(m.group(1))
+    expect(entities, "step: the DATA section holds no entities")
+    defined = Counter(int(i) for i, _ in entities)
+    twice = sorted(i for i, n in defined.items() if n > 1)
+    expect(not twice, f"step: #{twice[0] if twice else ''} is defined twice")
+    for i, body in entities:
+        for ref in re.findall(r"#(\d+)", body):
+            expect(int(ref) in defined, f"step: #{i} references #{ref}, which is undefined")
+    return len(entities)
+
+
+@contextmanager
+def _kernel_quiet(messenger):
+    """Keep the kernel's own messages about a bad file off stdout."""
+    printers = messenger.ChangePrinters()
+    saved = [printers.Value(i) for i in range(1, printers.Length() + 1)]
+    printers.Clear()
+    try:
+        yield
+    finally:
+        for printer in saved:
+            printers.Append(printer)
 
 
 def step_solid(data):
-    """The distinct vertex coordinates, the number of faces and the length
-    unit of a STEP file."""
-    text = data.decode("latin-1")
-    expect(text.lstrip().startswith("ISO-10303-21;"), "step: no ISO-10303-21 header")
-    expect("END-ISO-10303-21;" in text, "step: no END-ISO-10303-21 trailer")
-    # Whitespace carries no meaning outside strings, and none is needed in them here.
-    entities = {int(i): re.sub(r"\s+", "", body) for i, body in STEP_ENTITY.findall(text)}
-    points = {}
-    for i, body in entities.items():
-        m = re.fullmatch(r"CARTESIAN_POINT\('[^']*',\(([^)]*)\)\)", body)
-        if m:
-            try:
-                points[i] = tuple(float(v) for v in m.group(1).split(","))
-            except ValueError:
-                raise CheckFailed(f"step: point #{i} does not parse") from None
-    vertices = set()
-    for body in entities.values():
-        m = re.fullmatch(r"VERTEX_POINT\('[^']*',#(\d+)\)", body)
-        if m:
-            expect(int(m.group(1)) in points, f"step: a vertex names a missing point #{m.group(1)}")
-            vertices.add(points[int(m.group(1))])
-    faces = sum(1 for body in entities.values() if body.startswith("ADVANCED_FACE("))
-    lengths = [body for body in entities.values() if "LENGTH_UNIT()" in body]
-    expect(lengths, "step: no length unit")
-    mm = all("SI_UNIT(.MILLI.,.METRE.)" in body for body in lengths)
-    return vertices, faces, "millimetre" if mm else "not millimetre"
+    """Reopen a STEP file with the CAD kernel and return the extents,
+    volume and bounds, in millimetres, of the one closed, valid solid it
+    has to hold."""
+    try:
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepBndLib import BRepBndLib
+        from OCP.BRepCheck import BRepCheck_Analyzer
+        from OCP.BRepGProp import BRepGProp
+        from OCP.GProp import GProp_GProps
+        from OCP.IFSelect import IFSelect_RetDone
+        from OCP.Message import Message
+        from OCP.STEPControl import STEPControl_Reader
+        from OCP.TColStd import TColStd_SequenceOfAsciiString
+        from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
+        from OCP.TopExp import TopExp_Explorer
+    except ImportError as e:
+        raise CheckFailed(f"step: the CAD kernel (OCP) is not importable here ({e}); run the checks in the image") from None
+
+    def shapes(shape, kind):
+        found, explorer = [], TopExp_Explorer(shape, kind)
+        while explorer.More():
+            found.append(explorer.Current())
+            explorer.Next()
+        return found
+
+    with _kernel_quiet(Message.DefaultMessenger_s()):
+        reader = STEPControl_Reader()
+        status = reader.ReadStream("part.step", io.BytesIO(data))
+        expect(status == IFSelect_RetDone, f"step: the CAD kernel cannot read it ({status})")
+        # Read problems (a reference to nothing, a wrong type) are only reported,
+        # and transferring past them is not safe: stop before that.
+        expect(reader.WS().ModelCheckList(False).IsEmpty(True),
+               "step: the CAD kernel's reader reports failures in the file (such as an undefined reference)")
+        lengths, angles, solid_angles = (TColStd_SequenceOfAsciiString() for _ in range(3))
+        reader.FileUnits(lengths, angles, solid_angles)
+        units = {lengths.Value(i).ToCString().lower() for i in range(1, lengths.Length() + 1)}
+        expect(units == {"millimetre"}, f"step: length unit is {', '.join(sorted(units)) or 'missing'}, expected millimetre")
+        reader.SetSystemLengthUnit(1.0)
+        roots = reader.NbRootsForTransfer()
+        expect(roots >= 1 and reader.TransferRoots() == roots, f"step: the CAD kernel transferred no shape of {roots} roots")
+        shape = reader.OneShape()
+    expect(not shape.IsNull(), "step: the CAD kernel found no shape")
+    solids = shapes(shape, TopAbs_SOLID)
+    expect(len(solids) == 1, f"step: {len(solids)} solids, expected exactly one closed solid")
+    solid = solids[0]
+    expect(len(shapes(shape, TopAbs_FACE)) == len(shapes(solid, TopAbs_FACE)), "step: faces outside the solid")
+    expect(all(BRep_Tool.IsClosed_s(s) for s in shapes(solid, TopAbs_SHELL)), "step: the solid's shell is not closed")
+    expect(BRepCheck_Analyzer(shape).IsValid(), "step: the CAD kernel finds the solid invalid")
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(solid, props)
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(solid, box, False, False)
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return (x1 - x0, y1 - y0, z1 - z0), props.Mass(), ((x0, y0, z0), (x1, y1, z1))
 
 
 def _unfilter(kind, line, prior, bpp):
@@ -401,11 +574,14 @@ def has_vector(report, value, tol):
 # -- the job protocol --------------------------------------------------------
 
 
-def job_info(what, resp, status, operation):
+def job_info(what, resp, status, operation, job=None):
+    """A job answer: the expected HTTP status, a well-formed id (the job's
+    own, once it has one) and the operation it was submitted with."""
     expect(resp.status == status, f"{what}: HTTP {resp.status}, expected {status}")
     info = resp.json(what)
     expect(isinstance(info, dict), f"{what}: answer is not a JSON object")
     expect(isinstance(info.get("id"), str) and JOB_ID.fullmatch(info["id"]), f"{what}: id {info.get('id')!r} is not 32 lowercase hex")
+    expect(job is None or info["id"] == job, f"{what}: answered for another job")
     expect(info.get("state") in STATES, f"{what}: unknown state {info.get('state')!r}")
     expect(info.get("operation") == operation, f"{what}: operation {info.get('operation')!r}, expected {operation!r}")
     return info
@@ -422,10 +598,11 @@ def run_job(worker, operation, params, files, job_timeout, poll=0.25):
     while info["state"] == "running":
         expect(time.monotonic() < deadline, f"{operation}: job still running after {job_timeout:g}s")
         time.sleep(poll)
-        info = job_info(f"{operation} status", worker.request(f"{operation} status", "GET", f"/v1/jobs/{job}"), 200, operation)
-        expect(info["id"] == job, f"{operation} status: answered for another job")
+        info = job_info(f"{operation} status", worker.request(f"{operation} status", "GET", f"/v1/jobs/{job}"), 200,
+                        operation, job)
     expect(info["state"] == "succeeded", f"{operation}: job ended {info['state']} ({info.get('error', 'no error code')})")
-    result = job_info(f"{operation} result", worker.request(f"{operation} result", "GET", f"/v1/jobs/{job}/result"), 200, operation)
+    result = job_info(f"{operation} result", worker.request(f"{operation} result", "GET", f"/v1/jobs/{job}/result"), 200,
+                      operation, job)
     expect(result["state"] == "succeeded", f"{operation} result: state {result['state']}")
     report, encoded = result.get("report"), result.get("files")
     expect(isinstance(report, dict), f"{operation} result: report is not a JSON object")
@@ -486,12 +663,10 @@ def check_missing_job(worker):
 
 def check_cad_export(worker, job_timeout):
     _, outputs = run_job(worker, "cad_export", CAD_PARAMS, {}, job_timeout)
-    vertices, faces, unit = step_solid(one_file("cad_export", outputs, (".step", ".stp")))
-    expect(unit == "millimetre", f"step: length unit is {unit}, expected millimetre")
-    expect(faces == 6, f"step: {faces} faces, a box has 6")
-    expect(len(vertices) == 8, f"step: {len(vertices)} vertices, a box has 8")
-    lo, hi = point_bounds(vertices)
-    expect_box("step", tuple(hi[i] - lo[i] for i in range(3)))
+    step = one_file("cad_export", outputs, (".step", ".stp"))
+    step_references(step)
+    extents, volume, (lo, hi) = step_solid(step)
+    expect_box("step", extents, volume)
     stl = stl_triangles(one_file("cad_export", outputs, (".stl",)))
     extents, volume = solid_summary("stl", stl)
     expect_box("stl", extents, volume)
@@ -501,7 +676,7 @@ def check_cad_export(worker, job_timeout):
     extents, volume = solid_summary("3mf", threemf)
     expect_box("3mf", extents, volume)
     expect_same_place("3mf", threemf, (lo, hi))
-    return f"STEP, STL and 3MF of one 10 x 20 x 3 mm box ({len(stl)} STL triangles)"
+    return f"STEP, STL and 3MF of one 10 x 20 x 3 mm, 600 mm3 box ({len(stl)} STL triangles)"
 
 
 def check_mesh_inspect(worker, job_timeout):

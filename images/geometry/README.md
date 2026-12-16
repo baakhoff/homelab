@@ -1,8 +1,8 @@
 # geometry image
 
 The lab's shared geometry worker, `python -m geometry_worker`, with its three
-engines installed beside it: mesh (trimesh, manifold3d, SciPy, Rtree,
-Pillow), CAD (CadQuery on OpenCascade) and Blender (`bpy`, Cycles on the
+engines installed beside it: mesh (manifold3d, SciPy, Pillow), CAD
+(CadQuery on OpenCascade) and Blender (`bpy`, Cycles on the
 CPU). One image, one process listening on 8080, one job at a time; each job
 runs in its own subprocess. This page is about the image: what goes into it,
 why, and how it is checked before it is published.
@@ -43,11 +43,11 @@ numpy. `bpy` 4.5 requires `numpy>=1.26,<2.0`, which every other pin must fit:
 - With `bpy==4.5.17` and `cadquery==2.4.0`, this set resolves together for
   CPython 3.11 on x86-64 Linux (checked with `uv pip compile` for
   `x86_64-manylinux_2_40`): `cadquery-ocp==7.7.2`, `casadi==3.8.2`,
-  `numpy==1.26.4`, `nlopt==2.7.1`, `scipy==1.17.1`, `trimesh==5.2.5`,
-  `manifold3d==4.0.0`, `rtree==1.4.1`, `pillow==13.0.0`, plus `cython`,
-  `ezdxf`, `fonttools`, `multimethod`, `nptyping`, `path`, `pyparsing`,
-  `requests`, `typish`, `typing-extensions`, `zstandard` and requests'
-  four dependencies.
+  `numpy==1.26.4`, `nlopt==2.7.1`, `scipy==1.16.3`, `manifold3d==3.5.5`,
+  `pillow==13.0.0`, plus `cython`, `ezdxf`, `fonttools`, `multimethod`,
+  `nptyping`, `path`, `pyparsing`, `requests`, `typish`,
+  `typing-extensions`, `zstandard` and requests' four dependencies: 24
+  packages in all.
 
 `pip install --only-binary=:all:` stops the build on any package without a
 wheel for this platform, and `pip check` on a broken resolve.
@@ -110,36 +110,57 @@ and CPython its own in `/usr/local/lib/python3.11/LICENSE.txt`.
 
 ## Checks
 
-The checks are in `ci/`. They need only Python's standard library to run
-the checks themselves; their own tests also need pytest and PyYAML:
+The checks are in `ci/`. They need Python's standard library and, to
+reopen STEP files, the CAD kernel (`OCP`, from `cadquery-ocp`) that the
+image carries, so CI runs them and their tests inside the image. Their
+tests also need pytest and PyYAML (`ci/requirements.txt`), which go into a
+test image on top, never into the published one:
 
 | File | What it is |
 |---|---|
-| `worker_checks.py` | the HTTP checks: the contract's minimal examples through a running worker, the files and reports it returns checked |
-| `fake_worker.py` | a stand-in worker on loopback, which can get one thing wrong at a time |
-| `test_worker_checks.py` | each check, passing against the stand-in and failing on its fault |
+| `worker_checks.py` | the HTTP checks: the contract's minimal examples through a running worker, the files and reports it returns reopened and checked |
+| `fake_worker.py` | a stand-in worker on loopback, which can get one thing wrong at a time; its STEP files are written by the CAD kernel |
+| `test_worker_checks.py` | each check, passing against the stand-in and failing on its fault, and the readers on files that are wrong in one way each |
 | `check_ghcr_tag.py` | the publish job's write-once gate: whether GHCR already holds the version |
 | `test_publish.py` | that gate, with a fake registry |
 | `test_manifests.py` | the Dockerfile, the requirements, this README and the workflow read as data, against what this README promises |
 
 `worker_checks.py` waits for `GET /health`, asks for a job that never
 existed (404 with an error code), and then runs three jobs and waits for
-each to succeed:
+each to succeed. Every answer about a job must carry that job's id and the
+operation it was submitted with, and every JSON answer must be strict JSON:
+`NaN`, the infinities and a number too large for a double (`1e400`) fail
+the check.
 
-- `cad_export` of a 10 x 20 x 3 mm box as STEP, STL and 3MF. The STEP must
-  be millimetres with 6 faces and 8 vertices spanning 10 x 20 x 3 mm; the STL
-  and the 3MF (millimetre unit, every member's CRC good) must each be closed,
-  wound outward, 600 mm³, and in the same place as the STEP.
+- `cad_export` of a 10 x 20 x 3 mm box as STEP, STL and 3MF.
+  - STEP: the file is scanned for its header, its trailer and its
+    references (each entity defined once, every reference to an entity
+    that exists), then reopened with the CAD kernel. The kernel must read
+    it without reporting a failure, in millimetres, as exactly one closed,
+    valid solid with no faces outside it, of 10 x 20 x 3 mm and 600 mm³.
+  - 3MF: opened as a package the way a consumer opens it. Every member's
+    CRC is checked; `_rels/.rels` must hold exactly one StartPart
+    relationship to a 3D model, inside the package; the part it names
+    (wherever it is, not only `/3D/3dmodel.model`) must have the 3D model
+    content type in `[Content_Types].xml`. The model must need no
+    extension, use a 3MF unit (millimetres here), and have finite vertices
+    and triangles of three distinct, existing vertices. Build items and
+    components are placed with their transforms; a mirroring transform
+    keeps the shape outward, as the 3MF core specification asks, and a
+    singular one fails.
+  - STL, and the placed 3MF triangles: each closed, wound outward,
+    10 x 20 x 3 mm and 600 mm³, in the same place as the STEP solid.
 - `geometry_inspect` of a binary STL of the same box, made by the check
   itself: the report must hold the volume, 600 mm³, and the extents.
 - `blender_render` of the box at 128 px with one sample: one PNG, 128 px on
   its long side, every chunk's CRC good, and at least 1% of its pixels
   different from the background.
 
-Locally, from the repo root:
+Locally, from the repo root, with the CAD kernel at the version
+`requirements-cad.txt` pins (it has wheels for macOS too):
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 --with-requirements images/geometry/ci/requirements.txt pytest -q -p no:cacheprovider images/geometry/ci
+PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.11 --with-requirements images/geometry/ci/requirements.txt --with cadquery-ocp==7.7.2 pytest -q -p no:cacheprovider images/geometry/ci
 ```
 
 That proves the checks, the gate and the manifests, not the image: there is
@@ -149,20 +170,23 @@ checked in CI.
 ## Build
 
 `.github/workflows/geometry-image.yml`. The build needs `geometry_worker/`
-and `requirements-{art,cad,mesh}.txt` beside the Dockerfile. On a pull
-request that touches `images/geometry/` or the workflow, a GitHub-hosted
-runner:
+and `requirements-{art,cad,mesh}.txt` beside the Dockerfile, and the tests
+need `tests/` and `mesh.md`. On a pull request that touches
+`images/geometry/` or the workflow, a GitHub-hosted runner:
 
 1. builds the image, and checks that the worker, the notices and Blender's
    licence and source are in it and the tests are not, and that it starts
    as uid 10001 with `python -m geometry_worker`;
-2. runs the tests in `ci/` in a disposable Python container;
-3. adds pytest on top of the image (the only thing that needs a network),
-   then runs every test in `images/geometry/tests` inside it: no network,
-   read-only root, `/tmp` the only writable place, no capabilities, 4 CPUs
+2. adds the packages in `ci/requirements.txt` on top of the image (the only
+   step that needs a network), and runs the tests in `ci/` inside it;
+3. runs every test in `images/geometry/tests` inside the same test image,
+   with `mesh.md` mounted at `/app/mesh.md` for the examples `test_mesh.py`
+   runs. Both test steps run with no network, a read-only root, `/tmp` the
+   only writable place and no capabilities, the engine tests with 4 CPUs
    and 6 GiB, as the pod runs. A skipped test fails the step;
-4. starts the real worker the same way, and runs `worker_checks.py` from a
-   container in its network namespace, against `http://127.0.0.1:8080`.
+4. starts the real worker the same way, and runs `worker_checks.py` in the
+   tested image, as the same restricted user, from a container in the
+   worker's network namespace, against `http://127.0.0.1:8080`.
 
 A push to `main` that touches the same paths, or a manual run on `main`,
 also publishes `ghcr.io/baakhoff/geometry:<version>` (the Dockerfile's

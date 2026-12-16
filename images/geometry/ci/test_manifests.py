@@ -180,6 +180,31 @@ def test_the_docs_name_the_pinned_versions_and_the_shipped_source():
     assert sha in notices
 
 
+def notice_packages():
+    """The Python packages THIRD-PARTY-NOTICES lists, bpy (its own section) aside."""
+    text = NOTICES.read_text()
+    section = text.split("Python packages\n", 1)[1].split("\nAn engine that adds a package", 1)[0]
+    return re.findall(r"^  ([a-z0-9][a-z0-9-]*)\s{2,}\S", section, re.M)
+
+
+def test_the_readme_and_the_notices_name_the_same_resolve():
+    readme = README.read_text()
+    m = re.search(r"this set resolves together for(.*?)packages in all\.", readme, re.S)
+    assert m, "README names no resolved set"
+    named = set(re.findall(r"`([a-z0-9-]+)(?:==[^`]+)?`", m.group(1)))
+    count = re.search(r"(\d+)\s*$", m.group(1))
+    assert count, "README gives no package count"
+    total = int(count.group(1))
+    listed = notice_packages()
+    assert listed == sorted(listed) and len(set(listed)) == len(listed)
+    # bpy has a section of its own; requests' four dependencies are listed by name.
+    assert named <= set(listed) and len(listed) + 1 == total
+    assert {"certifi", "charset-normalizer", "idna", "urllib3"} <= set(listed)
+    # The mesh engine uses manifold3d and SciPy; nothing in the image pulls in these.
+    for text in (readme, NOTICES.read_text()):
+        assert not re.search(r"trimesh|rtree", text, re.I)
+
+
 def test_the_readme_lists_the_same_os_packages_as_the_dockerfile():
     table = re.findall(r"^\| `(lib[a-z0-9.+-]+)` \|", README.read_text(), re.M)
     assert set(table) == OS_PACKAGES and len(table) == len(OS_PACKAGES)
@@ -249,24 +274,40 @@ def test_the_workflow_publishes_only_from_main_and_only_the_tested_image(wf):
     assert 'image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/geometry:$GEOMETRY_VERSION"' in push["run"]
 
 
-def test_the_ci_checks_own_tests_run_in_a_disposable_container(wf):
-    run = next(r for r in runs(wf["jobs"]["test"]) if "images/geometry/ci/requirements.txt" in r)
-    assert '"$PYTHON_IMAGE"' in run and "readonly" in run
-    assert "pytest -q -p no:cacheprovider images/geometry/ci" in run
+def test_the_ci_checks_own_tests_run_in_the_test_image_with_the_cad_kernel(wf):
+    # The checks reopen STEP files with the image's OCP, so their tests run
+    # where it is, restricted like the engine tests.
+    steps = runs(wf["jobs"]["test"])
+    built = next(i for i, r in enumerate(steps) if "geometry:tests" in r and "docker build" in r)
+    checked = [i for i, r in enumerate(steps) if "pytest" in r and "images/geometry/ci" in r]
+    assert len(checked) == 1 and checked[0] > built
+    run = steps[checked[0]]
+    for flag in ("--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
+                 "--user 10001:10001", "--tmpfs /tmp:"):
+        assert flag in run, flag
+    assert "src=$PWD,dst=/src,readonly" in run and "geometry:tests" in run
+    assert "python -m pytest -q -p no:cacheprovider -rs images/geometry/ci" in run
+    assert "grep -qi skipped" in run
+    assert "PYTHON_IMAGE" not in yaml.safe_dump(wf)
 
 
 def test_every_engine_and_runtime_test_runs_in_the_image_with_no_network(wf):
     steps = runs(wf["jobs"]["test"])
     built = next(i for i, r in enumerate(steps) if "geometry:tests" in r and "docker build" in r)
-    assert "pip install --no-cache-dir pytest==" in steps[built] and "pip check" in steps[built]
+    # Test-only packages come from the CI checks' own requirements file.
+    assert "--file - images/geometry/ci <<'EOF'" in steps[built]
+    assert "COPY requirements.txt /tmp/ci-requirements.txt" in steps[built]
+    assert "pip install --no-cache-dir -r /tmp/ci-requirements.txt" in steps[built] and "pip check" in steps[built]
     assert "USER 10001:10001" in steps[built]
-    tested = [i for i, r in enumerate(steps) if "geometry:tests" in r and "docker run" in r]
+    tested = [i for i, r in enumerate(steps) if "geometry:tests" in r and "docker run" in r and "/app/tests" in r]
     assert len(tested) == 1 and tested[0] > built
     run = steps[tested[0]]
     for flag in ("--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
                  "--user 10001:10001", "--tmpfs /tmp:", "--memory 6g", "--cpus 4"):
         assert flag in run, flag
     assert "src=$PWD/images/geometry/tests,dst=/app/tests,readonly" in run
+    # test_mesh.py runs the examples in mesh.md, which is not built into the image.
+    assert "src=$PWD/images/geometry/mesh.md,dst=/app/mesh.md,readonly" in run
     assert "python -m pytest -q -p no:cacheprovider -rs tests" in run
     assert "pip" not in run.replace("pip check", "")
     # A test that skips did not run in the image; the step fails on it.
@@ -285,8 +326,12 @@ def test_the_real_worker_runs_restricted_and_is_checked_on_loopback(wf):
     checked = next(i for i, r in enumerate(steps) if "worker_checks.py http://127.0.0.1:8080" in r)
     assert checked > started
     run = steps[checked]
-    assert "--network container:geometry-worker" in run and "--read-only" in run
+    for flag in ("--network container:geometry-worker", "--read-only", "--tmpfs /tmp:", "--user 10001:10001",
+                 "--cap-drop ALL", "--security-opt no-new-privileges"):
+        assert flag in run, flag
     assert "src=$PWD/images/geometry/ci,dst=/ci,readonly" in run
+    # The checks run in the tested image, whose CAD kernel reopens the STEP file.
+    assert re.search(r"geometry:tested \\\n\s*python /ci/worker_checks\.py http://127\.0\.0\.1:8080", run)
     log = next(s for s in wf["jobs"]["test"]["steps"] if "docker logs geometry-worker" in s.get("run", ""))
     assert log["if"] == "always()"
 

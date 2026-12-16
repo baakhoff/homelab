@@ -5,16 +5,22 @@ checks use and answers with real files for the contract's minimal
 examples: a 10 x 20 x 3 mm box as STEP, STL and 3MF, a report on an
 uploaded STL, and a 128 px PNG. Each fault makes it get exactly one thing
 wrong, so a test can show the check that exists for it notices.
+
+The STEP files are written by the CAD kernel (OCP), as the real worker's
+are, so these tests run where the image's kernel is: inside the image.
 """
 
 from __future__ import annotations
 
 import base64
+import functools
 import http.server
 import io
 import json
+import os
 import re
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -23,13 +29,21 @@ import zlib
 
 FAULTS = frozenset({
     "health-500", "health-not-json", "missing-200", "missing-no-error", "accepted-200",
-    "id-format", "operation-echo", "job-failed", "bad-base64", "bad-name", "no-step",
-    "step-header", "step-inch", "step-faces", "step-size", "stl-size", "stl-open",
-    "stl-flipped", "stl-moved", "3mf-unit", "3mf-size", "3mf-crc", "mesh-volume",
-    "mesh-size", "mesh-not-watertight", "mesh-report-list", "no-png", "png-size",
-    "png-crc", "png-blank", "stuck",
+    "id-format", "operation-echo", "status-id", "result-id", "result-operation",
+    "report-nan", "report-infinity", "report-overflow", "job-failed", "bad-base64",
+    "bad-name", "no-step", "step-header", "step-inch", "step-open", "step-size",
+    "step-hollow", "step-two-solids", "step-dangling", "stl-size", "stl-open",
+    "stl-flipped", "stl-moved", "3mf-unit", "3mf-size", "3mf-crc", "3mf-no-rels",
+    "3mf-no-start", "3mf-content-type", "mesh-volume", "mesh-size", "mesh-not-watertight",
+    "mesh-report-list", "no-png", "png-size", "png-crc", "png-blank", "stuck",
 })
 OPERATIONS = ("cad_export", "geometry_inspect", "blender_render")
+
+THREEMF_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+START_PART = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
+THUMBNAIL = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
+MODEL_TYPE = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+RELS_TYPE = "application/vnd.openxmlformats-package.relationships+xml"
 
 
 # -- files ----------------------------------------------------------------
@@ -71,7 +85,10 @@ def read_stl(data):
     return tris
 
 
-def threemf_bytes(tris, unit, item_transform=None, component=False, bad_index=False, corrupt=False):
+def model_xml(tris, unit="millimeter", item_transform=None, component=False, bad_index=False,
+              repeated_index=False, first_x=None, required=None):
+    """A 3MF model part holding `tris` as one mesh object, built as an item
+    (through a component object if asked), with an optional item transform."""
     index, verts, faces = {}, [], []
     for t in tris:
         face = []
@@ -83,8 +100,14 @@ def threemf_bytes(tris, unit, item_transform=None, component=False, bad_index=Fa
         faces.append(face)
     if bad_index:
         faces[-1][2] = len(verts) + 5
+    if repeated_index:
+        faces[-1][2] = faces[-1][1]
+    coords = [[repr(c) for c in v] for v in verts]
+    if first_x is not None:
+        coords[0][0] = first_x
     unit_attr = f' unit="{unit}"' if unit else ""
-    vx = "".join(f'<vertex x="{x!r}" y="{y!r}" z="{z!r}"/>' for x, y, z in verts)
+    extra = f' requiredextensions="{required}" xmlns:{required}="urn:example:geometry-check"' if required else ""
+    vx = "".join(f'<vertex x="{x}" y="{y}" z="{z}"/>' for x, y, z in coords)
     tx = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in faces)
     objects = f'<object id="1" type="model"><mesh><vertices>{vx}</vertices><triangles>{tx}</triangles></mesh></object>'
     item_id = 1
@@ -93,16 +116,43 @@ def threemf_bytes(tris, unit, item_transform=None, component=False, bad_index=Fa
                     '<component objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object>')
         item_id = 2
     transform = f' transform="{" ".join(str(v) for v in item_transform)}"' if item_transform else ""
-    model = (
+    return (
         '<?xml version="1.0" encoding="UTF-8"?>'
-        f'<model{unit_attr} xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        f'<model{unit_attr} xml:lang="en-US" xmlns="{THREEMF_NS}"{extra}>'
         f"<resources>{objects}</resources>"
         f'<build><item objectid="{item_id}"{transform}/></build></model>'
     ).encode()
+
+
+def content_types(defaults=(("rels", RELS_TYPE), ("model", MODEL_TYPE)), overrides=()):
+    ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+    body = "".join(f'<Default Extension="{e}" ContentType="{t}"/>' for e, t in defaults)
+    body += "".join(f'<Override PartName="{p}" ContentType="{t}"/>' for p, t in overrides)
+    return f'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="{ns}">{body}</Types>'.encode()
+
+
+def root_rels(*relationships):
+    """_rels/.rels; each relationship is (target, type) or (target, type, target mode)."""
+    ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    body = ""
+    for i, rel in enumerate(relationships):
+        target, kind, *mode = rel
+        mode_attr = f' TargetMode="{mode[0]}"' if mode else ""
+        body += f'<Relationship Id="rel{i}" Target="{target}" Type="{kind}"{mode_attr}/>'
+    return f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{ns}">{body}</Relationships>'.encode()
+
+
+def opc_package(parts, rels=None, types=None, corrupt=False):
+    """A ZIP package of `parts` ({member name: bytes}) with the given
+    relationships and content types parts; None leaves either out."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
-        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
-        z.writestr("3D/3dmodel.model", model)
+        if types is not None:
+            z.writestr("[Content_Types].xml", types)
+        if rels is not None:
+            z.writestr("_rels/.rels", rels)
+        for name, data in parts.items():
+            z.writestr(name, data)
     data = buf.getvalue()
     if corrupt:
         # Same length, different bytes: the member's CRC no longer matches.
@@ -110,34 +160,71 @@ def threemf_bytes(tris, unit, item_transform=None, component=False, bad_index=Fa
     return data
 
 
-def step_text(lo, hi, unit="mm", faces=6, header=True):
-    corners = sorted({v for t in box_triangles(lo, hi) for v in t})
-    lines = []
-    if header:
-        lines.append("ISO-10303-21;")
-    lines += [
-        "HEADER;",
-        "FILE_DESCRIPTION(('fixture; a box'),'2;1');",
-        "FILE_NAME('part.step','2026-01-01T00:00:00',(''),(''),'','','');",
-        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
-        "ENDSEC;",
-        "DATA;",
-    ]
-    for i, (x, y, z) in enumerate(corners, start=1):
-        lines.append(f"#{i} = CARTESIAN_POINT('',({x!r},{y!r},{z!r}));")
-    for i in range(1, len(corners) + 1):
-        lines.append(f"#{100 + i} = VERTEX_POINT('',#{i});")
-    for i in range(faces):
-        lines.append(f"#{200 + i} = ADVANCED_FACE('',(#300),#301,.T.);")
-    # A placement point well away from the box, which is not a vertex.
-    lines.append("#300 = CARTESIAN_POINT('',(1.E+02,1.E+02,1.E+02));")
-    if unit == "mm":
-        lines.append("#400 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );")
-    else:
-        lines.append("#400 = ( CONVERSION_BASED_UNIT('INCH',#401)\n LENGTH_UNIT() NAMED_UNIT(#402) );")
-    lines.append("#403 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );")
-    lines += ["ENDSEC;", "END-ISO-10303-21;"]
-    return ("\n".join(lines) + "\n").encode()
+def threemf_bytes(tris, unit, corrupt=False, **model):
+    """A 3MF package laid out the usual way: the model at /3D/3dmodel.model,
+    named by the StartPart relationship, content types by extension."""
+    return opc_package({"3D/3dmodel.model": model_xml(tris, unit, **model)},
+                       rels=root_rels(("/3D/3dmodel.model", START_PART)), types=content_types(), corrupt=corrupt)
+
+
+@functools.lru_cache(maxsize=None)
+def step_bytes(lo, hi, unit="MM", hollow=False, two_solids=False):
+    """A STEP file of the box from `lo` to `hi`, written by the CAD kernel in
+    the given length unit: hollowed out to a 1 mm wall, or beside a second
+    box, if asked."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.BRep import BRep_Builder
+    from OCP.gp import gp_Pnt
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.Interface import Interface_Static
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+    from OCP.TopoDS import TopoDS_Compound
+
+    shape = BRepPrimAPI_MakeBox(gp_Pnt(*lo), gp_Pnt(*hi)).Shape()
+    if hollow:
+        inner = BRepPrimAPI_MakeBox(gp_Pnt(*(v + 1 for v in lo)), gp_Pnt(*(v - 1 for v in hi))).Shape()
+        shape = BRepAlgoAPI_Cut(shape, inner).Shape()
+    if two_solids:
+        builder, compound = BRep_Builder(), TopoDS_Compound()
+        builder.MakeCompound(compound)
+        builder.Add(compound, shape)
+        builder.Add(compound, BRepPrimAPI_MakeBox(gp_Pnt(hi[0] + 5, lo[1], lo[2]), gp_Pnt(hi[0] + 6, hi[1], hi[2])).Shape())
+        shape = compound
+    Interface_Static.SetCVal_s("write.step.unit", unit)
+    try:
+        writer = STEPControl_Writer()
+        writer.Transfer(shape, STEPControl_AsIs)
+        with tempfile.TemporaryDirectory(prefix="fake-worker-") as d:
+            path = os.path.join(d, "part.step")
+            assert writer.Write(path) == IFSelect_RetDone
+            with open(path, "rb") as f:
+                return f.read()
+    finally:
+        Interface_Static.SetCVal_s("write.step.unit", "MM")
+
+
+def step_without_header(data):
+    return data.replace(b"ISO-10303-21;", b"", 1)
+
+
+def step_open_shell(data):
+    """The closed shell with its last face left out: every entity still
+    resolves, but the faces no longer close."""
+    text = data.decode("latin-1")
+    m = re.search(r"(CLOSED_SHELL\('[^']*',\()([^)]*)\)", text)
+    assert m, "the kernel's box has a closed shell"
+    faces = m.group(2).split(",")
+    return text.replace(m.group(0), f"{m.group(1)}{','.join(faces[:-1])})", 1).encode("latin-1")
+
+
+def step_dangling(data):
+    """A face bound pointing at an entity that is not in the file."""
+    text = data.decode("latin-1")
+    top = max(int(i) for i in re.findall(r"^#(\d+)\s*=", text, re.M))
+    m = re.search(r"(FACE_(?:OUTER_)?BOUND\('[^']*',)#\d+", text)
+    assert m, "the kernel's box has face bounds"
+    return text.replace(m.group(0), f"{m.group(1)}#{top + 1000}", 1).encode("latin-1")
 
 
 def pattern_rows(width, height):
@@ -275,7 +362,18 @@ class FakeWorker:
         if m.group(2):
             if job["state"] != "succeeded":
                 return h.send(409, {"error": "not_finished", **info})
-            return h.send(200, {**info, "report": job["report"], "files": job["files"]})
+            if "result-id" in self.faults:
+                info["id"] = uuid.uuid4().hex
+            if "result-operation" in self.faults:
+                info["operation"] = "geometry_inspect" if job["echo"] != "geometry_inspect" else "cad_export"
+            body = json.dumps({**info, "report": job["report"], "files": job["files"]})
+            if "report-overflow" in self.faults:
+                # Python writes no JSON number that overflows a double; a
+                # worker in another language could.
+                body = body.replace('"tolerance": 0.001', '"tolerance": 1e400')
+            return h.send(200, body.encode())
+        if "status-id" in self.faults:
+            info["id"] = uuid.uuid4().hex
         return h.send(200, info)
 
     def post(self, h):
@@ -312,8 +410,14 @@ class FakeWorker:
         lo, hi = (-5.0, -10.0, -1.5), (5.0, 10.0, 1.5)
         tall = (5.0, 10.0, 2.5)
         f = self.faults
-        step = step_text(lo, tall if "step-size" in f else hi, unit="inch" if "step-inch" in f else "mm",
-                         faces=5 if "step-faces" in f else 6, header="step-header" not in f)
+        step = step_bytes(lo, tall if "step-size" in f else hi, unit="INCH" if "step-inch" in f else "MM",
+                          hollow="step-hollow" in f, two_solids="step-two-solids" in f)
+        if "step-header" in f:
+            step = step_without_header(step)
+        if "step-open" in f:
+            step = step_open_shell(step)
+        if "step-dangling" in f:
+            step = step_dangling(step)
         tris = box_triangles(lo, tall if "stl-size" in f else hi)
         if "stl-open" in f:
             tris = tris[:-1]
@@ -321,8 +425,15 @@ class FakeWorker:
             tris = [(a, c, b) for a, b, c in tris]
         if "stl-moved" in f:
             tris = [tuple((x + 1.0, y, z) for x, y, z in t) for t in tris]
-        threemf = threemf_bytes(box_triangles(lo, tall if "3mf-size" in f else hi),
-                                "inch" if "3mf-unit" in f else "millimeter", corrupt="3mf-crc" in f)
+        model = model_xml(box_triangles(lo, tall if "3mf-size" in f else hi), "inch" if "3mf-unit" in f else "millimeter")
+        rels = root_rels(("/3D/3dmodel.model", START_PART))
+        if "3mf-no-start" in f:
+            rels = root_rels(("/Metadata/thumbnail.png", THUMBNAIL))
+        types = content_types()
+        if "3mf-content-type" in f:
+            types = content_types(defaults=(("rels", RELS_TYPE), ("model", "application/xml")))
+        threemf = opc_package({"3D/3dmodel.model": model}, rels=None if "3mf-no-rels" in f else rels,
+                              types=types, corrupt="3mf-crc" in f)
         files = {"part.stl": stl_bytes(tris), "part.3mf": threemf,
                  "part.json": json.dumps({"recipe": [{"op": "box", "size": [10, 20, 3]}]}).encode()}
         if "no-step" not in f:
@@ -344,7 +455,12 @@ class FakeWorker:
         if "mesh-size" in self.faults:
             size, hi = [size[1], size[0], size[2]], [hi[1], hi[0], hi[2]]
         item = {"name": name, "triangles": len(tris), "bounds": {"min": lo, "max": hi},
-                "size": size, "volume": volume, "watertight": "mesh-not-watertight" not in self.faults}
+                "size": size, "volume": volume, "tolerance": 0.001,
+                "watertight": "mesh-not-watertight" not in self.faults}
+        if "report-nan" in self.faults:
+            item["tolerance"] = float("nan")
+        if "report-infinity" in self.faults:
+            item["tolerance"] = float("-inf")
         report = [item] if "mesh-report-list" in self.faults else {"files": [item], "units": "mm"}
         return report, {}
 

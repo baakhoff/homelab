@@ -59,9 +59,7 @@ except where noted.
   pillow              MIT-CMU
   pyparsing           MIT
   requests            Apache-2.0
-  rtree               MIT
   scipy               BSD-3-Clause, with the bundled libraries in LICENSE.txt
-  trimesh             MIT
   typing-extensions   PSF-2.0
   typish              MIT
   urllib3             MIT
