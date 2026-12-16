@@ -26,6 +26,9 @@ MAX_GLB_JSON_BYTES = 8 * 1024 * 1024
 MAX_GLB_NODES = 10_000
 MAX_NESTING = 16
 MAX_INSTANCES = 10_000
+MAX_GLB_ELEMENTS = 2 * 3 * MAX_TRIANGLES  # accessor elements decoded per file
+MAX_CONCAVE_CORNERS = 256
+MAX_CONCAVE_WORK = 4_000_000  # sum of squared corner counts of concave polygons
 MAX_ZIP_ENTRIES = 4096
 MAX_ZIP_PART_BYTES = 192 * 1024 * 1024
 MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024
@@ -147,12 +150,21 @@ def _soup(tris):
 
 
 def _weld(v, f):
-    """Merge exactly equal coordinates (never nearby ones)."""
+    """Drop unused vertices and merge exactly equal coordinates (never nearby
+    ones). Called per instance, so separate instances are never fused."""
+    f = np.asarray(f, np.int64).reshape(-1, 3)
+    if len(f) == 0:
+        return np.zeros((0, 3)), f
+    v, f = _compact(v, f)
     v = v + 0.0  # -0.0 and 0.0 must weld
-    if len(v) == 0:
-        return v.reshape(0, 3), np.asarray(f, np.int64).reshape(0, 3)
     uniq, inverse = np.unique(v, axis=0, return_inverse=True)
-    return uniq, inverse.reshape(-1)[np.asarray(f, np.int64)]
+    return uniq, inverse.reshape(-1)[f]
+
+
+def _compact(v, f):
+    """Keep only the vertices the triangles use, renumbered in order."""
+    used, inverse = np.unique(f, return_inverse=True)
+    return v[used], inverse.reshape(-1).reshape(f.shape).astype(np.int64)
 
 
 def _finite(values, what):
@@ -240,7 +252,8 @@ def _read_obj(data, notes):
     text = data.decode("utf-8", errors="replace")
     verts = []
     faces = []
-    polygons = 0
+    polygons = []  # (position among the triangles, corner indices)
+    ntris = 0
     mtllib = 0
     skipped = 0
     for raw in text.splitlines():
@@ -274,11 +287,12 @@ def _read_obj(data, notes):
                     raise ValueError("obj: face index 0 is invalid")
                 idx.append(i - 1 if i > 0 else len(verts) + i)
             if len(idx) > 3:
-                polygons += 1
-            for k in range(1, len(idx) - 1):
-                faces.append((idx[0], idx[k], idx[k + 1]))
-            if len(faces) > MAX_TRIANGLES:
+                polygons.append((len(faces), idx))
+            ntris += len(idx) - 2
+            if ntris > MAX_TRIANGLES:
                 raise ValueError("obj: too many triangles")
+            if len(idx) == 3:
+                faces.append(tuple(idx))
         elif kw in _OBJ_IGNORED or kw == "vp":
             continue
         elif kw == "mtllib":
@@ -287,19 +301,116 @@ def _read_obj(data, notes):
             skipped += 1
         else:
             raise ValueError("obj: unsupported statement (free-form, scripts or unknown)")
-    if not faces:
+    if not ntris:
         raise ValueError("obj: no faces")
     v = _finite(verts, "obj").reshape(-1, 3)
-    f = np.asarray(faces, dtype=np.int64)
-    if f.min() < 0 or f.max() >= len(v):
+    if any(min(i) < 0 or max(i) >= len(v) for _, i in polygons) or (
+            faces and (min(map(min, faces)) < 0 or max(map(max, faces)) >= len(v))):
         raise ValueError("obj: face index out of range")
     if polygons:
-        notes.append("%d polygons with more than three corners were split as fans" % polygons)
+        work = {"work": 0, "concave": 0}
+        out, last = [], 0
+        for at, idx in polygons:
+            out.extend(faces[last:at])
+            out.extend(_split_polygon(v, idx, work))
+            last = at
+        out.extend(faces[last:])
+        faces = out
+        notes.append("%d polygons with more than three corners were split into triangles "
+                     "(%d concave, triangulated inside their outline)"
+                     % (len(polygons), work["concave"]))
+    f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
     if mtllib:
         notes.append("%d mtllib reference(s) ignored, not read" % mtllib)
     if skipped:
         notes.append("%d line/point elements ignored" % skipped)
     return v, f
+
+
+def _split_polygon(v, idx, work):
+    """Triangles of one OBJ polygon with more than three corners.
+
+    A convex polygon (seen along its mean normal) is split as a fan, as
+    before. A concave one must be simple and planar; it is triangulated
+    inside its outline and the result is checked against the polygon's area.
+    Anything else is refused rather than split into a wrong surface.
+    """
+    p = v[idx]
+    n = len(idx)
+    q = p - p.mean(axis=0)
+    normal = 0.5 * np.cross(q, np.roll(q, -1, axis=0)).sum(axis=0)
+    area = float(np.linalg.norm(normal))
+    size = float(np.linalg.norm(p.max(axis=0) - p.min(axis=0)))
+    if not area > 1e-12 * size * size:
+        raise ValueError("obj: a polygon with more than three corners has no area")
+    nh = normal / area
+    u = np.cross(nh, np.eye(3)[int(np.argmin(np.abs(nh)))])
+    u /= np.linalg.norm(u)
+    w = np.cross(nh, u)
+    xy = np.stack([q @ u, q @ w], axis=1)  # counter-clockwise: u x w = normal
+    e = np.roll(xy, -1, axis=0) - xy
+    ep = np.roll(e, 1, axis=0)
+    cross = ep[:, 0] * e[:, 1] - ep[:, 1] * e[:, 0]
+    turn = np.arctan2(cross, (ep * e).sum(axis=1)).sum()
+    tol2 = 1e-12 * size * size
+    if np.all(cross >= -tol2) and abs(turn - 2 * math.pi) < 1e-6:
+        return [(idx[0], idx[k], idx[k + 1]) for k in range(1, n - 1)]
+    if n > MAX_CONCAVE_CORNERS:
+        raise ValueError("obj: a concave polygon has more than %d corners" % MAX_CONCAVE_CORNERS)
+    work["work"] += n * n
+    if work["work"] > MAX_CONCAVE_WORK:
+        raise ValueError("obj: concave polygons need more work than allowed")
+    work["concave"] += 1
+    if len(set(idx)) < n:
+        raise ValueError("obj: a concave polygon repeats a corner")
+    flat = 1e-5 * (size + float(np.abs(p).max()))
+    if float(np.abs(q @ nh).max()) > flat:
+        raise ValueError("obj: a concave polygon is not planar")
+    if _self_crossing(xy, tol2):
+        raise ValueError("obj: a polygon crosses or touches itself")
+    import manifold3d
+
+    tris = np.asarray(manifold3d.triangulate([xy]), dtype=np.int64).reshape(-1, 3)
+    if len(tris) != n - 2 or tris.min() < 0 or tris.max() >= n:
+        raise ValueError("obj: a concave polygon could not be triangulated reliably")
+    a, b, c = xy[tris[:, 0]], xy[tris[:, 1]], xy[tris[:, 2]]
+    parts = 0.5 * ((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1])
+                   - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    plane = 0.5 * float((xy[:, 0] * np.roll(xy[:, 1], -1)
+                         - np.roll(xy[:, 0], -1) * xy[:, 1]).sum())
+    if parts.min() < -tol2 or abs(parts.sum() - plane) > 1e-9 * plane + n * tol2:
+        raise ValueError("obj: a concave polygon could not be triangulated reliably")
+    ids = np.asarray(idx, dtype=np.int64)
+    return [tuple(int(k) for k in ids[t]) for t in tris]
+
+
+def _self_crossing(xy, tol2):
+    """True if two edges that are not neighbours cross or touch."""
+    n = len(xy)
+    a, b = xy, np.roll(xy, -1, axis=0)
+    i, j = np.triu_indices(n, k=2)
+    keep = ~((i == 0) & (j == n - 1))
+    i, j = i[keep], j[keep]
+
+    def orient(p, q, r):
+        return ((q[:, 0] - p[:, 0]) * (r[:, 1] - p[:, 1])
+                - (q[:, 1] - p[:, 1]) * (r[:, 0] - p[:, 0]))
+
+    def sign(x):
+        return np.where(np.abs(x) <= tol2, 0, np.sign(x))
+
+    o1, o2 = sign(orient(a[i], b[i], a[j])), sign(orient(a[i], b[i], b[j]))
+    o3, o4 = sign(orient(a[j], b[j], a[i])), sign(orient(a[j], b[j], b[i]))
+    hit = (o1 * o2 <= 0) & (o3 * o4 <= 0)
+    line = (o1 == 0) & (o2 == 0) & (o3 == 0) & (o4 == 0)
+    if line.any():
+        # Collinear edges only meet if their extents overlap.
+        lo_i, hi_i = np.minimum(a[i], b[i]), np.maximum(a[i], b[i])
+        lo_j, hi_j = np.minimum(a[j], b[j]), np.maximum(a[j], b[j])
+        slack = math.sqrt(tol2)
+        overlap = np.all((lo_i <= hi_j + slack) & (lo_j <= hi_i + slack), axis=1)
+        hit = np.where(line, overlap, hit)
+    return bool(hit.any())
 
 
 # --------------------------------------------------------------------- GLB
@@ -371,7 +482,8 @@ def _read_glb(data, notes):
         raise ValueError("glb: scene nodes must be a list")
     meshes = _glist(gltf, "meshes")
     ctx = {"gltf": gltf, "binary": binary, "pieces": [], "tris": 0,
-           "skipped_modes": 0, "mirrored": 0, "skins": 0, "morph": 0, "instance": 0}
+           "skipped_modes": 0, "mirrored": 0, "skins": 0, "morph": 0, "instance": 0,
+           "accessors": {}, "elements": 0, "meshes": {}}
 
     def visit(index, parent, path):
         node = _gindex(nodes, index, "node")
@@ -385,7 +497,8 @@ def _read_glb(data, notes):
             ctx["instance"] += 1
             if "skin" in node:
                 ctx["skins"] += 1
-            for v, f in _mesh_triangles(m, ctx):
+            v, f = _mesh_welded(node["mesh"], m, ctx)
+            if len(f):
                 ctx["tris"] += len(f)
                 if ctx["tris"] > MAX_TRIANGLES:
                     raise ValueError("glb: too many triangles")
@@ -490,6 +603,9 @@ def _accessor(ctx, index, want_type, allowed_components):
     count = acc.get("count")
     if not isinstance(count, int) or count < 0 or count > 3 * MAX_TRIANGLES:
         raise ValueError("glb: accessor count out of range")
+    ctx["elements"] += count
+    if ctx["elements"] > MAX_GLB_ELEMENTS:
+        raise ValueError("glb: the accessors hold more elements than allowed")
     if "bufferView" not in acc:
         raise ValueError("glb: accessor without a buffer view")
     view = _gindex(_glist(gltf, "bufferViews"), acc["bufferView"], "bufferView")
@@ -518,6 +634,41 @@ def _accessor(ctx, index, want_type, allowed_components):
     return np.array(arr, dtype=np.float64 if comp == 5126 else np.int64)
 
 
+def _decoded(ctx, index, want_type, allowed_components):
+    """An accessor decoded once per file, however many primitives use it."""
+    key = (index if isinstance(index, int) and not isinstance(index, bool) else repr(index),
+           want_type)
+    if key not in ctx["accessors"]:
+        ctx["accessors"][key] = _accessor(ctx, index, want_type, allowed_components)
+    return ctx["accessors"][key]
+
+
+def _mesh_welded(index, mesh_obj, ctx):
+    """All triangle primitives of one glTF mesh as one welded vertex set.
+
+    Built once per mesh in the mesh's own frame: only the vertices the
+    triangles use, and exactly equal positions of different primitives
+    merged. Every node that uses the mesh is a separate instance of it.
+    """
+    if index not in ctx["meshes"]:
+        vs, fs, off, tris = [], [], 0, 0
+        for v, f in _mesh_triangles(mesh_obj, ctx):
+            tris += len(f)
+            if tris > MAX_TRIANGLES:
+                raise ValueError("glb: too many triangles")
+            if len(f) == 0:
+                continue
+            v, f = _compact(v, f)
+            vs.append(v)
+            fs.append(f + off)
+            off += len(v)
+        if fs:
+            ctx["meshes"][index] = _weld(np.vstack(vs), np.vstack(fs))
+        else:
+            ctx["meshes"][index] = (np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64))
+    return ctx["meshes"][index]
+
+
 def _mesh_triangles(mesh_obj, ctx):
     prims = mesh_obj.get("primitives")
     if not isinstance(prims, list):
@@ -537,9 +688,9 @@ def _mesh_triangles(mesh_obj, ctx):
         attrs = p.get("attributes")
         if not isinstance(attrs, dict) or "POSITION" not in attrs:
             raise ValueError("glb: primitive without POSITION")
-        v = _finite(_accessor(ctx, attrs["POSITION"], "VEC3", (5126,)), "glb")
+        v = _finite(_decoded(ctx, attrs["POSITION"], "VEC3", (5126,)), "glb")
         if "indices" in p:
-            idx = _accessor(ctx, p["indices"], "SCALAR", (5121, 5123, 5125)).reshape(-1)
+            idx = _decoded(ctx, p["indices"], "SCALAR", (5121, 5123, 5125)).reshape(-1)
         else:
             idx = np.arange(len(v), dtype=np.int64)
         if len(idx) and (idx.min() < 0 or idx.max() >= len(v)):
@@ -805,6 +956,11 @@ def _read_3mf(data, notes):
             if obj is None:
                 raise ValueError("3mf: reference to a missing object")
             if obj["mesh"] is not None and len(obj["mesh"][1]):
+                if not obj.get("compact"):
+                    # Only the vertices the triangles use travel with each instance.
+                    obj["mesh"] = _compact(np.asarray(obj["mesh"][0], dtype=np.float64),
+                                           np.asarray(obj["mesh"][1], dtype=np.int64))
+                    obj["compact"] = True
                 v, f = obj["mesh"]
                 counters["tris"] += len(f)
                 if counters["tris"] > MAX_TRIANGLES:

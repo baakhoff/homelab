@@ -33,8 +33,8 @@ can and cannot claim for that request. Only the parameters listed below are acce
 | Format | Read | Unit |
 | --- | --- | --- |
 | STL | Binary (also when the header starts with `solid`) or ASCII. | Unitless; taken as mm. |
-| OBJ | `v` and `f` (polygons split as fans, negative indices). Normals, texture coordinates, groups and materials are ignored; `mtllib` is never opened. Free-form statements are rejected. | Unitless; taken as mm. |
-| GLB | glTF 2.0 binary with the embedded buffer: node matrices and TRS, triangle, strip and fan primitives. External or data URIs, sparse accessors and required extensions are rejected. | Metres (glTF), converted to mm. |
+| OBJ | `v` and `f` (negative indices allowed). A convex polygon is split as a fan; a concave one must be planar and simple and is triangulated inside its outline; polygons that cross or touch themselves, are not planar or repeat a corner are rejected. Normals, texture coordinates, groups and materials are ignored; `mtllib` is never opened. Free-form statements are rejected. | Unitless; taken as mm. |
+| GLB | glTF 2.0 binary with the embedded buffer: node matrices and TRS, triangle, strip and fan primitives. The primitives of one mesh form one object (equal positions welded); every node that uses the mesh is a separate instance carrying only the vertices its triangles use. External or data URIs, sparse accessors and required extensions are rejected. | Metres (glTF), converted to mm. |
 | 3MF | The start model of the package with its build items and transforms, nested components (up to 16 levels) and production-extension parts inside the package. Items that are not `model` objects (support, other) are skipped and counted. Encrypted parts, DTDs and other required extensions are rejected. | The model's `unit`, converted to mm. |
 
 `units` overrides the unit of unitless or GLB files, for example
@@ -43,25 +43,34 @@ declares its own unit and refuses an override. Mirrored instances keep a positiv
 triangle order is flipped and noted).
 
 Limits per file: 32 MiB, 1,000,000 triangles after instancing, 3,000,000 OBJ vertices. GLB: 8 MiB
-of JSON, 10,000 nodes, a node hierarchy at most 64 deep, 10,000 mesh instances. 3MF: 4,096 package
-entries, 192 MiB per part and 256 MiB unpacked, 10,000 instances. Nothing outside the file is
-read.
+of JSON, 10,000 nodes, a node hierarchy at most 64 deep, 10,000 mesh instances, 6,000,000 accessor
+elements decoded (each accessor once). OBJ: concave polygons up to 256 corners, with the squares of
+their corner counts adding up to at most 4,000,000. 3MF: 4,096 package entries, 192 MiB per part
+and 256 MiB unpacked, 10,000 instances. Nothing outside the file is read.
 
 ## Parameters
 
 - **`geometry_inspect`**: `self_intersections` (default `true`). Reports vertices, triangles,
   bounds, area, volume, centroid, watertightness, winding, orientation, boundary, non-manifold
   and inconsistent edges, degenerate and duplicate triangles, shells (first 100 listed with their
-  own bounds and volume), Euler characteristic and genus, and triangle pairs that cross or touch.
+  own bounds and volume), Euler characteristic and genus, and triangle pairs that cross or touch
+  (each pair counted once; each example is a point checked to lie on both triangles).
 - **`geometry_measure`**: `sections` (up to 64 `{"axis":"x"|"y"|"z","at":mm}`; closed mesh
   needed) give area, perimeter, contours and holes of the cut. `points` (up to 1,000) give the
   distance to the surface, the nearest surface point, and whether the point is inside (closed
   mesh only). Also reports the convex hull volume.
 - **`geometry_clearance`**: `a`, `b` (file names), `min_gap_mm` (default 0). Reports `state`
-  (`separated`, `contact` or `interfering`), `gap_mm` with the two closest points, the
+  (`separated`, `contact`, `interfering` or `indeterminate`), `gap_mm`, `closest`, the
   intersection volume and its bounds, `containment` (`none`, `a_in_b`, `b_in_a`, `equal`), and
-  `passes` (no interference and a gap of at least `min_gap_mm`). `controls` repeats the gap with
-  manifold3d's `min_gap` as an independent check where it is affordable.
+  `passes`. The state combines two independent judgements: the triangles (whether the surfaces
+  meet and, where they do not, whether any shell of either part lies inside the other) and
+  manifold3d's Boolean intersection. When they disagree, or neither can decide (a surface meets
+  an open part), the state is `indeterminate` with an `indeterminate_reason`, and `gap_mm`,
+  volume and containment are `null`. `closest` holds the two closest points when separated, and
+  where the surfaces meet a point checked to lie on both surfaces, or `null` when no tested
+  triangle pair gives one. `controls` repeats the gap with manifold3d's `min_gap` where it is
+  affordable. `passes` needs `separated` or `contact`, a gap of at least `min_gap_mm`, and no
+  disagreement from `controls`.
 - **`geometry_collision`**: `fixed`, `moving` (file names) and `motion`, either
   `{"type":"translate","vector":[x,y,z]}` or
   `{"type":"rotate","axis":[x,y,z],"origin":[x,y,z],"angle_deg":a}` (origin defaults to
@@ -70,14 +79,17 @@ read.
   orthonormal), not a mirror or a scale. `steps` (1–1,000, default 16) poses are sampled evenly;
   `resolution_mm` (default 0.01) is how far the fastest point may travel inside the reported
   first-contact bracket; `max_evaluations` (from `steps + 1` to 2,000, default `steps + 65`)
-  bounds the poses evaluated. The report gives `first_contact.value` as a bracket in mm or
+  bounds the poses evaluated. At each pose every connected shell of each part is checked for
+  lying inside the other, in both directions; a request whose check exceeds its work limit is
+  refused. The report gives `first_contact.value` as a bracket in mm or
   degrees with `proven_first`, `clear`, `certified_clear`, `uncertain_intervals`,
   `min_gap_mm`, a lower bound of the gap along the whole move when it is certified clear, and the
   sampled gaps.
 - **`geometry_assembly`**: `min_gap_mm` (default 0). Every file is a part; a 3MF with several
   build items or a GLB with several mesh nodes gives one part each, named `<file>#<n>` in file
-  order. 2–32 parts. Reports every pair
-  with its state, gap, intersection volume, containment and `below_min_gap`, and a summary.
+  order. 2–32 parts. Reports every pair with its state (as in `geometry_clearance`, with
+  `indeterminate_reason` where needed), gap, intersection volume, containment and
+  `below_min_gap` (`null` when indeterminate), and a summary counting each state.
 - **`geometry_thickness`**: `samples` (1–4,096, default 1,000), `min_wall_mm` (optional).
   Closed mesh only. A ray from each area-weighted surface sample along the inward normal to the
   next surface gives minimum, 5th percentile, median, mean and maximum, the ten thinnest
@@ -92,7 +104,10 @@ read.
   (1–20,000, default 2,000). Reports deltas of volume, area, bounds, size and triangle count;
   added and removed volume with the largest changed regions (closed meshes); and the surface
   deviation in both directions from every vertex (up to 20,000) and the samples. `identical` is
-  true when the deviation and the changed volume are within the tolerance.
+  `true` only when verified: every triangle of each mesh has one in the other with its corners
+  within the tolerance. It is `false` when a measured deviation exceeds the tolerance, and `null`
+  when the samples agree but identity is not verified (a missing face over the same vertices, a
+  different triangulation). `identity` gives `verified`, `sampled_agreement` and the method.
 - **`geometry_reference`**: `mesh`, `reference` (file names), `view` (`front`, `back`, `left`,
   `right`, `top` or `bottom`; default `front`, looking along +y with +z up), `resolution`
   (32–2,048 pixels across the frame, default 512). The reference is a PNG or JPEG image or a
@@ -108,9 +123,10 @@ read.
 - Distances (gaps, points, compare deviations) are exact triangle-to-triangle or
   point-to-triangle distances in float64. STL stores float32, so expect about 1e-6 of the
   coordinate size from the file itself.
-- Contact means the surfaces meet within about 1e-9 of the parts' size. Interference and containment
-  need closed, consistently oriented meshes (manifold3d booleans); with an open mesh they are
-  reported as `null` and crossing surfaces count as contact.
+- Contact means the surfaces meet within about 1e-9 of the parts' size. Interference needs a
+  Boolean intersection thicker on average than that, confirmed by the triangles. Volumes and
+  containment need closed, consistently oriented meshes (manifold3d booleans); where a surface
+  meets an open part the pair is `indeterminate`, never contact.
 - Collision is sampled. An interval between two clear poses is certified when the two gaps add
   up to more than the farthest any point moves in it; otherwise it is listed as uncertain and
   `proven_first` is false. `first_contact` is a bracket, never a single invented value.

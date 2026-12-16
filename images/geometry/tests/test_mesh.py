@@ -454,6 +454,188 @@ def test_glb_node_cycle_is_rejected(tmp_path):
         run(tmp_path, "geometry_inspect", {}, [("a.glb", glb_bytes([(v, f, {})], cycle))])
 
 
+def merge_primitives(shared_positions):
+    """Move the second mesh's primitive into the first mesh (one node left)."""
+    def edit(d):
+        second = d["meshes"].pop()["primitives"][0]
+        if shared_positions:
+            second["attributes"]["POSITION"] = d["meshes"][0]["primitives"][0]["attributes"][
+                "POSITION"]
+        d["meshes"][0]["primitives"].append(second)
+        d["nodes"].pop()
+        d["scenes"][0]["nodes"].pop()
+    return edit
+
+
+@pytest.mark.parametrize("shared_positions", [False, True])
+def test_glb_primitives_of_one_mesh_are_welded_into_one_shell(tmp_path, shared_positions):
+    v, f = box((0.01, 0.01, 0.01))
+    data = glb_bytes([(v, f[:6], {}), (v, f[6:], {})], merge_primitives(shared_positions))
+    m = run(tmp_path, "geometry_inspect", {}, [("cube.glb", data)])["mesh"]
+    assert m["vertices"] == 8 and m["shells"] == 1
+    assert m["watertight"] is True and m["boundary_edges"] == 0
+    assert m["volume_mm3"] == pytest.approx(1000, rel=1e-4)
+
+
+def test_glb_instances_stay_separate_shells_even_where_they_touch(tmp_path):
+    v, f = box((0.25, 0.25, 0.25))  # exact in float32, so the faces meet exactly
+
+    def reuse(d):
+        d["nodes"].append({"mesh": 0, "translation": [0.25, 0, 0]})  # face to face
+        d["nodes"].append({"mesh": 0})  # in the same place as the first
+        d["scenes"][0]["nodes"].extend([1, 2])
+    data = glb_bytes([(v, f, {})], reuse)
+    m = run(tmp_path, "geometry_inspect", {"self_intersections": False},
+            [("c.glb", data)])["mesh"]
+    assert m["shells"] == 3 and m["vertices"] == 24
+    assert m["boundary_edges"] == 0 and m["nonmanifold_edges"] == 0
+    a = run(tmp_path, "geometry_assembly", {}, [("c.glb", data)], label="a")
+    assert a["summary"]["parts"] == 3
+    assert pair_of(a, "c.glb#1", "c.glb#2")["state"] == "contact"
+    assert pair_of(a, "c.glb#1", "c.glb#3")["containment"] == "equal"
+
+
+def spy_on(monkeypatch, module, name, record):
+    real = getattr(module, name)
+
+    def spy(*args):
+        record(args)
+        return real(*args)
+    monkeypatch.setattr(module, name, spy)
+
+
+def test_glb_unused_vertices_are_dropped_before_instancing(tmp_path, monkeypatch):
+    v = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [9, 9, 9], [8, 8, 8]])
+
+    def replicate(d):
+        d["nodes"].extend([{"mesh": 0, "translation": [2, 0, 0]},
+                           {"mesh": 0, "translation": [4, 0, 0]}])
+        d["scenes"][0]["nodes"].extend([1, 2])
+    data = glb_bytes([(v, [[0, 1, 2]], {})], replicate)
+    sizes = []
+    spy_on(monkeypatch, mesh.mesh_io, "_apply", lambda a: sizes.append(len(a[1])))
+    body = mesh.mesh_io.load("r.glb", write(tmp_path, "r.glb", data))
+    assert sizes == [3, 3, 3]
+    assert len(body.faces) == 3 and len(body.vertices) == 9
+    assert mesh.geom.bounds(body.vertices)["max"] == pytest.approx([5000, 1000, 0])
+
+
+def test_glb_accessors_are_decoded_once_within_a_bound(tmp_path, monkeypatch):
+    v, f = box((0.01, 0.01, 0.01))
+
+    def many(d):
+        for k in range(20):
+            d["meshes"].append({"primitives": [dict(d["meshes"][0]["primitives"][0])]})
+            d["nodes"].append({"mesh": len(d["meshes"]) - 1,
+                               "translation": [0.02 * (k + 1), 0, 0]})
+            d["scenes"][0]["nodes"].append(len(d["nodes"]) - 1)
+    path = write(tmp_path, "m.glb", glb_bytes([(v, f, {})], many))
+    calls = []
+    spy_on(monkeypatch, mesh.mesh_io, "_accessor", lambda a: calls.append(a[1]))
+    body = mesh.mesh_io.load("m.glb", path)
+    assert len(body.faces) == 21 * 12
+    assert sorted(calls) == [0, 1]
+    monkeypatch.setattr(mesh.mesh_io, "MAX_GLB_ELEMENTS", 40, raising=False)
+    with pytest.raises(ValueError, match="glb"):
+        mesh.mesh_io.load("m.glb", path)
+
+
+def test_3mf_unused_vertices_are_dropped_before_instancing(tmp_path, monkeypatch):
+    v, f = box()
+    v = np.vstack([v, [[500, 500, 500]]])
+    res = '<object id="1" type="model">%s</object>' % mesh_xml(v, f)
+    build = '<item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 20 0 0"/>'
+    sizes = []
+    spy_on(monkeypatch, mesh.mesh_io, "_apply", lambda a: sizes.append(len(a[1])))
+    body = mesh.mesh_io.load("p.3mf", write(tmp_path, "p.3mf",
+                                            threemf_bytes(model_xml(res, build))))
+    assert sizes == [8, 8]
+    assert len(body.vertices) == 16
+    assert mesh.geom.bounds(body.vertices)["max"] == pytest.approx([30, 20, 3])
+
+
+U_OUTLINE = [(0, 0), (3, 0), (3, 3), (2, 3), (2, 1), (1, 1), (1, 3), (0, 3)]
+
+
+def polygon_obj(points, order):
+    lines = ["v %r %r %r" % tuple(float(c) for c in p) for p in points]
+    lines.append("f " + " ".join(str(i + 1) for i in order))
+    return ("\n".join(lines) + "\n").encode()
+
+
+@pytest.mark.parametrize("start", range(8))
+@pytest.mark.parametrize("reverse", [False, True])
+def test_obj_concave_polygon_is_triangulated_inside_its_outline(tmp_path, start, reverse):
+    order = [(start + k) % 8 for k in range(8)]
+    if reverse:
+        order = order[::-1]
+    data = polygon_obj([(x, y, 0) for x, y in U_OUTLINE], order)
+    m = run(tmp_path, "geometry_inspect", {}, [("u.obj", data)])["mesh"]
+    assert m["area_mm2"] == pytest.approx(7)
+    assert m["triangles"] == 6
+
+
+def test_obj_concave_prism_is_closed_with_the_right_volume(tmp_path):
+    n, h = len(U_OUTLINE), 2.0
+    lines = ["v %g %g 0" % p for p in U_OUTLINE] + ["v %g %g %g" % (x, y, h) for x, y in U_OUTLINE]
+    lines.append("f " + " ".join(str(i) for i in range(n, 0, -1)))  # bottom, facing -z
+    lines.append("f " + " ".join(str(n + i) for i in range(1, n + 1)))  # top, facing +z
+    for i in range(n):
+        j = (i + 1) % n
+        lines.append("f %d %d %d %d" % (i + 1, j + 1, n + j + 1, n + i + 1))
+    m = run(tmp_path, "geometry_inspect", {}, [("u.obj", ("\n".join(lines) + "\n").encode())])[
+        "mesh"]
+    assert m["watertight"] is True and m["orientation"] == "outward"
+    assert m["volume_mm3"] == pytest.approx(7 * h)
+    assert m["triangles"] == 2 * (n - 2) + 2 * n
+    assert m["self_intersections"]["pairs"] == 0
+
+
+def test_obj_convex_polygons_keep_their_area(tmp_path):
+    hexagon = [(math.cos(k * math.pi / 3), math.sin(k * math.pi / 3), 0) for k in range(6)]
+    m = run(tmp_path, "geometry_inspect", {},
+            [("h.obj", polygon_obj(hexagon, range(6)))], label="h")["mesh"]
+    assert m["area_mm2"] == pytest.approx(1.5 * math.sqrt(3))
+    assert m["triangles"] == 4
+    square = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (2, 2, 0), (1, 2, 0), (0, 2, 0)]
+    m = run(tmp_path, "geometry_inspect", {},
+            [("s.obj", polygon_obj(square, range(6)))], label="s")["mesh"]
+    assert m["area_mm2"] == pytest.approx(4)
+    warped = [(0, 0, 0), (1, 0, 0.1), (1, 1, 0), (0, 1, 0.1)]
+    m = run(tmp_path, "geometry_inspect", {},
+            [("w.obj", polygon_obj(warped, range(4)))], label="w")["mesh"]
+    assert m["triangles"] == 2
+
+
+@pytest.mark.parametrize("case", ["bowtie", "pentagram", "non-planar", "repeated"])
+def test_obj_polygons_that_cannot_be_split_reliably_are_rejected(tmp_path, case):
+    if case == "bowtie":
+        pts, order = [(0, 0, 0), (1, 1, 0), (1, 0, 0), (0, 1, 0)], range(4)
+    elif case == "pentagram":
+        pts = [(math.cos(2 * math.pi * k / 5), math.sin(2 * math.pi * k / 5), 0)
+               for k in range(5)]
+        order = [0, 2, 4, 1, 3]
+    elif case == "non-planar":
+        pts = [(x, y, 0.5 if k == 4 else 0) for k, (x, y) in enumerate(U_OUTLINE)]
+        order = range(8)
+    else:
+        pts = [(x, y, 0) for x, y in U_OUTLINE] + [(1.5, 2, 0)]
+        order = [0, 1, 2, 3, 4, 8, 4, 5, 6, 7]
+    with pytest.raises(ValueError, match="obj"):
+        run(tmp_path, "geometry_inspect", {}, [("p.obj", polygon_obj(pts, order))])
+
+
+def test_obj_concave_polygon_corner_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(mesh.mesh_io, "MAX_CONCAVE_CORNERS", 6, raising=False)
+    data = polygon_obj([(x, y, 0) for x, y in U_OUTLINE], range(8))
+    with pytest.raises(ValueError, match="obj"):
+        run(tmp_path, "geometry_inspect", {}, [("u.obj", data)])
+    hexagon = [(math.cos(k * math.pi / 4), math.sin(k * math.pi / 4), 0) for k in range(8)]
+    m = run(tmp_path, "geometry_inspect", {}, [("h.obj", polygon_obj(hexagon, range(8)))],
+            label="ok")["mesh"]
+    assert m["triangles"] == 6
+
+
 def test_3mf_units_build_transform_and_nested_rotated_components(tmp_path):
     v, f = box()  # 10 x 20 x 3 in model units
     # object 1: mesh; object 2: component of 1 rotated 90 deg about z (row-vector
@@ -659,6 +841,53 @@ def test_self_intersection_check_can_be_switched_off(tmp_path):
     assert r["mesh"]["self_intersections"]["checked"] is False
 
 
+BIG_FACE = np.array([[0., 0, 0], [4, 0, 0], [0, 4, 0]])
+SMALL_FACE = np.array([[1., 1, -0.125], [1, 1, 0.125], [1.25, 1, 0]])
+
+
+@pytest.mark.parametrize("big_first", [True, False])
+def test_self_intersection_of_a_large_and_a_small_triangle_in_either_order(tmp_path, big_first):
+    tris = [BIG_FACE, SMALL_FACE] if big_first else [SMALL_FACE, BIG_FACE]
+    si = run(tmp_path, "geometry_inspect", {}, [("x.stl", stl_binary(tris))])["mesh"][
+        "self_intersections"]
+    assert si["checked"] is True
+    assert si["pairs"] == 1 and len(si["examples"]) == 1
+    p = si["examples"][0]
+    assert surface_distance(p, BIG_FACE, [[0, 1, 2]]) <= 1e-9
+    assert surface_distance(p, SMALL_FACE, [[0, 1, 2]]) <= 1e-9
+
+
+def brute_box_pairs(mins_a, maxs_a, mins_b, maxs_b, same):
+    out = set()
+    for i in range(len(mins_a)):
+        for j in range(len(mins_b)):
+            if same and j <= i:
+                continue
+            if np.all(mins_a[i] <= maxs_b[j]) and np.all(mins_b[j] <= maxs_a[i]):
+                out.add((i, j))
+    return out
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_box_pairs_yields_every_overlapping_pair_once_across_size_groups(seed):
+    rng = np.random.default_rng(seed)
+    n = 120
+    lo = rng.uniform(0, 20, (n, 3))
+    size = 2.0 ** rng.integers(-4, 4, (n, 1)) * rng.uniform(0.5, 1, (n, 3))
+    hi = lo + size
+    for perm in (np.arange(n), rng.permutation(n)):
+        a, b = lo[perm], hi[perm]
+        got = [(int(i), int(j)) for ci, cj in mesh.geom.box_pairs(a, b) for i, j in zip(ci, cj)]
+        assert len(got) == len(set(got))
+        assert all(i < j for i, j in got)
+        assert set(got) == brute_box_pairs(a, b, a, b, True)
+    m = 70
+    got = [(int(i), int(j)) for ci, cj in mesh.geom.box_pairs(lo[:m], hi[:m], lo[m:], hi[m:])
+           for i, j in zip(ci, cj)]
+    assert len(got) == len(set(got))
+    assert set(got) == brute_box_pairs(lo[:m], hi[:m], lo[m:], hi[m:], False)
+
+
 # ---------------------------------------------------------------------------
 # geometry_measure
 # ---------------------------------------------------------------------------
@@ -793,6 +1022,64 @@ def test_clearance_contact_interference_and_containment(tmp_path):
     assert inner["intersection_volume_mm3"] == pytest.approx(4)
 
 
+def tetra(apex, base):
+    v = np.array([apex] + list(base), dtype=float)
+    f = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    if np.einsum("ij,ij->i", a, np.cross(b, c)).sum() < 0:
+        f = f[:, ::-1].copy()
+    return v, f
+
+
+def surface_distance(p, v, f):
+    """Brute-force distance from point p to the triangles (v, f)."""
+    t = tris_of(v, f)
+    q = np.repeat(np.asarray([p], dtype=float), len(t), axis=0)
+    near = mesh.geom.closest_on_triangle(q, t[:, 0], t[:, 1], t[:, 2])
+    return float(np.linalg.norm(near - q, axis=1).min())
+
+
+CONTACTS = {
+    "apex on a face": (tetra((3, 4, 10), [(2, 3, 12), (5, 4, 12), (3, 6, 12)]), [3, 4, 10]),
+    "edge on a face": (tetra((2, 2, 10), [(8, 3, 10), (5, 8, 13), (4, 1, 14)]), None),
+    "corner on a corner": (box((5, 5, 5), (10, 10, 10)), [10, 10, 10]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CONTACTS))
+def test_clearance_contact_witness_lies_on_both_surfaces(tmp_path, case):
+    cube = box((10, 10, 10))
+    other, point = CONTACTS[case]
+    r = run(tmp_path, "geometry_clearance", {},
+            [("a.stl", stl_binary(tris_of(*cube))), ("b.stl", stl_binary(tris_of(*other)))])
+    assert r["state"] == "contact" and r["gap_mm"] == 0
+    for key in ("a", "b"):
+        p = r["closest"][key]
+        assert surface_distance(p, *cube) <= 1e-9
+        assert surface_distance(p, *other) <= 1e-9
+        if point is not None:
+            assert p == pytest.approx(point, abs=1e-9)
+
+
+def test_clearance_open_sheets_that_meet_get_a_witness_but_no_verdict(tmp_path):
+    other = np.array([[1., 1, 0], [2, 1, 1], [1, 2, 1]])
+    r = run(tmp_path, "geometry_clearance", {},
+            [("a.stl", stl_binary([BIG_FACE])), ("b.stl", stl_binary([other]))])
+    assert r["state"] == "indeterminate" and r["passes"] is False and r["gap_mm"] is None
+    assert r["closest"]["a"] == pytest.approx([1, 1, 0], abs=1e-9)
+    assert r["closest"]["b"] == pytest.approx([1, 1, 0], abs=1e-9)
+
+
+def test_contact_witness_is_null_when_no_point_is_on_both_triangles():
+    a = BIG_FACE[None]
+    far = (BIG_FACE + [0, 0, 1])[None]
+    pa, pb, ok = mesh.geom.meeting_points(a, far, 1e-9)
+    assert not ok[0]
+    pa, pb, ok = mesh.geom.meeting_points(a, SMALL_FACE[None], 1e-9)
+    assert ok[0] and pa[0] == pytest.approx(pb[0])
+    assert pa[0][1:] == pytest.approx([1, 0]) and 1 <= pa[0][0] <= 1.25
+
+
 def test_clearance_names_in_params_choose_the_pair(tmp_path):
     files = [("x.stl", box_stl()), ("y.stl", box_stl(origin=(15, 0, 0))),
              ("z.stl", box_stl(origin=(0, 30, 0)))]
@@ -813,6 +1100,86 @@ def test_clearance_of_open_meshes_cannot_judge_containment(tmp_path):
     assert r["gap_mm"] == pytest.approx(2)
     assert r["containment"] is None
     assert any("open" in x for x in r["limits"])
+
+
+@pytest.mark.parametrize("big_first", [True, False])
+def test_clearance_finds_a_tiny_cube_inside_a_large_one(tmp_path, big_first):
+    big = ("big.stl", box_stl((1000, 1000, 1000)))
+    tiny = ("tiny.stl", box_stl((0.1, 0.1, 0.1), (1, 1, 1)))
+    r = run(tmp_path, "geometry_clearance", {}, [big, tiny] if big_first else [tiny, big])
+    assert r["surfaces_touch"] is False
+    assert r["state"] == "interfering"
+    assert r["passes"] is False and r["gap_mm"] is None
+    assert r["intersection_volume_mm3"] == pytest.approx(0.001, rel=1e-3)
+    assert r["containment"] == ("b_in_a" if big_first else "a_in_b")
+    assert r["controls"]["passed"] is not False
+
+
+def test_clearance_tells_a_tiny_corner_overlap_from_corner_contact(tmp_path):
+    cube = ("cube.stl", box_stl((10, 10, 10)))
+    over = run(tmp_path, "geometry_clearance", {},
+               [cube, ("over.stl", box_stl((1, 1, 1), (9.99, 9.99, 9.99)))], label="o")
+    assert over["state"] == "interfering" and over["passes"] is False
+    assert over["intersection_volume_mm3"] == pytest.approx(1e-6, rel=1e-2)
+    touch = run(tmp_path, "geometry_clearance", {},
+                [cube, ("touch.stl", box_stl((1, 1, 1), (10, 10, 10)))], label="t")
+    assert touch["state"] == "contact" and touch["passes"] is True
+    assert touch["gap_mm"] == 0 and touch["intersection_volume_mm3"] == 0
+
+
+def test_clearance_does_not_pass_when_the_boolean_contradicts_the_shells(tmp_path, monkeypatch):
+    # The shells say the small box is inside; a Boolean claiming no overlap
+    # cannot be reconciled with that, so the pair is not judged.
+    monkeypatch.setattr(mesh.geom, "manifold_intersection",
+                        lambda a, b: (0.0, 0.0, None), raising=False)
+    r = run(tmp_path, "geometry_clearance", {},
+            [("e.stl", box_stl()), ("f.stl", box_stl((2, 2, 1), (4, 4, 1)))])
+    assert r["state"] == "indeterminate"
+    assert r["passes"] is False and r["gap_mm"] is None
+
+
+def test_clearance_of_an_open_surface_meeting_a_part_is_not_judged(tmp_path):
+    v, f = box()
+    open_box = ("a.stl", stl_binary(tris_of(v, f[2:])))
+    r = run(tmp_path, "geometry_clearance", {},
+            [open_box, ("b.stl", box_stl(origin=(5, 0, 0)))])
+    assert r["surfaces_touch"] is True
+    assert r["state"] == "indeterminate" and r["passes"] is False
+    assert r["gap_mm"] is None
+
+
+def test_clearance_finds_an_open_surface_inside_a_closed_part(tmp_path):
+    v, f = box((1, 1, 1), (4, 4, 1))
+    r = run(tmp_path, "geometry_clearance", {},
+            [("solid.stl", box_stl()), ("sheet.stl", stl_binary(tris_of(v, f[2:])))])
+    assert r["surfaces_touch"] is False
+    assert r["state"] == "interfering" and r["passes"] is False
+    assert r["gap_mm"] is None
+
+
+def test_clearance_does_not_pass_when_the_gap_control_disagrees(tmp_path, monkeypatch):
+    monkeypatch.setattr(mesh, "_gap_control", lambda A, B, pair: {
+        "method": "manifold3d min_gap", "gap_mm": 0.0, "passed": False})
+    r = run(tmp_path, "geometry_clearance", {},
+            [("a.stl", box_stl()), ("b.stl", box_stl(origin=(12, 0, 0)))])
+    assert r["gap_mm"] == pytest.approx(2)
+    assert r["passes"] is False
+    assert any("disagree" in x for x in r["limits"])
+
+
+def test_clearance_without_booleans_judges_nesting_but_not_crossing(tmp_path, monkeypatch):
+    monkeypatch.setattr(mesh.geom, "to_manifold", lambda v, f: None)
+    nested = run(tmp_path, "geometry_clearance", {},
+                 [("e.stl", box_stl()), ("f.stl", box_stl((2, 2, 1), (4, 4, 1)))], label="n")
+    assert nested["state"] == "interfering" and nested["passes"] is False
+    assert nested["intersection_volume_mm3"] is None
+    files = [("c.stl", box_stl()), ("d.stl", box_stl(origin=(5, 0, 0)))]
+    crossing = run(tmp_path, "geometry_clearance", {}, files, label="c")
+    assert crossing["state"] == "indeterminate" and crossing["passes"] is False
+    a = run(tmp_path, "geometry_assembly", {}, files, label="a")
+    assert a["pairs"][0]["state"] == "indeterminate"
+    assert a["pairs"][0]["below_min_gap"] is None
+    assert a["summary"]["indeterminate"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -920,6 +1287,92 @@ def test_collision_start_pose_is_a_proper_rotation(tmp_path):
     assert lo <= 40 + 1e-9 and hi >= 40 - 0.002
 
 
+def stl_of(*meshes):
+    """One STL holding every (vertices, faces) mesh as its own shell, in order."""
+    return stl_binary(tris_of(*combine(*meshes)))
+
+
+def cavity_box(cavity_first=False):
+    """A 10 mm cube with a 6 mm cavity (inward-facing shell) at (2, 2, 2)."""
+    outer = box((10, 10, 10))
+    v, f = box((6, 6, 6), (2, 2, 2))
+    inner = (v, f[:, ::-1])
+    return (inner, outer) if cavity_first else (outer, inner)
+
+
+TRANSLATE_X = {"motion": {"type": "translate", "vector": [1, 0, 0]}}
+
+
+@pytest.mark.parametrize("nested_first", [False, True])
+def test_collision_finds_a_nested_moving_shell_in_either_shell_order(tmp_path, nested_first):
+    remote, nested = box((1, 1, 1), (30, 0, 0)), box((1, 1, 1), (2, 2, 2))
+    shells = (nested, remote) if nested_first else (remote, nested)
+    files = [("fixed.stl", box_stl((10, 10, 10))), ("moving.stl", stl_of(*shells))]
+    r = run(tmp_path, "geometry_collision", TRANSLATE_X, files, label="c")
+    assert r["clear"] is False and r["certified_clear"] is False
+    assert r["first_contact"]["fraction"] == [0, 0]
+    assert r["min_gap_mm"] == 0
+    q = run(tmp_path, "geometry_clearance", {}, files, label="q")
+    assert q["state"] == "interfering" and q["intersection_volume_mm3"] == pytest.approx(1)
+
+
+@pytest.mark.parametrize("nested_first", [False, True])
+def test_collision_finds_a_nested_fixed_shell_with_inputs_swapped(tmp_path, nested_first):
+    remote, nested = box((1, 1, 1), (30, 0, 0)), box((1, 1, 1), (2, 2, 2))
+    shells = (nested, remote) if nested_first else (remote, nested)
+    files = [("fixed.stl", stl_of(*shells)), ("moving.stl", box_stl((10, 10, 10)))]
+    r = run(tmp_path, "geometry_collision", TRANSLATE_X, files)
+    assert r["clear"] is False and r["certified_clear"] is False
+    assert r["first_contact"]["fraction"] == [0, 0]
+
+
+@pytest.mark.parametrize("entering_first", [False, True])
+def test_collision_finds_a_shell_that_ends_inside_during_the_motion(tmp_path, entering_first):
+    # A thin shell starts 1 mm left of the cube and ends deep inside it; it
+    # crosses the wall in under 0.2 % of the move, between the sampled poses.
+    remote, entering = box((1, 1, 1), (40, 0, 0)), box((0.01, 1, 1), (-1.01, 4.5, 4.5))
+    shells = (entering, remote) if entering_first else (remote, entering)
+    params = {"motion": {"type": "translate", "vector": [5.5, 0, 0]}, "steps": 1,
+              "max_evaluations": 6}
+    r = run(tmp_path, "geometry_collision", params,
+            [("fixed.stl", box_stl((10, 10, 10))), ("moving.stl", stl_of(*shells))])
+    assert r["clear"] is False and r["certified_clear"] is False
+    lo, hi = r["first_contact"]["value"]
+    assert lo <= 1 + 1e-9 <= hi + 1e-9
+
+
+@pytest.mark.parametrize("cavity_first", [False, True])
+def test_collision_inside_a_cavity_is_certified_clear(tmp_path, cavity_first):
+    hollow = stl_of(*cavity_box(cavity_first))
+    small = box_stl((1, 1, 1), (4, 4, 4))
+    # Moving the small cube 1 mm along x keeps it 2 mm from the cavity walls;
+    # moving the hollow cube instead brings a cavity wall to 1 mm.
+    for label, files, gap in (("f", [("hollow.stl", hollow), ("small.stl", small)], 2),
+                              ("m", [("small.stl", small), ("hollow.stl", hollow)], 1)):
+        r = run(tmp_path, "geometry_collision", TRANSLATE_X, files, label=label)
+        assert r["clear"] is True and r["certified_clear"] is True, label
+        assert r["min_gap_mm"] == pytest.approx(gap), label
+        q = run(tmp_path, "geometry_clearance", {}, files, label=label + "q")
+        assert q["state"] == "separated" and q["gap_mm"] == pytest.approx(2)
+        assert q["containment"] == "none"
+
+
+def test_collision_of_separate_far_shells_is_certified_clear(tmp_path):
+    shells = (box((1, 1, 1), (30, 0, 0)), box((1, 1, 1), (2, 2, 20)))
+    r = run(tmp_path, "geometry_collision", TRANSLATE_X,
+            [("fixed.stl", box_stl((10, 10, 10))), ("moving.stl", stl_of(*shells))])
+    assert r["clear"] is True and r["certified_clear"] is True
+    assert r["min_gap_mm"] == pytest.approx(10)
+
+
+def test_collision_refuses_when_the_shell_check_exceeds_its_work_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(mesh, "MAX_INSIDE_WORK", 10, raising=False)
+    shells = (box((1, 1, 1), (30, 0, 0)), box((1, 1, 1), (2, 2, 2)))
+    with pytest.raises(ValueError, match="more work"):
+        run(tmp_path, "geometry_collision", TRANSLATE_X,
+            [("fixed.stl", box_stl((10, 10, 10))), ("moving.stl", stl_of(*shells))])
+
+
 # ---------------------------------------------------------------------------
 # geometry_assembly
 # ---------------------------------------------------------------------------
@@ -943,7 +1396,19 @@ def test_assembly_of_files(tmp_path):
     assert bc["intersection_volume_mm3"] == pytest.approx(300)
     assert pair_of(r, "a.stl", "d.stl")["gap_mm"] == pytest.approx(3)
     assert r["summary"] == {"parts": 4, "pairs": 6, "interfering": 1, "contact": 1,
-                            "separated": 4, "below_min_gap": 0}
+                            "separated": 4, "indeterminate": 0, "below_min_gap": 0}
+
+
+def test_assembly_reports_a_part_nested_inside_another(tmp_path):
+    files = [("big.stl", box_stl((1000, 1000, 1000))),
+             ("tiny.stl", box_stl((0.1, 0.1, 0.1), (1, 1, 1))),
+             ("side.stl", box_stl((1, 1, 1), (1010, 0, 0)))]
+    r = run(tmp_path, "geometry_assembly", {"min_gap_mm": 5}, files)
+    p = pair_of(r, "big.stl", "tiny.stl")
+    assert p["state"] == "interfering" and p["gap_mm"] is None
+    assert p["containment"] == "b_in_a" and p["below_min_gap"] is False
+    assert p["intersection_volume_mm3"] == pytest.approx(0.001, rel=1e-3)
+    assert r["summary"]["interfering"] == 1 and r["summary"]["separated"] == 2
 
 
 def test_assembly_of_3mf_build_items(tmp_path):
@@ -1102,8 +1567,47 @@ def test_compare_identical_geometry_in_two_formats(tmp_path):
                                  '<item objectid="1"/>'))
     r = run(tmp_path, "geometry_compare", {}, [("old.stl", box_stl()), ("new.3mf", mf)])
     assert r["identical"] is True
+    assert r["identity"]["verified"] is True
     assert r["delta"]["volume_mm3"] == 0
     assert r["deviation"]["max_mm"] == 0
+
+
+SQUARE = [[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [1, 1, 0]]
+FAN = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+
+
+@pytest.mark.parametrize("samples", [1, 2, 200])
+def test_compare_missing_face_with_the_same_vertices_is_not_identical(tmp_path, samples):
+    r = run(tmp_path, "geometry_compare", {"samples": samples},
+            [("old.stl", stl_binary(tris_of(SQUARE, FAN))),
+             ("new.stl", stl_binary(tris_of(SQUARE, FAN[1:])))])
+    assert r["identical"] is not True
+    assert r["identity"]["verified"] is False
+    if r["identical"] is False:
+        assert r["deviation"]["max_mm"] > r["tolerance_mm"]
+
+
+def test_compare_tells_sampled_agreement_from_verified_identity(tmp_path):
+    split = [[0, 1, 2], [0, 2, 3]]
+    other = [[0, 1, 3], [1, 2, 3]]
+    r = run(tmp_path, "geometry_compare", {},
+            [("old.stl", stl_binary(tris_of(SQUARE, split))),
+             ("new.stl", stl_binary(tris_of(SQUARE, other)))])
+    assert r["deviation"]["max_mm"] == 0
+    assert r["identity"]["sampled_agreement"] is True
+    assert r["identity"]["verified"] is False
+    assert r["identical"] is None
+
+
+def test_compare_verifies_identity_within_the_tolerance(tmp_path):
+    v, f = box()
+    near = run(tmp_path, "geometry_compare", {"tolerance_mm": 0.001},
+               [("old.stl", box_stl()), ("new.obj", obj_text(v + [0.0004, 0, 0], f))],
+               label="near")
+    assert near["identical"] is True and near["identity"]["verified"] is True
+    far = run(tmp_path, "geometry_compare", {"tolerance_mm": 0.001},
+              [("old.stl", box_stl()), ("new.obj", obj_text(v + [0.002, 0, 0], f))], label="far")
+    assert far["identical"] is False and far["identity"]["verified"] is False
 
 
 def test_compare_bump_revision(tmp_path):

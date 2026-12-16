@@ -254,9 +254,13 @@ def box_pairs(mins_a, maxs_a, mins_b=None, maxs_b=None, max_pairs=30_000_000,
             res = ta.sparse_distance_matrix(tb, r, p=np.inf, output_type="ndarray")
             i = ia[res["i"]]
             j = ib[res["j"]]
-            if same:
+            if same and x == y:
                 keep = i < j
                 i, j = i[keep], j[keep]
+            elif same:
+                # Different size groups: each unordered pair is met exactly
+                # once here, so order it instead of dropping half.
+                i, j = np.minimum(i, j), np.maximum(i, j)
             for s in range(0, len(i), PAIR_CHUNK):
                 ci, cj = i[s:s + PAIR_CHUNK], j[s:s + PAIR_CHUNK]
                 ok = np.all((mins_a[ci] <= maxs_b[cj]) & (mins_b[cj] <= maxs_a[ci]), axis=1)
@@ -325,8 +329,9 @@ def self_intersections(v, f, max_triangles=500_000, max_pairs=30_000_000, exampl
                 hit[test] = tri_tri_overlap(a[test], b[test], eps[test])
                 hits += int(hit.sum())
                 if len(found) < examples and hit.any():
-                    for k in np.flatnonzero(hit)[:examples - len(found)]:
-                        found.append(((tris[i[k]].mean(0) + tris[j[k]].mean(0)) / 2).tolist())
+                    k = np.flatnonzero(hit)[:WITNESS_TRIES]
+                    pa, _, ok = meeting_points(a[k], b[k], 2 * eps[k])
+                    found.extend(p.tolist() for p in pa[ok][:examples - len(found)])
     except TooComplex:
         return {"checked": False, "reason": "too many candidate pairs", "pairs": None,
                 "examples": []}
@@ -449,6 +454,103 @@ def tri_tri_distance(A, B):
             x, y = segment_segment(A[:, i], A[:, (i + 1) % 3], B[:, j], B[:, (j + 1) % 3])
             take(x, y)
     return best, pa, pb
+
+
+def segment_triangle(p, q, a, b, c):
+    """Where segments p-q pass through triangles (a, b, c): (points, hit)."""
+    d = q - p
+    e1, e2 = b - a, c - a
+    h = np.cross(d, e2)
+    det = _dot(e1, h)
+    size = (np.linalg.norm(d, axis=1) * np.linalg.norm(e1, axis=1)
+            * np.linalg.norm(e2, axis=1))
+    ok = np.abs(det) > 1e-12 * np.maximum(size, 1e-300)
+    inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+    s = p - a
+    u = _dot(s, h) * inv
+    r = np.cross(s, e1)
+    v = _dot(d, r) * inv
+    t = _dot(e2, r) * inv
+    slack = 1e-9
+    hit = (ok & (u >= -slack) & (v >= -slack) & (u + v <= 1 + slack)
+           & (t >= -slack) & (t <= 1 + slack))
+    return p + np.clip(t, 0.0, 1.0)[:, None] * d, hit
+
+
+def meeting_points(A, B, eps):
+    """A point on each triangle of the pairs where they meet: (pa, pb, ok).
+
+    A, B: (n, 3, 3). Where an edge of one triangle passes through the other,
+    both points are that crossing; otherwise they are the two closest points.
+    ok is True only where each point is checked to lie within eps of both
+    triangles; elsewhere the pair has no witness and must not be reported.
+    """
+    n = len(A)
+    pa = np.zeros((n, 3))
+    pb = np.zeros((n, 3))
+    found = np.zeros(n, dtype=bool)
+    for X, Y in ((A, B), (B, A)):
+        for i in range(3):
+            pt, hit = segment_triangle(X[:, i], X[:, (i + 1) % 3], Y[:, 0], Y[:, 1], Y[:, 2])
+            new = hit & ~found
+            pa[new] = pt[new]
+            pb[new] = pt[new]
+            found |= new
+    rest = ~found
+    if rest.any():
+        _, x, y = tri_tri_distance(A[rest], B[rest])
+        pa[rest] = x
+        pb[rest] = y
+    e = np.broadcast_to(np.asarray(eps, dtype=np.float64), (n,))
+    ok = np.ones(n, dtype=bool)
+    for p in (pa, pb):
+        for T in (A, B):
+            near = closest_on_triangle(p, T[:, 0], T[:, 1], T[:, 2])
+            ok &= np.linalg.norm(near - p, axis=1) <= e
+    return pa, pb, ok
+
+
+WITNESS_TRIES = 64
+
+
+def witness(A, B, eps):
+    """The first verified meeting point of triangle pairs (A, B), or None."""
+    pa, pb, ok = meeting_points(A[:WITNESS_TRIES], B[:WITNESS_TRIES], eps)
+    if not ok.any():
+        return None
+    k = int(np.flatnonzero(ok)[0])
+    return {"a": pa[k].tolist(), "b": pb[k].tolist(),
+            "distance_mm": float(np.linalg.norm(pa[k] - pb[k]))}
+
+
+def triangles_match(A, B, tol, k=8, chunk=50_000):
+    """True if every triangle of A has a triangle of B, with the same corner
+    order, whose corners each lie within tol of A's.
+
+    Then every point of A lies within tol of B (a point of a triangle is the
+    same mix of its corners). False also when a match may exist but more than
+    k triangles of B crowd around it: the check never guesses.
+    """
+    from scipy.spatial import cKDTree
+
+    if len(A) == 0 or len(B) == 0:
+        return len(A) == len(B)
+    k = min(k, len(B))
+    tree = cKDTree(B.mean(axis=1))
+    for s in range(0, len(A), chunk):
+        a = A[s:s + chunk]
+        _, j = tree.query(a.mean(axis=1), k=k, distance_upper_bound=tol * (1 + 1e-9) + 1e-300)
+        j = np.asarray(j).reshape(len(a), k)
+        valid = j < len(B)
+        cand = B[np.where(valid, j, 0)]
+        hit = np.zeros(len(a), dtype=bool)
+        for r in range(3):
+            rot = np.roll(a, r, axis=1)
+            far = np.linalg.norm(cand - rot[:, None], axis=3).max(axis=2)
+            hit |= ((far <= tol) & valid).any(axis=1)
+        if not hit.all():
+            return False
+    return True
 
 
 def box_gap(mins_a, maxs_a, mins_b, maxs_b):
@@ -593,8 +695,10 @@ def touching_pairs(A, B, eps, max_pairs=30_000_000, first_only=False):
             hit = tri_tri_overlap(A.tris[ci], B.tris[cj], eps)
             k = int(hit.sum())
             if k and example is None:
-                h = np.flatnonzero(hit)[0]
-                example = ((A.tris[ci[h]].mean(0) + B.tris[cj[h]].mean(0)) / 2).tolist()
+                h = np.flatnonzero(hit)
+                # SAT with padding may accept pairs slightly farther than eps
+                # apart (vertex to vertex); the witness allows twice that.
+                example = witness(A.tris[ci[h]], B.tris[cj[h]], 2 * eps)
             count += k
             if count and first_only:
                 return count, example
@@ -866,3 +970,25 @@ def manifold_bounds(m):
         return None
     b = np.asarray(m.bounding_box(), dtype=np.float64)
     return bounds(np.stack([b[:3], b[3:]]))
+
+
+def manifold_intersection(a, b):
+    """(volume, surface area, bounds) of a and b intersected, or None.
+
+    None means the Boolean reported an error or a non-finite result, so the
+    overlap is unknown rather than zero.
+    """
+    import manifold3d
+
+    try:
+        inter = a ^ b
+        if inter.status() != manifold3d.Error.NoError:
+            return None
+        if inter.is_empty():
+            return 0.0, 0.0, None
+        vol, area = float(inter.volume()), float(inter.surface_area())
+    except (RuntimeError, ValueError):
+        return None
+    if not (math.isfinite(vol) and math.isfinite(area)) or area < 0:
+        return None
+    return max(vol, 0.0), area, manifold_bounds(inter)

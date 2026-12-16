@@ -176,6 +176,17 @@ class _Solid:
         self._set = None
         self._mf = None
         self._mf_done = False
+        self._shell_points = None
+
+    @property
+    def shell_points(self):
+        """One vertex of every connected shell (edge-connected faces)."""
+        if self._shell_points is None:
+            t = self.topo
+            faces = self.f[t["_good"]]
+            _, first = np.unique(t["_face_shell"], return_index=True)
+            self._shell_points = self.v[faces[first, 0]].reshape(-1, 3)
+        return self._shell_points
 
     @property
     def tset(self):
@@ -385,58 +396,151 @@ def _point_report(ctx, solid, points):
 
 # --------------------------------------------------------- pair analysis
 
+MAX_INSIDE_WORK = 500_000_000  # point-triangle winding terms per request
+
+
+class _Budget:
+    """Work allowance shared by the inside checks of one request."""
+
+    def __init__(self, limit):
+        self.left = limit
+
+    def take(self, n):
+        self.left -= n
+        if self.left < 0:
+            raise geom.TooComplex()
+
+
+def _inside(points, closed_tris, budget):
+    """Which points lie inside the material bounded by closed_tris (outward).
+
+    Generalised winding numbers, so inward cavity shells count as holes.
+    Points outside the surface's bounding box are outside without a test.
+    """
+    flags = np.zeros(len(points), dtype=bool)
+    flat = closed_tris.reshape(-1, 3)
+    lo, hi = flat.min(0), flat.max(0)
+    sel = np.flatnonzero(np.all((points >= lo) & (points <= hi), axis=1))
+    if len(sel):
+        budget.take(len(sel) * len(closed_tris))
+        w = geom.winding_numbers(points[sel], closed_tris, max_work=math.inf)
+        flags[sel] = np.abs(w) > 0.5
+    return flags
+
+
+def _encloses(solid):
+    """True if closed (inside is known), None if it may enclose but has no
+    usable orientation, False for an open surface, which encloses nothing."""
+    if solid.closed:
+        return True
+    return None if solid.topo["boundary_edges"] == 0 else False
+
+
+def _shells_inside(inner, outer, work):
+    """Flags of inner's shells lying inside outer (surfaces apart), or None."""
+    enc = _encloses(outer)
+    if enc is None:
+        return None
+    if not enc:
+        return np.zeros(len(inner.shell_points), dtype=bool)
+    return _inside(inner.shell_points, outer.outward_tris(), work)
+
+
 def _pair(A, B, closest=True):
-    """State, gap and overlap of two solids (shared by clearance and assembly)."""
+    """State, gap and overlap of two solids (shared by clearance and assembly).
+
+    Two independent judgements: the triangles (touching, and with the surfaces
+    apart, which shells lie inside the other part) and manifold3d's Boolean
+    intersection. A pair whose judgements disagree, or that neither can
+    decide, is indeterminate; it is never passed.
+    """
     eps, scale = _tolerance(A, B)
     touching, example = geom.touching_pairs(A.tset, B.tset, eps, first_only=True)
-    ma, mb = A.manifold, B.manifold
-    solid = ma is not None and mb is not None
     out = {"surfaces_touch": bool(touching)}
-    vtol = 1e-9 * scale ** 3 + 1e-12
-    ivol = None
-    if solid:
-        inter = ma ^ mb
-        ivol = max(float(inter.volume()), 0.0)
-        out["intersection_volume_mm3"] = ivol if ivol > vtol else 0.0
-        out["intersection_bounds"] = geom.manifold_bounds(inter) if ivol > vtol else None
-        va, vb = float(ma.volume()), float(mb.volume())
-        ctol = max(vtol, 1e-9 * min(va, vb))
-        a_in_b = ivol > vtol and abs(ivol - va) <= ctol
-        b_in_a = ivol > vtol and abs(ivol - vb) <= ctol
-        out["containment"] = ("equal" if a_in_b and b_in_a else "a_in_b" if a_in_b
-                              else "b_in_a" if b_in_a else "none")
+    ma, mb = A.manifold, B.manifold
+    boolean = (geom.manifold_intersection(ma, mb)
+               if ma is not None and mb is not None else None)
+    overlap = ivol = ibounds = None
+    if boolean is not None:
+        v, area, ibounds = boolean
+        # Overlap counts when its mean thickness (2 V / area) exceeds the
+        # contact tolerance; a touching face pair has zero volume.
+        overlap = bool(v > 0 and 2 * v > eps * area)
+        ivol = v if overlap else 0.0
+    a_in = b_in = None
+    reason = None
+    containment = None
+    if touching:
+        if overlap is None:
+            state = "indeterminate"
+            reason = "the surfaces meet and no Boolean can tell contact from overlap"
+        else:
+            state = "interfering" if overlap else "contact"
     else:
-        out["intersection_volume_mm3"] = None
-        out["intersection_bounds"] = None
-        out["containment"] = None
-    if solid and ivol > vtol:
-        out["state"] = "interfering"
-    elif touching:
-        out["state"] = "contact"
-    else:
-        out["state"] = "separated"
+        work = _Budget(MAX_INSIDE_WORK)
+        a_in, b_in = _shells_inside(A, B, work), _shells_inside(B, A, work)
+        if a_in is None or b_in is None:
+            nested = None
+        else:
+            nested = bool(a_in.any() or b_in.any())
+        if nested is None:
+            state = "indeterminate"
+            reason = "a part is closed but not consistently oriented, so its inside is unknown"
+        elif overlap is not None and overlap != nested:
+            state = "indeterminate"
+            reason = "the shell test and the Boolean intersection disagree"
+        else:
+            state = "interfering" if nested else "separated"
+    if state != "indeterminate" and A.closed and B.closed:
+        if not touching:
+            a_all = bool(a_in.all()) and not b_in.any()
+            b_all = bool(b_in.all()) and not a_in.any()
+        else:
+            a_all = b_all = False
+        if overlap:
+            va, vb = float(ma.volume()), float(mb.volume())
+            fit_a = abs(va - ivol) <= eps * A.topo["area_mm2"] + 1e-9 * va
+            fit_b = abs(vb - ivol) <= eps * B.topo["area_mm2"] + 1e-9 * vb
+            if touching:
+                a_all, b_all = fit_a, fit_b
+            elif (a_all, b_all) != (fit_a, fit_b):
+                state = "indeterminate"
+                reason = "the shell test and the Boolean volumes disagree on containment"
+        if state != "indeterminate":
+            containment = ("equal" if a_all and b_all else "a_in_b" if a_all
+                           else "b_in_a" if b_all else "none")
+    if state == "indeterminate":
+        ivol = ibounds = None
+    out["state"] = state
+    if reason:
+        out["indeterminate_reason"] = reason
+    out["intersection_volume_mm3"] = ivol
+    out["intersection_bounds"] = ibounds if overlap and ivol is not None else None
+    out["containment"] = containment
     out["gap_mm"] = None
     out["closest"] = None
     if not touching:
         d, pa, pb = geom.mesh_distance(A.tset, B.tset)
         out["surface_distance_mm"] = d
-        if out["state"] == "separated":
+        if state == "separated":
             out["gap_mm"] = d
             if closest:
                 out["closest"] = {"a": pa.tolist(), "b": pb.tolist()}
     else:
         out["surface_distance_mm"] = 0.0
-        if out["state"] == "contact":
+        if state == "contact":
             out["gap_mm"] = 0.0
-            if closest:
-                out["closest"] = {"a": example, "b": example}
+        if closest and state != "interfering" and example is not None:
+            # A verified point on each surface where they meet (null if no
+            # tested pair gave one), never an average of triangle centres.
+            out["closest"] = {"a": example["a"], "b": example["b"]}
     return out
 
 
 def _pair_limits(ctx, *solids):
     if any(x.manifold is None for x in solids):
-        ctx.note("a part is open or not a valid manifold: no intersection volume or "
-                 "containment, and crossing surfaces are reported as contact")
+        ctx.note("a part is open or not a valid manifold: no intersection volume; where "
+                 "its surface meets the other part the pair is indeterminate")
     ctx.note("gaps are exact distances between the triangles; contact means the surfaces "
              "meet within %.3g mm" % _tolerance(*solids)[0])
 
@@ -450,9 +554,12 @@ def _clearance(ctx):
     pair = _pair(A, B)
     out.update(pair)
     out["min_gap_mm"] = min_gap
-    out["passes"] = bool(pair["state"] != "interfering" and pair["gap_mm"] is not None
-                         and pair["gap_mm"] >= min_gap)
     out["controls"] = _gap_control(A, B, pair)
+    agreed = out["controls"]["passed"] is not False
+    out["passes"] = bool(pair["state"] in ("separated", "contact") and agreed
+                         and pair["gap_mm"] is not None and pair["gap_mm"] >= min_gap)
+    if not agreed:
+        ctx.note("the independent gap check disagrees with the gap; the pair is not passed")
     _pair_limits(ctx, A, B)
     return out
 
@@ -504,15 +611,19 @@ def _assembly(ctx):
     for i in range(len(parts)):
         for j in range(i + 1, len(parts)):
             r = _pair(parts[i], parts[j], closest=False)
-            below = r["state"] != "interfering" and r["gap_mm"] < min_gap
+            below = (None if r["state"] == "indeterminate"
+                     else r["state"] != "interfering" and r["gap_mm"] < min_gap)
             pairs.append({"a": parts[i].name, "b": parts[j].name, "state": r["state"],
                           "gap_mm": r["gap_mm"],
                           "intersection_volume_mm3": r["intersection_volume_mm3"],
-                          "containment": r["containment"], "below_min_gap": bool(below)})
+                          "containment": r["containment"],
+                          "below_min_gap": None if below is None else bool(below)})
+            if "indeterminate_reason" in r:
+                pairs[-1]["indeterminate_reason"] = r["indeterminate_reason"]
     summary = {"parts": len(parts), "pairs": len(pairs)}
-    for state in ("interfering", "contact", "separated"):
+    for state in ("interfering", "contact", "separated", "indeterminate"):
         summary[state] = sum(p["state"] == state for p in pairs)
-    summary["below_min_gap"] = sum(p["below_min_gap"] for p in pairs)
+    summary["below_min_gap"] = sum(p["below_min_gap"] is True for p in pairs)
     _pair_limits(ctx, *parts)
     return {"inputs": [ctx.body(n).summary() for n in names], "min_gap_mm": min_gap,
             "parts": [{"name": x.name, "triangles": int(len(x.f)), "bounds": x.bounds(),
@@ -587,12 +698,21 @@ def _collision(ctx):
     closed = F.closed and M.closed
     fixed_out = F.outward_tris()
     moving_sign = M.sign
+    moving_points = M.shell_points @ rot0.T + move0
+    inside_work = _Budget(MAX_INSIDE_WORK)
 
-    def pose(t):
+    def pose(x, t):
         if motion["type"] == "translate":
-            return base + t * motion["vector"]
+            return x + t * motion["vector"]
         r = geom.rotation_matrix(motion["axis"], motion["angle_deg"] * t)
-        return (base - motion["origin"]) @ r.T + motion["origin"]
+        return (x - motion["origin"]) @ r.T + motion["origin"]
+
+    def nested(tris, t):
+        # Surfaces apart: each shell lies wholly inside or outside the other
+        # part, so one vertex per shell decides it, in both directions.
+        moved_out = tris if moving_sign > 0 else tris[:, ::-1]
+        return bool(_inside(pose(moving_points, t), fixed_out, inside_work).any()
+                    or _inside(F.shell_points, moved_out, inside_work).any())
 
     evaluations = [0]
     seen = {}
@@ -601,14 +721,12 @@ def _collision(ctx):
         if t in seen:
             return seen[t]
         evaluations[0] += 1
-        tris = pose(t)
+        tris = pose(base, t)
         T = geom.TriSet(tris)
         touching, _ = geom.touching_pairs(F.tset, T, eps, first_only=True)
         if touching:
             g = 0.0
-        elif closed and (abs(geom.winding_numbers(tris[:1, 0], fixed_out)[0]) > 0.5
-                         or abs(geom.winding_numbers(F.tris[:1, 0], tris if moving_sign > 0
-                                                     else tris[:, ::-1])[0]) > 0.5):
+        elif closed and nested(tris, t):
             g = 0.0
         else:
             g, _, _ = geom.mesh_distance(F.tset, T)
@@ -942,14 +1060,27 @@ def _compare(ctx):
         regions = regions[:20]
     else:
         ctx.note("a mesh is open: no added or removed volumes")
-    identical = deviation["max_mm"] <= tol
+    sampled = deviation["max_mm"] <= tol
     if volumes is not None:
-        identical = identical and (volumes["added_mm3"] + volumes["removed_mm3"]
-                                   <= tol * max(to["area_mm2"], tn["area_mm2"]))
+        sampled = sampled and (volumes["added_mm3"] + volumes["removed_mm3"]
+                               <= tol * max(to["area_mm2"], tn["area_mm2"]))
+    to_t, tn_t = old.tris, new.tris
+    verified = bool(sampled and geom.triangles_match(to_t, tn_t, tol)
+                    and geom.triangles_match(tn_t, to_t, tol))
+    # True only when proved; False only when a measured deviation proves a
+    # difference; otherwise the samples agree but nothing is proved.
+    identical = True if verified else (False if deviation["max_mm"] > tol else None)
+    if identical is None:
+        ctx.note("the meshes agree at every sampled point but are not verified identical: "
+                 "their triangles do not pair up within the tolerance")
+    identity = {"verified": verified, "sampled_agreement": bool(sampled),
+                "method": "verified when every triangle of each mesh has one in the other "
+                          "with its corners within the tolerance, so every surface point "
+                          "is; sampled agreement covers only the vertices and samples"}
     return {"inputs": [ctx.body(old.name).summary(), ctx.body(new.name).summary()],
             "old": old.name, "new": new.name, "tolerance_mm": tol,
-            "identical": bool(identical), "delta": delta, "volumes": volumes,
-            "deviation": deviation, "changed_regions": regions}
+            "identical": identical, "identity": identity, "delta": delta,
+            "volumes": volumes, "deviation": deviation, "changed_regions": regions}
 
 
 # --------------------------------------------------------------- reference
