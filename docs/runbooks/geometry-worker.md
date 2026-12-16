@@ -96,8 +96,10 @@ synthetic inputs: a CAD box exported as STEP, STL and 3MF, a mesh
 inspection of that box, and a Blender box rendered at 128 px with one
 sample.
 
-**Commit 3, saving packages to Manyfold, only if wanted.** Separate from
-`MANYFOLD_SAVE_ENABLED`. Check the Manyfold key's scopes first, as for
+**Commit 3, saving packages to Manyfold, only if wanted.** It needs both
+opt-ins: this value and `MANYFOLD_SAVE_ENABLED=true` in lab-mcp's Secret
+(`models_save`'s switch); with either off, or any value but `true`,
+`models_package_save` is refused. Check the Manyfold key's scopes first, as for
 `models_save` ([clusters/lab/manyfold/README.md](../../clusters/lab/manyfold/README.md#sculta-revisions)).
 In `clusters/lab/lab-mcp/deployment.yaml`:
 

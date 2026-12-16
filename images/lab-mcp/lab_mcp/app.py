@@ -6,6 +6,7 @@ import functools
 import hmac
 import logging
 import os
+import re
 import secrets
 import time
 from typing import Any
@@ -40,6 +41,7 @@ PRIVATE_TOOLS = frozenset({
     "sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec",
     "models_search", "models_get", "models_save",
     "metrics_query", "notes_backlinks", "notes_archive", "files_inspect", "models_verify", "models_preview",
+    "models_package_save", "models_package_verify",
 }) | geometry.TOOL_NAMES
 # The tools whose log lines the warehouse keeps as runs, each with a run_id.
 # pipelines/dbt/models/ods/sculta_runs.sql lists the seven named here; the
@@ -66,6 +68,40 @@ class _QuietForPrivateTools(logging.Filter):
 
 _QUIET_FOR_PRIVATE = _QuietForPrivateTools()
 
+# How __main__ serves the app. No access log: its line holds the path of
+# every download and upload, which is a workspace file's name.
+SERVE: dict[str, Any] = {"log_level": "warning", "access_log": False}
+
+# A geometry result is saved as geo-<the first 12 hex digits of its job id>
+# followed by -<name>, .<6 hex>-<name> or .report.json (geometry.py). That
+# prefix ties a file to its job, so a log line shows such a name, wherever
+# it appears, by its length only.
+_GEOMETRY_NAME = re.compile(r"geo-[0-9a-f]{12}[^\s/?#&=\"'<>]*", re.IGNORECASE)
+
+
+def _hide_geometry_names(text: str) -> str:
+    return _GEOMETRY_NAME.sub(lambda match: f"<{len(match.group())} chars>", text)
+
+
+class _NoGeometryNames(logging.Filter):
+    """uvicorn's own lines: the access line (off in SERVE, but a debugging run
+    may turn it on) holds the request path and query, and an error's
+    traceback can hold a workspace path."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = _hide_geometry_names(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(_hide_geometry_names(arg) if isinstance(arg, str) else arg for arg in record.args)
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = _hide_geometry_names(record.exc_text)
+        return True
+
+
+_NO_GEOMETRY_NAMES = _NoGeometryNames()
+
 
 def _size_only(value: Any) -> Any:
     if isinstance(value, (bool, int, float)):
@@ -86,7 +122,8 @@ def _logged(fn: Any) -> Any:
         started = time.monotonic()
         facts: dict[str, Any] = {"run_id": secrets.token_hex(8)} if projected else {}
         shown = {
-            key: (_size_only(value) if private else f"<{len(str(value))} chars>" if key in _QUIET else str(value)[:300])
+            key: (_size_only(value) if private else f"<{len(str(value))} chars>" if key in _QUIET
+                  else _hide_geometry_names(str(value))[:300])
             for key, value in kwargs.items() if value not in (None, "", [], {})
         }
         extra: dict[str, Any] = {}
@@ -99,7 +136,8 @@ def _logged(fn: Any) -> Any:
             if private and facts:
                 extra["run"] = facts
             core.log(tool=fn.__name__, ok=False, ms=round((time.monotonic() - started) * 1000), args=shown,
-                     error=type(exc).__name__ if private else f"{type(exc).__name__}: {exc}"[:300], **extra)
+                     error=type(exc).__name__ if private else _hide_geometry_names(f"{type(exc).__name__}: {exc}")[:300],
+                     **extra)
             if isinstance(exc, core.ToolError):
                 raise
             if private:
@@ -142,6 +180,8 @@ def build_app() -> Any:
     server = MCPServer("lab", instructions=INSTRUCTIONS)
     for name in ("httpx", "mcp.server.mcpserver.server"):
         logging.getLogger(name).addFilter(_QUIET_FOR_PRIVATE)
+    for name in ("uvicorn.access", "uvicorn.error"):
+        logging.getLogger(name).addFilter(_NO_GEOMETRY_NAMES)
     for fn in tools.TOOLS:
         server.tool(structured_output=False)(_logged(fn))
 
@@ -166,14 +206,15 @@ def build_app() -> Any:
                         path.unlink(missing_ok=True)
                         return JSONResponse({"error": "file too large"}, status_code=413)
                     out.write(chunk)
-            core.log(tool="http_put_file", ok=True, args={"name": path.name}, bytes=size)
+            core.log(tool="http_put_file", ok=True, args={"name": _hide_geometry_names(path.name)}, bytes=size)
             return JSONResponse({"name": path.name, "bytes": size}, status_code=201)
         if not path.is_file():
             return JSONResponse({"error": "no such file"}, status_code=404)
         if request.method == "DELETE":
             path.unlink()
             return Response(status_code=204)
-        core.log(tool="http_get_file", ok=True, args={"name": path.name}, bytes=path.stat().st_size)
+        core.log(tool="http_get_file", ok=True, args={"name": _hide_geometry_names(path.name)},
+                 bytes=path.stat().st_size)
         return FileResponse(path, filename=path.name)
 
     app = server.streamable_http_app(

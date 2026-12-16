@@ -8,12 +8,13 @@ on port 80 to the pod's 8080, a network door that both sides agree on, low
 requests under a 4 CPU / 6 GiB ceiling, and an order for turning it on and
 off that the manifests can actually follow.
 
-It needs only pytest and PyYAML, on the checkout rather than in the image,
-from the repository root:
+It needs only pytest and PyYAML, on the checkout rather than in the image
+(the lab-mcp workflow runs it so, with requirements.txt next to it; the
+image holds only lab_mcp/), from the repository root:
 
     PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 \\
-      --with pytest==9.2.0 --with PyYAML==6.0.4 \\
-      pytest -q -p no:cacheprovider images/geometry/tests/test_geometry_manifests.py
+      --with-requirements images/lab-mcp/manifest-tests/requirements.txt \\
+      pytest -q -p no:cacheprovider images/lab-mcp/manifest-tests
 """
 
 from __future__ import annotations

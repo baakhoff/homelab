@@ -199,9 +199,12 @@ def test_six_tools_are_exported_and_registered_last():
 NEW = ["metrics_query", "notes_backlinks", "notes_archive", "files_inspect", "models_verify", "models_preview"]
 
 
-def test_the_private_tools_are_the_nine_the_six_new_ones_and_the_geometry_tools():
-    assert PRIVATE_TOOLS == {*SIX, "models_search", "models_get", "models_save", *NEW, *geometry.TOOL_NAMES}
-    assert len(PRIVATE_TOOLS) == 15 + 25
+PACKAGE = {"models_package_save", "models_package_verify"}
+
+
+def test_the_private_tools_are_the_nine_the_six_new_ones_the_package_and_the_geometry_tools():
+    assert PRIVATE_TOOLS == {*SIX, "models_search", "models_get", "models_save", *NEW, *PACKAGE, *geometry.TOOL_NAMES}
+    assert len(PRIVATE_TOOLS) == 15 + 2 + 25
     names = [fn.__name__ for fn in tools.TOOLS]
     # The geometry tools are registered only with GEOMETRY_WORKER_URL set (tests/test_geometry.py).
     assert len(names) == len(set(names)) and PRIVATE_TOOLS - geometry.TOOL_NAMES <= set(names)

@@ -5,9 +5,10 @@ editable source, its parameters and QA facts, a preview, the exported files, and
 that pins all of them by sha256. A package counts only after reading it back confirms it.
 Nothing in the module deletes, renames or replaces a Manyfold file.
 
-It exports `PACKAGE_TOOLS = [models_package_save, models_package_verify]`. This module does
-not register them. Once the change is combined, the image's `tools.py` adds them next to
-`MODEL_TOOLS`.
+It exports `PACKAGE_TOOLS = [models_package_save, models_package_verify]`, and the image's
+`tools.py` registers them right after the model tools. Both are always listed; `app.py`
+logs them as private tools (sizes, the error's class, and `run` only for a save refused
+as switched off), and `lab_services` and `api_find("models")` describe them.
 
 ## Switch
 
@@ -111,11 +112,14 @@ read.
 
 `tests/test_packages.py` runs against the loopback fake Manyfold of `tests/test_models.py`,
 with made-up data only. That fake also drops types Manyfold does not index, can hold back an
-attachment, can answer an attach with a chosen status, and can break one raw path. From
-`images/lab-mcp`:
+attachment, can answer an attach with a chosen status, and can break one raw path.
+`tests/test_package_wiring.py` checks the wiring: each tool listed once after the model
+tools, `lab_services` and the models guide, the log lines, and, in a fresh interpreter per
+case, the switch values the Deployment ships and each step of
+`docs/runbooks/geometry-worker.md` sets. From `images/lab-mcp`:
 
 ```
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 \
   --with-requirements requirements.txt --with pytest --with reportlab \
-  pytest -q -p no:cacheprovider tests/test_packages.py
+  pytest -q -p no:cacheprovider tests/test_packages.py tests/test_package_wiring.py
 ```

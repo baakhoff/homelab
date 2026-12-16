@@ -76,10 +76,13 @@ async def lab_services() -> str:
         "writes 3MF, STL, STEP, GLB, OBJ or SVG; sculta_process converts, scales, centers or decimates a mesh file. "
         "Everything is in mm unless unit= says otherwise. The model library (Manyfold): models_search and models_get "
         "find a saved design and its source code; models_verify re-reads saved files and compares their sha256 "
-        "(read only, safe to repeat). Only models_save (a new revision as source, 3MF and preview) and models_preview "
-        "(with a workspace PNG, add and select a cover or replace the selected standalone PNG) write to the model library, "
-        "and only when the server allows saving. Omit file from models_preview to inspect the selected cover without "
-        "writing; api_call on models stays read only.",
+        "(read only, safe to repeat). Only models_save (a new revision as source, 3MF and preview), models_package_save "
+        "(a package: source, params, qa, preview and 1 to 8 exports, then a manifest that pins each by sha256) and "
+        "models_preview (with a workspace PNG, add and select a cover or replace the selected standalone PNG) write to "
+        "the model library, and only when the server allows saving; models_package_save needs "
+        "MANYFOLD_PACKAGE_SAVE_ENABLED=true as well as MANYFOLD_SAVE_ENABLED=true. models_package_verify re-reads a "
+        "package by its manifest's sha256 (read only, safe to repeat). Omit file from models_preview to inspect the "
+        "selected cover without writing; api_call on models stays read only.",
         "",
         *([geometry.SERVICE_NOTE, ""] if geometry.enabled() else []),
         "Files: tools that produce a file save it in a scratch workspace on the server (files_list shows it). "
@@ -1402,6 +1405,7 @@ from . import geometry  # noqa: E402
 from .inspection import files_inspect  # noqa: E402
 from .metrics import metrics_query  # noqa: E402
 from .models import MODEL_TOOLS, models_preview, models_verify  # noqa: E402
+from .packages import PACKAGE_TOOLS  # noqa: E402
 from .sculta import SCULTA_TOOLS  # noqa: E402
 from .wiki import notes_archive, notes_backlinks  # noqa: E402
 
@@ -1409,6 +1413,8 @@ from .wiki import notes_archive, notes_backlinks  # noqa: E402
 TOOLS.extend([metrics_query, notes_backlinks, notes_archive, files_inspect])
 TOOLS.extend(MODEL_TOOLS)
 TOOLS.extend([models_verify, models_preview])
+# Packages in the model library: models_package_save, models_package_verify.
+TOOLS.extend(PACKAGE_TOOLS)
 TOOLS.extend(SCULTA_TOOLS)
 # The geometry tools only on a server with a geometry worker (GEOMETRY_WORKER_URL).
 TOOLS.extend(geometry.registered_tools())

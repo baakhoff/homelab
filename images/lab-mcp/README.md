@@ -17,12 +17,14 @@ This page is about the code.
 | `lab_mcp/sculta.py` | the six Sculta tools, and `revision_outputs`, the 3MF and preview `models_save` stores |
 | `lab_mcp/geometry.py` | the geometry worker's tools: one per operation, and `geometry_submit`, `geometry_status`, `geometry_result`, `geometry_cancel`; registered only when `GEOMETRY_WORKER_URL` is set |
 | `lab_mcp/models.py` | the model library tools on Manyfold: `models_search`, `models_get`, `models_save`, `models_verify`, `models_preview` |
+| `lab_mcp/packages.py` | `models_package_save` and `models_package_verify`: one design saved to Manyfold as a package that a manifest pins by sha256 ([`packages.md`](packages.md)) |
 | `lab_mcp/metrics.py` | `metrics_query`: one PromQL query to Prometheus, as compact rows |
 | `lab_mcp/wiki.py` | `notes_backlinks` and `notes_archive` on Outline |
 | `lab_mcp/inspection.py` | `files_inspect`: a workspace file's size and SHA-256, and every member of a ZIP or 3MF read in full |
 | `lab_mcp/core.py` | the log line, the scratch file workspace, the HTTP client, the "public addresses only" check |
-| `lab_mcp/app.py` | the server: registers every tool, checks the token, serves `/files/<name>` |
+| `lab_mcp/app.py` | the server: registers every tool, checks the token, serves `/files/<name>`, keeps names out of the log lines it must |
 | `tests/` | every tool against a pretend lab |
+| `manifest-tests/` | the geometry worker's manifests and docs read as data, on the checkout; not in the image |
 
 ## Two kinds of tool
 
@@ -89,8 +91,20 @@ are registered only when `GEOMETRY_WORKER_URL` names the worker
 (`http://geometry.geometry.svc.cluster.local` in the cluster); with it
 absent or empty the server lists none of them, `lab_services` does not
 mention them, and a direct call answers that geometry is not set up. The
-Deployment's tag and the variable come with the manifests change, not
-with this image.
+Deployment pins this tag with the variable empty, so the tools stay off
+until the runbook's second step (`docs/runbooks/geometry-worker.md`).
+
+The same release lists the package tools, `models_package_save` and
+`models_package_verify` (`lab_mcp/packages.py`, [`packages.md`](packages.md)),
+right after the model tools, whatever the switches say. A save is refused
+unless the server has both `MANYFOLD_PACKAGE_SAVE_ENABLED=true` (a plain
+value in the Deployment, shipped `"false"`) and `MANYFOLD_SAVE_ENABLED=true`
+(the Secret's switch for `models_save`); any other value, `yes` or `1`
+included, keeps it off. Verifying only reads, and works with saving off.
+Both are private tools in the log and neither is a warehouse run: their line
+has sizes only and the error's class, and a save refused because it is
+switched off adds `"run": {"failure_kind": "disabled"}`. How Manyfold writes
+are made and checked is under "Writes to Manyfold", below.
 
 | Tool | Takes | Gives | Writes |
 |---|---|---|---|
@@ -163,8 +177,49 @@ report, sha256 or job id:
 | `failure_kind` | for a failed call: `disabled`, `invalid_input`, `too_large`, `busy`, `admission`, `not_found`, `rejected`, `timeout`, `unreachable`, `worker_error`, `bad_answer`, `exists`, `workspace_error` or `tool_error` |
 
 A job that failed, timed out or was cancelled is a successful call with
-that `state`. Nothing in `pipelines/` reads these lines yet: a typed model
-for them, like `ods.sculta_runs`, can project the fields above.
+that `state`. `ods.geometry_runs` (in `pipelines/dbt`) projects these lines
+into the warehouse as run metadata: one row per call, with the fields
+above. The lines hold no file names, params, report, sha256 or job id, so
+the table cannot either.
+
+### What a file transfer logs
+
+A download or upload at `/files/<name>` logs one line, `http_get_file` or
+`http_put_file`, with the file's name and its bytes. A geometry result's
+name (`geo-<12 hex>-<name>`, `geo-<12 hex>.<6 hex>-<name>` or
+`geo-<12 hex>.report.json`) is logged by its length instead
+(`"name": "<27 chars>"`), since its prefix ties the file to its job; so is
+such a name in any other tool's arguments or error text in the log, while
+the caller still gets it. uvicorn's access log is off (`app.SERVE`, which
+`__main__` serves with). A debugging run that turns it on, and uvicorn's
+error lines with their tracebacks, show such a name by its length too. Other
+file names are logged as before. The ingress controller's access log is
+outside this image: it still records the path of a download through the
+public address (`clusters/lab/lab-mcp/README.md`).
+
+## Writes to Manyfold
+
+`models_save`, `models_preview` with a file and `models_package_save` are
+the only tools that write to the model library. They share these limits:
+
+- **No concurrent writers.** Nothing in lab-mcp or Manyfold locks a model.
+  The tools assume nobody else writes to the same model while they run: the
+  check before a write and the read-back after it do not make the change
+  atomic, and a write by someone else in between can go unnoticed, or make
+  a save read back as `NOT VERIFIED`. Do not save to a model that is being
+  edited, from Manyfold's own pages or from a second agent.
+- **No retries on an ambiguous acknowledgement.** When Manyfold's answer to
+  a write does not say what happened (no answer before the timeout, a 5xx,
+  a created model without its address), the tool does not send it again:
+  it answers `UNKNOWN`, `PENDING` or `NOT VERIFIED` with the read-only call
+  that settles it (`models_verify`, `models_package_verify`,
+  `models_preview` without `file`). Repeating the write first could make a
+  second copy.
+- **No retries on a search miss.** Manyfold adds uploaded files in
+  background jobs, so a model or file just written may not be listed yet.
+  A `models_search` that does not find it is not taken as proof it is
+  absent: no tool saves again because of it, and the answers say to check
+  again later before saving.
 
 ## 0.2.1
 
@@ -291,6 +346,27 @@ replaced, and log lines with run facts and no names. A worker that is down
 or hangs uses an httpx mock. It needs no geometry service; CI runs it with
 the rest.
 
+`tests/test_package_wiring.py` checks how the package tools are offered
+(listed once after the model tools, private in the log, in `lab_services`
+and the models guide), and runs a fresh interpreter for the switch values
+the Deployment ships and for each step of the geometry runbook: the
+geometry tools appear only with the worker's address, and a package save
+gets past its switch only with both `MANYFOLD_PACKAGE_SAVE_ENABLED` and
+`MANYFOLD_SAVE_ENABLED` exactly `true`. `tests/test_file_logs.py` serves the
+real app with uvicorn on loopback and sends real GET and PUT requests to
+`/files`, with the server's own options and with an access log turned on,
+and checks that no line holds a geometry result's name or job prefix.
+
+`manifest-tests/` reads the geometry worker's manifests, lab-mcp's
+Deployment and NetworkPolicy, the runbook, the decision record and the
+READMEs as data. It needs only pytest and PyYAML
+(`manifest-tests/requirements.txt`) and the whole checkout, so it runs on
+the checkout and never in the image. From the repository root:
+
+```
+PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 --with-requirements images/lab-mcp/manifest-tests/requirements.txt pytest -q -p no:cacheprovider images/lab-mcp/manifest-tests
+```
+
 `tests/test_sculta_worker.py`, and the real-worker half of
 `tests/test_revisions.py`, run against the real worker instead and are
 skipped unless `SCULTA_WORKER_URL` names one, for example the release's
@@ -305,7 +381,7 @@ Which CI runs what:
 
 | Workflow | When | What |
 |---|---|---|
-| `lab-mcp-image.yml` | pull requests and pushes to main that change this directory | the whole suite inside the image, with no worker: the real-worker tests skip |
+| `lab-mcp-image.yml` | pull requests and pushes to main that change this directory; pull requests that change `clusters/lab/geometry/`, `clusters/lab/lab-mcp/`, the geometry runbook, the decisions or the repo README | `manifest-tests/` on the checkout in a plain Python container, then the whole suite inside the image, with no worker: the real-worker tests skip |
 | `sculta-image.yml` | pull requests that change this directory, `images/sculta/`, `clusters/lab/sculta/` or lab-mcp's NetworkPolicy or Deployment; pushes to main that change the worker image | `test_sculta_worker.py` and `test_revisions.py` against the pinned worker, started with no network, from inside its network namespace; a skipped test fails the step |
 
 In both, Manyfold is the stand-in. Nothing in CI reaches the lab's

@@ -53,6 +53,44 @@ To edit a saved design: models_get(model_id) for the newest revision's
 source file id, models_get(model_id, file=<that id>) for the source, then
 models_save(name, code=<the whole edited source>, model_id=<same id>).
 
+## Packages
+
+- models_package_save(name, source, preview, exports, params={}, qa={},
+  model_id="", tags=[]): saves one design as a package under new names
+  <stem>.<revision>.<label>.<ext>, the revision being p<UTC time>-<8 hex>:
+  source (the full editable text, Sculta code or a recipe as JSON, up to
+  1 MiB), params and qa (JSON objects), preview (a workspace PNG) and
+  exports (1 to 8 workspace files: .3mf .stl .step .stp .obj .glb .ply),
+  64 MiB together, then a manifest that pins each file by sha256. Without
+  model_id it makes a new model; with model_id it adds the package and
+  replaces nothing. It counts only once the manifest and every file it
+  lists read back exactly. It is off unless the server has both
+  MANYFOLD_PACKAGE_SAVE_ENABLED=true and MANYFOLD_SAVE_ENABLED=true.
+- models_package_verify(model_id, revision, manifest_sha256): reads the
+  package's manifest by its exact name, checks its sha256, then reads every
+  file it lists; VERIFIED only when all match. It only reads.
+
+Example: models_package_save(name="Wall bracket", source="box(40, 20, 10)",
+preview="bracket.png", exports=["bracket.3mf", "bracket.step"],
+params={"width": 40}) and, with what it printed,
+models_package_verify(model_id="12", revision="p20261216T120000Z-1a2b3c4d",
+manifest_sha256="<64 hex>").
+
+## Writes that may have happened
+
+No tool here can stop someone else from writing to the same model at the
+same time: a check before a write and the read-back after it do not make
+the change atomic, so do not save while the model is being edited.
+
+An unclear answer to a write (no answer, a 5xx, PENDING, UNKNOWN, NOT
+VERIFIED) is never retried by the tools, and should not be retried by
+hand: the write may have happened. Check first with the read-only call the
+answer prints (models_verify, models_package_verify, models_preview
+without file). A models_search that does not find a model just saved is
+not proof that it is absent: it may not be listed yet. Search again later
+by its exact name, and read any model found with models_get, before saving
+a second copy.
+
 ## api_call (GET only)
 
 The service is read only: api_call refuses POST, PUT, PATCH and DELETE.
