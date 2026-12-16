@@ -322,11 +322,11 @@ def _mesh(shape):
     triangulator = BRepMesh_IncrementalMesh(shape.wrapped, 0.05, False, 0.15, False)
     if not triangulator.IsDone():
         raise ValueError('CAD tessellation failed')
-    meshes, triangle_count = [], 0
+    meshes, raw_count, triangle_count = [], 0, 0
     for solid in shape.Solids():
         vertices, triangles = solid.tessellate(0.05, 0.15)
-        triangle_count += len(triangles)
-        if not triangles or triangle_count > MAX_TRIANGLES:
+        raw_count += len(triangles)
+        if not triangles or raw_count > MAX_TRIANGLES:
             raise ValueError('CAD tessellation triangle limit')
         # OCCT returns vertices per face. Weld seam noise before float32 conversion.
         unique, index, remap = [], {}, []
@@ -338,11 +338,15 @@ def _mesh(shape):
                 index[point] = len(unique)
                 unique.append(point)
             remap.append(index[point])
-        faces = [tuple(remap[i] for i in triangle) for triangle in triangles]
-        edges = set()
+        faces, edges = [], set()
         signed_volume6 = 0.0
         pivot = unique[0]
-        for face in faces:
+        for triangle in triangles:
+            face = tuple(remap[i] for i in triangle)
+            # Welded pole triangles have no area or net oriented boundary.
+            # Keep checking the remaining triangles for degeneracy and closure.
+            if len(set(face)) != 3:
+                continue
             a, b, c = (unique[i] for i in face)
             normal = _triangle_normal(a, b, c)
             if normal == (0, 0, 0):
@@ -353,11 +357,13 @@ def _mesh(shape):
                 if edge in edges:
                     raise ValueError('inconsistent CAD mesh winding')
                 edges.add(edge)
+            faces.append(face)
         if any((b, a) not in edges for a, b in edges):
             raise ValueError('open CAD mesh')
         if signed_volume6 <= 0:
             raise ValueError('CAD mesh has nonpositive volume')
         meshes.append((unique, faces))
+        triangle_count += len(faces)
     return meshes, triangle_count
 
 
