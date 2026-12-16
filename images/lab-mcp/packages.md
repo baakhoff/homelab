@@ -1,0 +1,121 @@
+# Packages in Manyfold
+
+`lab_mcp/packages.py` stores a design in Manyfold as one append-only **package**: the
+editable source, its parameters and QA facts, a preview, the exported files, and a manifest
+that pins all of them by sha256. A package counts only after reading it back confirms it.
+Nothing in the module deletes, renames or replaces a Manyfold file.
+
+It exports `PACKAGE_TOOLS = [models_package_save, models_package_verify]`. This module does
+not register them. Once the change is combined, the image's `tools.py` adds them next to
+`MODEL_TOOLS`.
+
+## Switch
+
+Saving is off by default. `models_package_save` writes only when the server has **both**:
+
+| Variable | Value |
+|---|---|
+| `MANYFOLD_SAVE_ENABLED` | `true` (the existing Manyfold write switch) |
+| `MANYFOLD_PACKAGE_SAVE_ENABLED` | `true` (packages only; default `false`) |
+
+Any other value, `yes` and `1` included, leaves saving off. With saving off the tool sends no
+request at all. It uses the same API app as `models_save` (scopes `read`, `write` and
+`upload`, owner with the contributor role; see `clusters/lab/manyfold/README.md`).
+`models_package_verify` only reads, so it needs neither switch.
+
+## What a package holds
+
+Every name is `<stem>.<revision>.<label>.<ext>`. The stem comes from the design's name
+(`Wall bracket` becomes `wall-bracket`). The revision is new on every save, for example
+`p20261216T120000Z-1a2b3c4d`: UTC time to the second, then 32 random bits. The leading `p`
+keeps it apart from Sculta revisions (`r…`).
+
+| Role | File | From |
+|---|---|---|
+| source | `…source.txt` | `source`: the full editable text (Sculta code, a recipe as JSON, …), at most 1 MiB |
+| params | `…params.txt` | `params`: a JSON object, at most 1 MiB |
+| qa | `…qa.txt` | `qa`: a JSON object (inspection results), at most 256 KiB |
+| preview | `…preview.png` | `preview`: a PNG in the workspace, checked as `models_preview` does |
+| export | `…<label>.<ext>` | `exports`: 1 to 8 workspace files; the label is the file's own name in lower case, with any other characters turned into `-` |
+| manifest | `…manifest.txt` | written last, by the tool itself |
+
+All content files together come to at most 64 MiB, and they are read within that budget.
+
+**Supported exports:** `.3mf .stl .step .stp .obj .glb .ply`. Manyfold v0.154.1's
+`AddUploadedFileToModelJob` silently drops an upload whose type it does not index, `.json`
+included. Other types are refused before anything is sent, and so are `.gltf` and `.blend`,
+which do not stand alone. Each export is also checked for its type's signature (a zip for
+3MF, `ISO-10303-21;` for STEP, a size that matches the triangle count or `solid` for STL,
+`glTF` for GLB, `ply` for PLY, text for OBJ). Params, QA and the manifest are JSON stored as
+`.txt` for the same reason.
+
+The same job also *replaces* a file that has the same name. Before anything is written to an
+existing model, every new name is therefore checked to be free. A model that would end up
+with more than 50 files is refused, because a package there could not be checked exactly.
+
+## Manifest (`lab-mcp.package/1`)
+
+The manifest is canonical JSON: keys sorted, no spaces, ASCII only, finite numbers, one
+trailing newline. Its exact bytes are what the sha256 covers:
+
+```json
+{"files":[{"bytes":82,"name":"wall-bracket.p20261216T120000Z-1a2b3c4d.source.txt","role":"source","sha256":"…"},…],"format":"lab-mcp.package/1","model":"<model id>","name":"Wall bracket","revision":"p20261216T120000Z-1a2b3c4d","stem":"wall-bracket","units":"mm"}
+```
+
+It lists exactly one source, params, qa and preview, and 1 to 8 exports. Every listed name
+belongs to the same stem and revision. The manifest names the model it was written into, so
+a copy in another model never verifies.
+
+## Saving
+
+1. Every input is checked before anything is sent: names, types, signatures, sizes, the
+   preview, and free names in an existing model.
+2. The content files go up over tus and are attached in one request: `POST /models` for a new
+   model, `POST /models/{id}/model_files` for an existing one. An unclear answer (5xx, no
+   answer) is never retried; only reading back decides.
+3. Every content file is read back. If any one is missing, different or unreadable, **no
+   manifest is written** and the answer is `NOT SAVED`. The files that did arrive stay behind
+   as an incomplete package that never verifies.
+4. The manifest goes up last, is attached, and is read back.
+5. Last comes the full read-only check, the same one `models_package_verify` runs.
+
+| Answer | Meaning |
+|---|---|
+| `Saved package … as a new model / added to the existing model` | the manifest and every file it lists read back exactly; the reply ends with the verify call and the manifest's sha256 |
+| `NOT SAVED:` | refused, or something did not read back; there is no valid manifest, so the package does not count |
+| `UNKNOWN:` | creating the model got an unclear answer; not retried; check with `models_search` |
+| `PENDING:` | every content file was verified, but the manifest is not readable yet; run the printed `models_package_verify` call before saving again |
+| `NOT VERIFIED:` | written, but the final check did not confirm it |
+
+## Verifying
+
+```
+models_package_verify(model_id="…", revision="p…", manifest_sha256="<64 hex>")
+```
+
+1. Finds the single file named `<stem>.<revision>.manifest.txt` in the model's file list.
+   Two manifests for one revision are ambiguous.
+2. Reads it by its exact name (at most 64 KiB, no redirects), compares it with
+   `manifest_sha256`, then parses it. It must be in the format above and name this model and
+   revision.
+3. Reads every listed file by its exact name, up to its listed size, and compares size and
+   sha256.
+4. Any other file in the model that carries the revision is reported as unlisted.
+
+It answers `VERIFIED` only when all of these match. Otherwise `NOT VERIFIED`, with each file
+marked `match`, `MISMATCH`, `absent` (it may still be arriving), `unreadable` or
+`unconfirmed`. A wrong sha256 for the manifest stops the check before any listed file is
+read.
+
+## Tests
+
+`tests/test_packages.py` runs against the loopback fake Manyfold of `tests/test_models.py`,
+with made-up data only. That fake also drops types Manyfold does not index, can hold back an
+attachment, can answer an attach with a chosen status, and can break one raw path. From
+`images/lab-mcp`:
+
+```
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 \
+  --with-requirements requirements.txt --with pytest --with reportlab \
+  pytest -q -p no:cacheprovider tests/test_packages.py
+```
