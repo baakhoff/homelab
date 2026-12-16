@@ -112,14 +112,21 @@ are made and checked is under "Writes to Manyfold", below.
 | `geometry_submit` | `operation` (one of the above), `params`, `files` | the same, by operation name | nothing |
 | `geometry_status` | `id` (32 lowercase hex digits) | `id`, `state` (`running`, `succeeded`, `failed`, `timed_out`, `cancelled`), `operation`, and the worker's short `error` code if it gave one | nothing |
 | `geometry_result` | `id` | on success, the report and each file's workspace name, worker name, size, sha256 and download address; otherwise the state | the job's files, once |
-| `geometry_cancel` | `id` | the state after cancelling | nothing |
+| `geometry_cancel` | `id` | the state after cancelling: the worker waits up to 15 s for the job to end, so it can still read `running`; a finished job keeps its state | nothing |
 
 Each operation's description carries an example. Those of
 `geometry_inspect` (one STL, `params={}`), `cad_inspect` (a STEP file
 alone), `cad_export` and `blender_render` are the contract's minimal
-examples, word for word; the others show the shape of the inputs, and the
-engine's own documentation has each operation's params. A job the worker
-cannot run is refused with a short code, which the tools pass on.
+examples, word for word. Where an engine needs more than empty `params` or
+a plain recipe or scene, the example is the engine's own minimal one
+(`images/geometry/{mesh,cad,art}.md`): `geometry_collision` sends a fixed
+and a moving mesh and requires `motion`, `cad_parameters` declares a named
+parameter, `cad_section` cuts through the solid, and `blender_multiview`
+and `blender_turntable` render one view or four small frames at one sample.
+`geometry_reference` takes the mesh first, then a reference that is a PNG
+or JPEG image or a second mesh. The others show the shape of the inputs,
+and the engine's own documentation has each operation's params. A job the
+worker cannot run is refused with a short code, which the tools pass on.
 
 Limits and safety:
 
@@ -133,23 +140,41 @@ Limits and safety:
   `params` must be finite JSON, up to 1 MiB; the request up to 48 MiB.
   Everything is checked before a byte is sent.
 - Answers are read up to 64 KiB (job state, refusals) or 68 MiB (a
-  result), as finite JSON only. A result's report must be an object up to
-  256 KiB, its files up to 32, 48 MiB together, with names of the input
-  form; all are checked and decoded before anything is written, so a bad
-  answer leaves the workspace as it was.
+  result), as finite JSON only. Every request asks for
+  `Accept-Encoding: identity`: an answer that comes compressed anyway is
+  refused unread (a refusal is kept, without its code), and the limits hold
+  on the raw bytes as they arrive, chunked or not. A result's report must
+  be an object up to 256 KiB, its files up to 32, 48 MiB together, with
+  names of the input form; all are checked and decoded before anything is
+  written, so a bad answer leaves the workspace as it was.
+- A submit is sent once and never retried. A refused connection means the
+  job did not start. Once the request may have reached the worker, an
+  answer that is lost, late or unusable is reported as such: the job may
+  have started, but its id never came back, so it cannot be followed or
+  fetched, and while it runs the worker refuses a new job as busy. A
+  refusal whose explanation breaks off is still a refusal. A status or
+  cancel that gets no answer in time says so; `geometry_status` tells
+  whether the job still runs.
 - A submit with files and every result take the one large-transfer slot
   the process shares with Sculta's heavy calls; a second one meanwhile is
   told the tools are busy.
 - `geometry_result` saves a file as `geo-<first 12 hex of the id>-<name>`,
-  cut from the front of the name to 120 characters, so the geometry tools
-  take it back as an input. A name already holding other bytes is never
-  replaced: the file goes to `geo-<12 hex>.<6 hex>-<name>` instead. Asked
-  again, the tool finds the files with the same sha256 and writes nothing
-  (`"saved": "already in the workspace"`). A report longer than 12,000
-  characters is saved the same way as `geo-<12 hex>.report.json`.
+  so the geometry tools take it back as an input. When that is longer than
+  120 characters, the name after the prefix becomes `_<12 hex of the
+  name's sha256>-<the name's end>`, cut to 120: names that end alike stay
+  apart, and each is named the same on every fetch. A name already holding
+  other bytes is never replaced: the file goes to
+  `geo-<12 hex>.<6 hex>-<name>` instead (eight tries, then the call fails
+  with nothing replaced). Asked again, the tool finds the files with the
+  same sha256 and writes nothing (`"saved": "already in the workspace"`).
+  A report longer than 12,000 characters is saved as
+  `geo-<12 hex>.report.json`, or `geo-<12 hex>.<6 hex>.report.json` when
+  that name holds other bytes; neither shape can be an output file's
+  workspace name, so a report and an output never share a file.
 - Status and cancel wait 30 s for an answer, a submit or a result 120 s.
-  The worker answers 409 while it runs another job, 503 without room for
-  one, 400 or 413 for an invalid one and 404 for an unknown or expired id.
+  The worker answers 409 while it runs another job, 503 when its memory
+  admission refuses one or it cannot start it or is stopping, 400 or 413
+  for an invalid one and 404 for an unknown or expired id.
 
 ### What a geometry call logs
 
@@ -170,7 +195,7 @@ report, sha256 or job id:
 | `request_bytes` | the request body sent |
 | `requests` | worker requests made, including one that timed out before an answer |
 | `worker_status` | the HTTP status of the last answer; absent when none came |
-| `worker_error` | the worker's short error code, only when it is one (`[a-z][a-z0-9_.-]`, up to 64 characters) |
+| `worker_error` | the worker's error code, only when it is one of internal protocol v1's codes (`WORKER_ERRORS` in `lab_mcp/geometry.py`: its refusals, such as `busy` or `insufficient_memory`, and the errors a job ends with, such as `timeout` or `memory_limit`); any other error text, even one shaped like a code, reaches the caller only |
 | `report_bytes` | the result's report as compact JSON, in bytes |
 | `output_files`, `output_bytes` | the result's files and their decoded bytes |
 | `saved_files`, `reused_files` | files written by this call, and files found already in the workspace |
@@ -186,8 +211,9 @@ the table cannot either.
 
 A download or upload at `/files/<name>` logs one line, `http_get_file` or
 `http_put_file`, with the file's name and its bytes. A geometry result's
-name (`geo-<12 hex>-<name>`, `geo-<12 hex>.<6 hex>-<name>` or
-`geo-<12 hex>.report.json`) is logged by its length instead
+name (`geo-<12 hex>-<name>`, `geo-<12 hex>.<6 hex>-<name>`,
+`geo-<12 hex>.report.json` or `geo-<12 hex>.<6 hex>.report.json`) is
+logged by its length instead
 (`"name": "<27 chars>"`), since its prefix ties the file to its job; so is
 such a name in any other tool's arguments or error text in the log, while
 the caller still gets it. uvicorn's access log is off (`app.SERVE`, which
@@ -359,9 +385,24 @@ and checks that no line holds a geometry result's name or job prefix.
 
 `manifest-tests/` reads the geometry worker's manifests, lab-mcp's
 Deployment and NetworkPolicy, the runbook, the decision record and the
-READMEs as data. It needs only pytest and PyYAML
-(`manifest-tests/requirements.txt`) and the whole checkout, so it runs on
-the checkout and never in the image. From the repository root:
+READMEs as data. It needs pytest, PyYAML and lab-mcp's own requirements
+(`manifest-tests/requirements.txt` includes `../requirements.txt`) and the
+whole checkout, so it runs on the checkout and never in the image.
+
+Its gate tests accept the checkout in any of the runbook's four phases,
+`off` (the release: `replicas: 0`, empty `GEOMETRY_WORKER_URL`,
+`MANYFOLD_PACKAGE_SAVE_ENABLED: "false"`), `worker`, `tools` and
+`saving`, so each of the runbook's commits passes as it stands; any other
+combination fails, as does a switch that is missing, listed twice or taken
+from a Secret. Starting from the checkout's own two Deployments, they apply
+the runbook's "Turning it off" steps, then its "Turning it on" steps, then
+"Turning it off" again, and require each step to move exactly one phase.
+For the checkout and for each phase built that way, a fresh `lab_mcp` is
+started with those switch values (and `MANYFOLD_SAVE_ENABLED=true`): no
+geometry tool is registered in `off` and `worker`, all of them in `tools`
+and `saving`, and package saving is on in `saving` only. lab-mcp's image
+tag in the Deployment must equal `VERSION`, which is 0.3.0 or later. From
+the repository root:
 
 ```
 PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 --with-requirements images/lab-mcp/manifest-tests/requirements.txt pytest -q -p no:cacheprovider images/lab-mcp/manifest-tests

@@ -36,9 +36,13 @@ never point at a pod that is not there.
    kubectl -n lab-mcp get deploy lab-mcp -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
    ```
 
-4. **A node has room.** Nothing is reserved for jobs, but a Blender render
-   wants up to 5 GiB while it runs; the supervisor refuses a job (503) when
-   the node lacks it.
+4. **A node has room.** Nothing is reserved for jobs, but a render job
+   (`blender_render`, `blender_multiview`, `blender_turntable`) wants up to
+   5 GiB while it runs. Before each job the worker checks that the node's
+   `MemAvailable` and the container's headroom under its 6 GiB limit both
+   leave the job's profile memory plus 256 MiB, and refuses it otherwise
+   (503 `insufficient_memory`, or `memory_unknown` when it cannot read
+   them: it fails closed).
 
    ```bash
    kubectl top nodes
@@ -116,10 +120,11 @@ next:
 1. `MANYFOLD_PACKAGE_SAVE_ENABLED` back to `value: "false"`, if it was on.
 2. `GEOMETRY_WORKER_URL` back to `value: ""`. lab-mcp restarts and stops
    offering the tools; restart the Hermes gateway so the agent drops them.
-3. `replicas: 0` in `clusters/lab/geometry/deployment.yaml`. The pod is
-   deleted; a job still running ends as lost. Nothing else is lost: the
-   worker keeps nothing. Off means no pod at all, a terminating one
-   included, so wait for that:
+3. `replicas: 0` in `clusters/lab/geometry/deployment.yaml`. The pod gets
+   SIGTERM: the worker stops taking jobs, kills a running one, deletes its
+   storage, results not yet fetched included, and exits 0. Nothing else is
+   lost: the worker keeps nothing. Off means no pod at all, a terminating
+   one included, so wait for that:
 
    ```bash
    kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --timeout=2m
@@ -147,8 +152,9 @@ kubectl -n geometry scale deploy/geometry --replicas=0
 kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --timeout=2m
 ```
 
-The pod gets SIGTERM and, 15 seconds later at most, is killed with the job
-it was running. Flux puts `replicas` back to what git says within ten
+The pod gets SIGTERM: the worker kills the running job at once, deletes its
+storage and exits; one that has not exited 15 seconds later is killed. Flux
+puts `replicas` back to what git says within ten
 minutes, so follow it straight away with commits 2 and 3 of "Turning it
 off". Until then the tools answer that the worker cannot be reached.
 
@@ -225,6 +231,8 @@ Switched on:
 - [ ] The three minimal examples succeed through the tools, and their
       output files open.
 - [ ] A second job sent while one runs is refused as busy, not queued.
-- [ ] `kubectl -n geometry logs deploy/geometry --tail=50` shows no job
-      parameters and no file contents.
+- [ ] `kubectl -n geometry logs deploy/geometry --tail=50` shows one JSON
+      object per line, metadata only (`listening` first, then `request`,
+      `job_started`, `job_finished`): no file name, no job parameters, no
+      file contents and no exception message.
 - [ ] After the jobs, `kubectl -n geometry get pod` still shows 0 restarts.

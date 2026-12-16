@@ -108,11 +108,15 @@ _BOX_SCENE = {"objects": [{"type": "box", "size": [10, 20, 3]}]}
 OPERATIONS: dict[str, tuple[str, list[str], dict[str, Any]]] = {
     "geometry_inspect": ("Inspect one mesh (STL, OBJ, GLB or 3MF, with its build transforms and units): size, volume, "
                          "surface area, watertightness and components.", ["part.stl"], {}),
-    "geometry_measure": ("Measure one mesh in mm: bounding box, size, volume, surface area and centre.", ["part.stl"], {}),
-    "geometry_clearance": ("Measure the clearance between two meshes, in file order: the smallest gap, or the contact "
-                           "and how deep they overlap.", ["a.stl", "b.stl"], {}),
-    "geometry_collision": ("Check whether two meshes, in file order, collide: interference, contact or one inside the "
-                           "other.", ["a.stl", "b.stl"], {}),
+    "geometry_measure": ("Measure one mesh in mm: bounding box, size, volume, surface area and centre; params.sections "
+                         "(each {axis, at}) adds cuts, params.points distances to the surface.", ["part.stl"], {}),
+    "geometry_clearance": ("Measure the clearance between two meshes, in file order: separated, in contact or "
+                           "interfering, the smallest gap, the overlap volume and whether one is inside the other.",
+                           ["a.stl", "b.stl"], {}),
+    "geometry_collision": ("Move one mesh past another along a path and find the first contact, in file order (the "
+                           "fixed mesh, then the moving one). params.motion is required: a translate by a vector, or "
+                           "a rotate about an axis by an angle.", ["fixed.stl", "moving.stl"],
+                           {"motion": {"type": "translate", "vector": [0, 0, -10]}}),
     "geometry_assembly": ("Check meshes placed together as an assembly, in file order: gaps, contacts and "
                           "interferences between the parts.", ["base.stl", "lid.stl"], {}),
     "geometry_thickness": ("Sample the wall thickness of one mesh: the thinnest walls and where they are.",
@@ -122,13 +126,20 @@ OPERATIONS: dict[str, tuple[str, list[str], dict[str, Any]]] = {
     "geometry_compare": ("Compare two revisions of a mesh, in file order (old, then new): what changed in size, volume "
                          "and shape.", ["old.stl", "new.stl"], {}),
     "geometry_reference": ("Compare a mesh with a reference by their silhouettes, in file order (the mesh, then the "
-                           "reference).", ["part.stl", "reference.stl"], {}),
+                           "reference). The reference is a PNG or JPEG image or a second mesh; params.view picks the "
+                           "side (front by default). Writes silhouette.png and overlay.png.",
+                           ["part.stl", "reference.stl"], {}),
     "cad_evaluate": ("Build a parameterised CAD solid (CadQuery) from a JSON recipe of steps (boxes, holes, fillets, "
                      "booleans, transforms, profile extrusions) and report its size and volume.", [], _BOX_RECIPE),
-    "cad_import": ("Import a STEP file as a CAD solid the other cad_* operations can modify.", ["part.step"], {}),
+    "cad_import": ("Read one STEP file (.step or .stp) alone and report its solid: size, volume, faces. Writes no "
+                   "files; to change a STEP, send it with a recipe to another cad_* operation, where it is the "
+                   "starting solid.", ["part.step"], {}),
     "cad_inspect": ("Inspect a CAD solid, from a recipe or a STEP file alone: size, volume, faces.", ["part.step"], {}),
-    "cad_parameters": ("List a recipe's parameters, the numbers that can be edited, and their values.", [], _BOX_RECIPE),
-    "cad_section": ("Cut a CAD solid with a plane and report the section.", [], _BOX_RECIPE),
+    "cad_parameters": ("Check a recipe and list its named parameters (params.parameters, used in the recipe as "
+                       "{\"param\": name}) with their values.", [],
+                       {"parameters": {"width": 10}, "recipe": [{"op": "box", "size": [{"param": "width"}, 20, 3]}]}),
+    "cad_section": ("Cut a CAD solid with a plane across an axis (params.axis, z by default) at params.offset mm (0 by "
+                    "default) and report the section.", [], {**_BOX_RECIPE, "axis": "z", "offset": 1}),
     "cad_export": ("Export a CAD solid as STEP, STL and 3MF files.", [],
                    {"recipe": [{"op": "box", "size": [10, 20, 3]}], "formats": ["step", "stl", "3mf"]}),
     "blender_build": ("Build a Blender scene (.blend) from an editable JSON scene graph: meshes, curves, transforms, "
@@ -137,8 +148,11 @@ OPERATIONS: dict[str, tuple[str, list[str], dict[str, Any]]] = {
                         _BOX_SCENE),
     "blender_render": ("Render a scene graph to a PNG with Cycles on the CPU.", [],
                        {"objects": [{"type": "box", "size": [10, 20, 3]}], "resolution": 128, "samples": 1}),
-    "blender_multiview": ("Render the standard views of a scene graph: clay, colour or wireframe.", [], _BOX_SCENE),
-    "blender_turntable": ("Render turntable frames around a scene graph.", [], _BOX_SCENE),
+    "blender_multiview": ("Render views of a scene graph (params.views: front, right, top and iso by default; also "
+                          "back and left) in each of params.modes (color, clay and wireframe by default), one PNG "
+                          "each.", [], {**_BOX_SCENE, "views": ["front"], "samples": 1}),
+    "blender_turntable": ("Render turntable frames around a scene graph (params.frames, 8 by default).", [],
+                          {**_BOX_SCENE, "frames": 4, "resolution": 64, "samples": 1}),
     "blender_export": ("Export a scene graph as BLEND, GLB, OBJ or STL.", [], _BOX_SCENE),
 }
 Operation = Literal[tuple(OPERATIONS)]  # type: ignore[valid-type]

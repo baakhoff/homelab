@@ -2,15 +2,17 @@
 
 Nothing here can reach a cluster or build an image: it parses the files and
 checks the promises clusters/lab/geometry/README.md and the runbook make
-about them - a worker that ships switched off, one replica at most that is
+about them - a worker that ships switched off and is turned on and off only
+through the runbook's phases, one replica at most that is
 replaced rather than doubled, no privileges and no network out, a ClusterIP
 on port 80 to the pod's 8080, a network door that both sides agree on, low
 requests under a 4 CPU / 6 GiB ceiling, and an order for turning it on and
 off that the manifests can actually follow.
 
-It needs only pytest and PyYAML, on the checkout rather than in the image
-(the lab-mcp workflow runs it so, with requirements.txt next to it; the
-image holds only lab_mcp/), from the repository root:
+It needs pytest, PyYAML and lab-mcp's own requirements (to start lab_mcp
+with each phase's switches), on the checkout rather than in the image (the
+lab-mcp workflow runs it so, with requirements.txt next to it; the image
+holds only lab_mcp/), from the repository root:
 
     PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 \\
       --with-requirements images/lab-mcp/manifest-tests/requirements.txt \\
@@ -19,7 +21,13 @@ image holds only lab_mcp/), from the repository root:
 
 from __future__ import annotations
 
+import copy
+import itertools
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,13 +36,15 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 GEOMETRY = ROOT / "clusters/lab/geometry"
 LAB_MCP = ROOT / "clusters/lab/lab-mcp"
+LAB_MCP_SRC = ROOT / "images/lab-mcp"
 AGENTS_PRIORITY = ROOT / "clusters/lab/agents/priorityclass.yaml"
 RUNBOOK = ROOT / "docs/runbooks/geometry-worker.md"
 DECISIONS = ROOT / "docs/decisions"
 ADR = DECISIONS / "0011-geometry-runs-as-a-gated-worker-with-no-network.md"
 
 IMAGE = "ghcr.io/baakhoff/geometry:0.1.0"
-LAB_MCP_IMAGE = "ghcr.io/baakhoff/lab-mcp:0.3.0"
+LAB_MCP_REPO = "ghcr.io/baakhoff/lab-mcp"
+FIRST_LAB_MCP_WITH_TOOLS = (0, 3, 0)
 SERVICE_URL = "http://geometry.geometry.svc.cluster.local"
 GEOMETRY_POD = {"app.kubernetes.io/name": "geometry"}
 LAB_MCP_POD = {"app.kubernetes.io/name": "lab-mcp"}
@@ -88,10 +98,13 @@ def container(pod):
 
 
 @pytest.fixture(scope="module")
-def lab_mcp_env():
-    dep = one(LAB_MCP / "deployment.yaml", "Deployment")
+def lab_mcp_deployment():
+    return one(LAB_MCP / "deployment.yaml", "Deployment")
+
+
+def lab_mcp_box(dep):
     (box,) = dep["spec"]["template"]["spec"]["containers"]
-    return {e["name"]: e for e in box.get("env", [])}
+    return box
 
 
 # --- What is in the directory -------------------------------------------------
@@ -118,40 +131,207 @@ def test_namespace_is_pod_security_restricted():
 
 
 # --- The gate --------------------------------------------------------------------
+#
+# The switches move through four phases, in the runbook's order: each commit
+# of "Turning it on" moves one phase right, each commit of "Turning it off"
+# one phase left. The checkout may be in any of them, so turning it on needs
+# no change here; any other combination fails. The release ships "off".
+
+SWITCHES = ("replicas", URL_ENV, SAVE_ENV)
+PHASES = {
+    "off": (0, "", "false"),
+    "worker": (1, "", "false"),
+    "tools": (1, SERVICE_URL, "false"),
+    "saving": (1, SERVICE_URL, "true"),
+}
+ORDER = list(PHASES)
 
 
-def test_it_ships_switched_off(deployment, lab_mcp_env):
-    """Off on both sides until the owner's opt-in commits (the runbook).
-
-    Turning it on changes these three values, and this test, in those commits.
-    """
-    assert deployment["spec"]["replicas"] == 0
-    assert lab_mcp_env[URL_ENV]["value"] == ""
-    assert lab_mcp_env[SAVE_ENV]["value"] == "false"
-
-
-def test_the_gate_values_are_only_ever_off_or_on(deployment, lab_mcp_env):
-    assert deployment["spec"]["replicas"] in (0, 1)
-    assert lab_mcp_env[URL_ENV]["value"] in ("", SERVICE_URL)
-    assert lab_mcp_env[SAVE_ENV]["value"] in ("false", "true")
-
-
-def test_the_tools_never_point_at_a_worker_that_is_not_running(deployment, lab_mcp_env):
-    if lab_mcp_env[URL_ENV]["value"]:
-        assert deployment["spec"]["replicas"] == 1
-
-
-def test_the_switches_are_plain_values_in_the_deployment(lab_mcp_env):
-    # In git and in the diff, not in the Secret; and `env` wins over the
-    # Secret's `envFrom` if a key of the same name is ever put there.
+def gate(docs):
+    """(replicas, worker URL, package switch) of the two Deployments."""
+    geometry, lab_mcp = docs
+    env = lab_mcp_box(lab_mcp).get("env", [])
+    values = []
     for name in (URL_ENV, SAVE_ENV):
-        assert set(lab_mcp_env[name]) == {"name", "value"}, name
+        # In git and in the diff, not in the Secret; and `env` wins over the
+        # Secret's `envFrom` if a key of the same name is ever put there.
+        entries = [e for e in env if e.get("name") == name]
+        assert len(entries) == 1, f"{name}: {len(entries)} entries in lab-mcp's env"
+        assert set(entries[0]) == {"name", "value"}, f"{name} must be a plain value"
+        values.append(entries[0]["value"])
+    return (geometry["spec"].get("replicas"), *values)
 
 
-def test_lab_mcp_runs_the_first_release_with_the_geometry_tools():
-    dep = one(LAB_MCP / "deployment.yaml", "Deployment")
-    (box,) = dep["spec"]["template"]["spec"]["containers"]
-    assert box["image"] == LAB_MCP_IMAGE
+def phase_of(state):
+    """The documented phase of a switch state; types count (1, not true or "1")."""
+    for name, values in PHASES.items():
+        if all(type(got) is type(want) and got == want for got, want in zip(state, values, strict=True)):
+            return name
+    replicas, url, save = state
+    raise AssertionError(f"not a documented phase: replicas={replicas!r}, {URL_ENV}={url!r}, {SAVE_ENV}={save!r}")
+
+
+def switch(docs, name, value):
+    """A copy of the Deployments with one switch set, as one runbook commit sets it."""
+    geometry, lab_mcp = copy.deepcopy(docs)
+    if name == "replicas":
+        assert "replicas" in geometry["spec"]
+        geometry["spec"]["replicas"] = value
+    else:
+        (entry,) = [e for e in lab_mcp_box(lab_mcp).get("env", []) if e.get("name") == name]
+        entry["value"] = value
+    return geometry, lab_mcp
+
+
+def runbook_steps():
+    """Each commit of the runbook as (switch, value): the YAML of "Turning it on" and
+    the inline values of "Turning it off"'s numbered steps."""
+    text = RUNBOOK.read_text()
+    on = []
+    for block in re.findall(r"^```yaml\n(.*?)^```", section(text, "Turning it on"), re.M | re.S):
+        doc = yaml.safe_load(block)
+        (entry,) = [{"name": "replicas", "value": doc["replicas"]}] if isinstance(doc, dict) else doc
+        on.append((entry["name"], entry["value"]))
+    off = []
+    for item in re.findall(r"^\d+\. (.*?)(?=^\d+\. |\Z)", section(text, "Turning it off"), re.M | re.S):
+        spans = re.findall(r"`([^`\n]+)`", item)
+        if spans[0] in (URL_ENV, SAVE_ENV):
+            off.append((spans[0], yaml.safe_load(spans[1])["value"]))
+        else:
+            off.append(("replicas", yaml.safe_load(spans[0])["replicas"]))
+    return on, off
+
+
+def walk(docs, steps):
+    """The phases met when applying the steps in order, starting with the one before."""
+    phases = [phase_of(gate(docs))]
+    for name, value in steps:
+        docs = switch(docs, name, value)
+        phases.append(phase_of(gate(docs)))
+    return docs, phases
+
+
+@pytest.fixture(scope="module")
+def checkout(deployment, lab_mcp_deployment):
+    return deployment, lab_mcp_deployment
+
+
+@pytest.fixture(scope="module")
+def phases(checkout):
+    """The Deployments of the checkout carried into each phase by the runbook's own steps."""
+    on, off = runbook_steps()
+    docs, _ = walk(checkout, off)
+    found = {"off": docs}
+    for (name, value), phase in zip(on, ORDER[1:], strict=True):
+        docs = switch(docs, name, value)
+        found[phase] = docs
+    return found
+
+
+def test_the_checkout_is_in_a_documented_phase(checkout):
+    assert phase_of(gate(checkout)) in ORDER
+
+
+def test_the_runbook_sets_each_switch_once_on_and_back_in_reverse():
+    on, off = runbook_steps()
+    assert on == [(name, value) for name, value in zip(SWITCHES, PHASES["saving"], strict=True)]
+    assert off == [(name, value) for name, value in zip(SWITCHES, PHASES["off"], strict=True)][::-1]
+
+
+def test_the_runbook_steps_move_the_checkout_one_phase_at_a_time(checkout):
+    """From whatever the checkout holds: off step by step, on step by step, off again."""
+    on, off = runbook_steps()
+    docs, down = walk(checkout, off)
+    indexes = [ORDER.index(phase) for phase in down]
+    assert all(b - a in (0, -1) for a, b in itertools.pairwise(indexes)), down
+    assert down[-1] == "off"
+    docs, up = walk(docs, on)
+    assert up == ORDER
+    _, back = walk(docs, off)
+    assert back == ORDER[::-1]
+
+
+@pytest.mark.parametrize("state", [
+    pytest.param((0, SERVICE_URL, "false"), id="tools-without-a-worker"),
+    pytest.param((0, SERVICE_URL, "true"), id="saving-without-a-worker"),
+    pytest.param((1, "", "true"), id="saving-without-the-tools"),
+    pytest.param((0, "", "true"), id="saving-alone"),
+    pytest.param((2, "", "false"), id="two-replicas"),
+    pytest.param((2, SERVICE_URL, "false"), id="two-replicas-with-the-tools"),
+    pytest.param((None, "", "false"), id="no-replica-count"),
+    pytest.param((True, "", "false"), id="replicas-as-a-boolean"),
+    pytest.param(("1", "", "false"), id="replicas-as-a-string"),
+    pytest.param((1, SERVICE_URL + "/", "false"), id="url-with-a-slash"),
+    pytest.param((1, "http://geometry.geometry", "false"), id="another-url"),
+    pytest.param((1, " " + SERVICE_URL, "false"), id="url-with-a-space"),
+    pytest.param((1, SERVICE_URL, "yes"), id="saving-as-yes"),
+    pytest.param((1, SERVICE_URL, "True"), id="saving-capitalised"),
+    pytest.param((1, SERVICE_URL, True), id="saving-as-a-boolean"),
+    pytest.param((0, "", False), id="off-as-a-boolean"),
+    pytest.param((0, "", ""), id="off-as-empty"),
+])
+def test_any_other_switch_state_fails(phases, state):
+    docs = phases["off"]
+    for name, value in zip(SWITCHES, state, strict=True):
+        docs = switch(docs, name, value)
+    with pytest.raises(AssertionError, match="not a documented phase"):
+        phase_of(gate(docs))
+
+
+@pytest.mark.parametrize("name", [URL_ENV, SAVE_ENV])
+@pytest.mark.parametrize("change", ["missing", "twice", "from-a-secret"])
+def test_a_switch_that_is_not_one_plain_value_fails(phases, name, change):
+    geometry, lab_mcp = copy.deepcopy(phases["tools"])
+    env = lab_mcp_box(lab_mcp)["env"]
+    (entry,) = [e for e in env if e["name"] == name]
+    if change == "missing":
+        env.remove(entry)
+    elif change == "twice":
+        env.append(dict(entry))
+    else:
+        entry["valueFrom"] = {"secretKeyRef": {"name": "lab-mcp", "key": name}}
+    with pytest.raises(AssertionError, match=name):
+        gate((geometry, lab_mcp))
+
+
+# Each phase, built from the checkout's own Deployments, started as lab-mcp
+# starts: the switches are read when lab_mcp is imported. The models_save
+# switch from the Secret is on, so only the package switch holds saving off.
+_REGISTERED = """
+import json
+from lab_mcp import geometry, packages, tools
+names = {fn.__name__ for fn in tools.TOOLS}
+print(json.dumps([len(names & geometry.TOOL_NAMES), len(geometry.TOOL_NAMES), packages._enabled()]))
+"""
+
+
+def registered(docs, work):
+    _, url, save = gate(docs)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GEOMETRY_", "MANYFOLD_", "PYTHON"))}
+    env.update({URL_ENV: url, SAVE_ENV: save, "MANYFOLD_SAVE_ENABLED": "true", "PYTHONPATH": str(LAB_MCP_SRC),
+                "PYTHONDONTWRITEBYTECODE": "1", "WORK_DIR": str(work), "MCP_TOKEN": "t" * 32})
+    out = subprocess.run([sys.executable, "-c", _REGISTERED], cwd=LAB_MCP_SRC, env=env, capture_output=True,
+                         text=True, timeout=120, check=False)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout)
+
+
+@pytest.mark.parametrize("phase", ["checkout", *ORDER])
+def test_each_phase_offers_what_it_says(phase, checkout, phases, tmp_path):
+    docs = checkout if phase == "checkout" else phases[phase]
+    phase = phase_of(gate(docs))
+    offered, total, saving = registered(docs, tmp_path)
+    assert total > 0
+    assert offered == (total if phase in ("tools", "saving") else 0), phase
+    assert saving is (phase == "saving"), phase
+
+
+def test_lab_mcp_runs_its_current_release_with_the_geometry_tools(lab_mcp_deployment):
+    """The tag follows images/lab-mcp/VERSION, bumped in the same commit (its README)."""
+    version = (LAB_MCP_SRC / "VERSION").read_text().strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version)
+    assert tuple(map(int, version.split("."))) >= FIRST_LAB_MCP_WITH_TOOLS
+    assert lab_mcp_box(lab_mcp_deployment)["image"] == f"{LAB_MCP_REPO}:{version}"
 
 
 # --- The Deployment --------------------------------------------------------------

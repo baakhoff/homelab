@@ -44,6 +44,19 @@ CONTRACT_EXAMPLES = {
     "cad_export": ([], {"recipe": [{"op": "box", "size": [10, 20, 3]}], "formats": ["step", "stl", "3mf"]}),
     "blender_render": ([], {"objects": [{"type": "box", "size": [10, 20, 3]}], "resolution": 128, "samples": 1}),
 }
+# Where an engine's own page (images/geometry/{mesh,cad,art}.md) needs more than an empty or a
+# plain recipe/scene: a collision needs its motion, a parameters check named parameters, a section
+# a cut through the solid rather than at its face, and the renders their small minimal sizes.
+_BOX = {"type": "box", "size": [10, 20, 3]}
+ENGINE_EXAMPLES = {
+    "geometry_collision": (["fixed.stl", "moving.stl"], {"motion": {"type": "translate", "vector": [0, 0, -10]}}),
+    "geometry_reference": (["part.stl", "reference.stl"], {}),
+    "cad_parameters": ([], {"parameters": {"width": 10}, "recipe": [{"op": "box", "size": [{"param": "width"}, 20, 3]}]}),
+    "cad_section": ([], {"recipe": [{"op": "box", "size": [10, 20, 3]}], "axis": "z", "offset": 1}),
+    "blender_multiview": ([], {"objects": [_BOX], "views": ["front"], "samples": 1}),
+    "blender_turntable": ([], {"objects": [_BOX], "frames": 4, "resolution": 64, "samples": 1}),
+}
+EXAMPLES = {**CONTRACT_EXAMPLES, **ENGINE_EXAMPLES}
 STL = b"solid cube\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid cube\n"
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -289,12 +302,29 @@ def test_the_server_publishes_each_tool_with_its_typed_inputs_and_example():
     run(check())
 
 
-@pytest.mark.parametrize("name", sorted(CONTRACT_EXAMPLES))
+@pytest.mark.parametrize("name", sorted(EXAMPLES))
 def test_the_contract_examples_are_in_the_descriptions_word_for_word(name):
     doc = inspect.getdoc(getattr(geometry, name))
     found = re.search(rf"Example: {name}\(files=(\[.*?\]), params=(\{{.*\}})\)", doc)
     assert found, doc
-    assert (json.loads(found[1]), json.loads(found[2])) == CONTRACT_EXAMPLES[name]
+    assert (json.loads(found[1]), json.loads(found[2])) == EXAMPLES[name]
+
+
+@pytest.mark.parametrize("name, words", [
+    ("geometry_collision", ["the fixed mesh, then the moving one", "params.motion is required", "translate", "rotate"]),
+    ("geometry_reference", ["the mesh, then the reference", "PNG or JPEG image or a second mesh", "params.view",
+                            "silhouette.png and overlay.png"]),
+    ("geometry_measure", ["params.sections", "{axis, at}", "params.points"]),
+    ("cad_import", [".step or .stp", "Writes no files"]),
+    ("cad_parameters", ["params.parameters", '{"param": name}']),
+    ("cad_section", ["params.axis", "params.offset"]),
+    ("blender_multiview", ["params.views", "params.modes"]),
+])
+def test_the_descriptions_name_what_the_engines_need(name, words):
+    doc = inspect.getdoc(getattr(geometry, name)) or ""
+    for word in words:
+        assert word in doc, (name, word)
+    assert "Check whether two meshes" not in doc and "other cad_* operations can modify" not in doc
 
 
 def test_an_operation_tool_works_over_mcp_and_refuses_untyped_inputs(worker, tmp_path):
@@ -345,9 +375,9 @@ def test_files_keep_the_order_given_and_params_are_sent_unchanged(worker, tmp_pa
     assert sent["params"] == params and sent["operation"] == "geometry_clearance"
 
 
-@pytest.mark.parametrize("name", sorted(CONTRACT_EXAMPLES))
+@pytest.mark.parametrize("name", sorted(EXAMPLES))
 def test_each_contract_example_is_sent_as_written(worker, tmp_path, name):
-    files, params = CONTRACT_EXAMPLES[name]
+    files, params = EXAMPLES[name]
     for file in files:
         (tmp_path / file).write_bytes(STL)
     run(getattr(geometry, name)(files=files, params=params))
