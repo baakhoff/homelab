@@ -1,0 +1,4 @@
+# Blender 4.5 LTS supplies cp311 wheels for Linux amd64 and Apple Silicon.
+bpy==4.5.17
+# This Blender release requires NumPy >=1.26,<2; keep all engines on one ABI.
+numpy==1.26.4

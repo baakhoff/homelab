@@ -1,0 +1,7 @@
+# One pip resolve for the three engines, so they share a single numpy and
+# nothing installs twice. Each engine pins its own packages in its file;
+# bpy 4.5 caps numpy below 2, which every other pin has to fit (README,
+# "Constraints").
+-r requirements-art.txt
+-r requirements-cad.txt
+-r requirements-mesh.txt

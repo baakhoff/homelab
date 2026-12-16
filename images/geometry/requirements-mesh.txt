@@ -1,0 +1,8 @@
+# Mesh engine (geometry_worker/mesh.py). Installed together with
+# requirements-cad.txt and requirements-art.txt into one Python 3.11 image,
+# so shared packages must agree: numpy stays below 2.0 because bpy 4.5 LTS
+# requires numpy>=1.26,<2.0.
+numpy==1.26.4
+scipy==1.16.3
+manifold3d==3.5.5
+pillow==13.0.0

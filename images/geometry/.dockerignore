@@ -1,0 +1,8 @@
+# The image takes the worker and the requirement files; the tests and the
+# CI checks are mounted into containers in CI, never built in.
+tests
+ci
+README.md
+**/__pycache__
+**/*.pyc
+.pytest_cache

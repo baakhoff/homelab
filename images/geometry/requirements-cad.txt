@@ -1,0 +1,6 @@
+# Blender 4.5 Linux wheels require NumPy 1.x. CadQuery 2.5.2+ requires
+# NLopt 2.9+, which requires NumPy 2.x. Keep the joint worker install on 1.x.
+cadquery==2.4.0
+cadquery-ocp==7.7.2
+numpy==1.26.4
+nlopt==2.7.1; sys_platform == "linux"
