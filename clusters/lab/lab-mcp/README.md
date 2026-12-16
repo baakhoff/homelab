@@ -205,12 +205,12 @@ Two plain values in `deployment.yaml`, not in the Secret, switch them:
   so lab-mcp offers the geometry tools. Set it only after the worker is
   ready. Clear it to hide the tools before stopping the worker
   ([the runbook](../../../docs/runbooks/geometry-worker.md)).
-- `MANYFOLD_PACKAGE_SAVE_ENABLED`: `"false"`, and `models_package_save` is
-  off. A package save needs both opt-ins: this value `"true"` and
-  `MANYFOLD_SAVE_ENABLED=true` in the Secret, `models_save`'s own switch.
-  Any other value of either, `yes` or `1` included, keeps it off, and the
-  call is refused before anything is sent. The owner sets it to `"true"`
-  only after `GEOMETRY_WORKER_URL`, and sets it back first
+- `MANYFOLD_PACKAGE_SAVE_ENABLED` is `"true"`. `models_package_save` also
+  requires `MANYFOLD_SAVE_ENABLED=true` in the Secret, the same switch as
+  `models_save`. Both switches must read `true` (case insensitive); `yes`
+  and `1` do not count. Otherwise the call is refused before anything is
+  sent. Enable package saves only after setting `GEOMETRY_WORKER_URL`,
+  and set the package switch back to `"false"` before clearing the address
   ([the runbook](../../../docs/runbooks/geometry-worker.md)).
   `models_package_verify` only reads, and works with both off.
 
