@@ -112,9 +112,12 @@ OPERATIONS: dict[str, tuple[str, list[str], dict[str, Any]]] = {
                          "surface area, watertightness and components.", ["part.stl"], {}),
     "geometry_measure": ("Measure one mesh in mm: bounding box, size, volume, surface area and centre; params.sections "
                          "(each {axis, at}) adds cuts, params.points distances to the surface.", ["part.stl"], {}),
-    "geometry_clearance": ("Measure the clearance between two meshes, in file order: separated, in contact or "
-                           "interfering, the smallest gap, the overlap volume and whether one is inside the other.",
-                           ["a.stl", "b.stl"], {}),
+    "geometry_clearance": ("Measure the clearance between two meshes, in file order: state separated, contact, "
+                           "interfering or indeterminate, the smallest gap, the overlap volume and whether one is "
+                           "inside the other. indeterminate means the checks disagree or cannot decide (gap, volume "
+                           "and containment null): it is not a fit and never passes. passes needs separated or "
+                           "contact, a gap of at least params.min_gap_mm and no failed independent gap check in "
+                           "controls.", ["a.stl", "b.stl"], {}),
     "geometry_collision": ("Move one mesh past another along a path, in file order (the fixed mesh, then the moving "
                            "one), and look for the first contact among sampled poses. params.motion is required: a "
                            "translate by a vector, or a rotate about an axis by an angle. clear means no checked pose "
@@ -122,14 +125,19 @@ OPERATIONS: dict[str, tuple[str, list[str], dict[str, Any]]] = {
                            "brackets the first touching pose found, and its proven_first is false while an earlier "
                            "interval is left in uncertain_intervals.", ["fixed.stl", "moving.stl"],
                            {"motion": {"type": "translate", "vector": [0, 0, -10]}}),
-    "geometry_assembly": ("Check meshes placed together as an assembly, in file order: gaps, contacts and "
-                          "interferences between the parts.", ["base.stl", "lid.stl"], {}),
+    "geometry_assembly": ("Check meshes placed together as an assembly, in file order: each pair's state (separated, "
+                          "contact, interfering or indeterminate), gap and overlap, and a summary counting each "
+                          "state, indeterminate on its own. An indeterminate pair is not a fit: its below_min_gap "
+                          "(against params.min_gap_mm) is null, not false.", ["base.stl", "lid.stl"], {}),
     "geometry_thickness": ("Sample the wall thickness of one mesh: the thinnest walls and where they are.",
                            ["part.stl"], {}),
     "geometry_printability": ("Check one mesh for 3D printing: bed contact, thin walls and overhangs, as findings.",
                               ["part.stl"], {}),
     "geometry_compare": ("Compare two revisions of a mesh, in file order (old, then new): what changed in size, volume "
-                         "and shape.", ["old.stl", "new.stl"], {}),
+                         "and shape. identical is true only when verified (every triangle of each mesh has a match "
+                         "in the other within params.tolerance_mm), false when a measured deviation exceeds it, and "
+                         "null (unknown) otherwise: sampled agreement alone is not verified identity.",
+                         ["old.stl", "new.stl"], {}),
     "geometry_reference": ("Compare a mesh with a reference by their silhouettes, in file order (the mesh, then the "
                            "reference). The reference is a PNG or JPEG image or a second mesh; params.view picks the "
                            "side (front by default). Writes silhouette.png and overlay.png.",

@@ -336,6 +336,20 @@ def test_the_collision_description_promises_only_what_sampled_poses_show():
     assert "and find the first contact" not in doc
 
 
+@pytest.mark.parametrize("name, words", [
+    ("geometry_clearance", ["indeterminate", "not a fit and never passes", "params.min_gap_mm",
+                            "no failed independent gap check"]),
+    ("geometry_assembly", ["indeterminate on its own", "below_min_gap", "is null, not false"]),
+    ("geometry_compare", ["identical is true only when verified", "null (unknown)",
+                          "sampled agreement alone is not verified identity"]),
+])
+def test_the_pair_and_compare_descriptions_keep_unknown_apart_from_a_pass(name, words):
+    """An undecided pair is not a fit, and agreeing samples are not proven identity."""
+    doc = inspect.getdoc(getattr(geometry, name)) or ""
+    for word in words:
+        assert word in doc, (name, word)
+
+
 def test_an_operation_tool_works_over_mcp_and_refuses_untyped_inputs(worker, tmp_path):
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError as SdkToolError
