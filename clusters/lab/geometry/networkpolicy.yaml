@@ -1,0 +1,34 @@
+# In: lab-mcp's pods, which send the geometry tools' jobs here. Nothing else
+# in the cluster, and no Ingress.
+#
+# Out: nothing, not even DNS. A job's meshes, CAD files and parameters arrive
+# in the request body and its results leave in the answer; the worker fetches
+# no URL and calls no service. So a job cannot be pointed at the house, the
+# cluster or the internet, whatever its inputs say.
+#
+# Egress is denied outright, so this namespace gets no networkpolicy-no-nas
+# (docs/network.md, "Pods and the LAN"). Policies are evaluated after
+# Service DNAT, so the port is the pod's 8080, not the Service's 80.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: geometry
+  namespace: geometry
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # lab-mcp, the tools server for agents outside the cluster
+    # (clusters/lab/lab-mcp/). The other half of this door is the egress
+    # rule in its networkpolicy.yaml.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: lab-mcp
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lab-mcp
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress: []

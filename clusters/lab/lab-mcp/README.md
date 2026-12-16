@@ -43,6 +43,7 @@ At <https://mcp.lab.baakhoff.com/mcp>. The code is
 | `alerts` | Alertmanager | nothing | read only: alert groups, receivers and silences |
 | warehouse | ClickHouse | the `labmcp` user | `SELECT` on `ods`, `ads`, `dm` |
 | 3D models | Sculta's worker | nothing: it has no login and keeps nothing | the six `sculta_*` tools and `models_save` only, not `api_call` |
+| 3D geometry | the geometry worker | nothing: it has no login and keeps nothing | the geometry tools only, not `api_call`; off while `GEOMETRY_WORKER_URL` is empty |
 | web | SearXNG, cobalt, the public internet | nothing | search, read a page, download a file or a video |
 
 Through `api_call`, `models` and both monitoring services are GET-only,
@@ -56,7 +57,8 @@ A service whose required key is not in the Secret is listed to the agent
 as "not set up yet" and its tools answer with that. So the keys can be
 added one at a time.
 
-There are about 55 tools. Named ones cover the daily things (`notes_search`,
+There are 58 tools, and 83 with the geometry tools switched on. Named
+ones cover the daily things (`notes_search`,
 `task_save`, `photos_search`, `documents_search`, `home_call`,
 `money_transactions`, `warehouse_query`, `web_search`, `web_read`,
 `pdf_merge`, `sculta_export`, ...). `api_call` reaches any other endpoint of a listed
@@ -165,10 +167,52 @@ identical bytes, or replace the selected standalone PNG in place. Meshes,
 native renders and Sculta revision files are not replacement targets. Check
 both bytes (`models_verify`) and selection (`models_preview` without `file`)
 after `PENDING` or `UNKNOWN`; a failed selection can leave an attachment.
-Do not write concurrently or retry blindly. `models_save` and cover writes
-are off until `MANYFOLD_SAVE_ENABLED=true` is in the Secret;
-the steps, and the scopes the Manyfold key needs for it, are in
+`models_package_save` saves one design as a package: its source, params,
+QA, a preview and 1 to 8 exports under new names, then a manifest that pins
+each by sha256; `models_package_verify` reads a package back by that
+manifest and only reads ([`images/lab-mcp/packages.md`](../../../images/lab-mcp/packages.md)).
+`models_save` and cover writes are off until `MANYFOLD_SAVE_ENABLED=true`
+is in the Secret, and package saves need `MANYFOLD_PACKAGE_SAVE_ENABLED`
+too (below); the steps, and the scopes the Manyfold key needs for it, are in
 [`clusters/lab/manyfold/README.md`](../manyfold/README.md#sculta-revisions).
+
+What the write tools do not promise:
+
+- **No concurrent writers.** Nothing locks a model. The tools assume
+  nobody else writes to it while they run; the check before a write and the
+  read-back after it do not make the change atomic. Do not save to a model
+  that is being edited in Manyfold or by a second agent.
+- **No retries on an ambiguous acknowledgement.** A write Manyfold did not
+  clearly answer (no answer in time, a 5xx, a model created without its
+  address) is never sent again: the tool answers `UNKNOWN`, `PENDING` or
+  `NOT VERIFIED` with the read-only check to make first.
+- **No retries on a search miss.** Manyfold lists new files after its
+  background jobs run, so a `models_search` that misses a model just saved
+  is not proof it is absent; nothing is saved again because of it.
+
+### Geometry
+
+The geometry tools - mesh checks, parametric CAD and Blender renders - send
+jobs to the geometry worker in the `geometry` namespace
+([`clusters/lab/geometry`](../geometry/README.md)), one at a time. Like
+Sculta's, the worker fetches nothing and keeps nothing, and lab-mcp reaches
+it only through these tools, never through `api_call`. The tools and their
+parameters are in [`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md).
+
+Two plain values in `deployment.yaml`, not in the Secret, switch them:
+
+- `GEOMETRY_WORKER_URL`: empty, and the tools are off. The owner sets it to
+  `http://geometry.geometry.svc.cluster.local` only after the worker is
+  running, and empties it before stopping the worker
+  ([the runbook](../../../docs/runbooks/geometry-worker.md)).
+- `MANYFOLD_PACKAGE_SAVE_ENABLED`: `"false"`, and `models_package_save` is
+  off. A package save needs both opt-ins: this value `"true"` and
+  `MANYFOLD_SAVE_ENABLED=true` in the Secret, `models_save`'s own switch.
+  Any other value of either, `yes` or `1` included, keeps it off, and the
+  call is refused before anything is sent. The owner sets it to `"true"`
+  only after `GEOMETRY_WORKER_URL`, and sets it back first
+  ([the runbook](../../../docs/runbooks/geometry-worker.md)).
+  `models_package_verify` only reads, and works with both off.
 
 ## What it does not reach, on purpose
 
@@ -229,13 +273,14 @@ Document passages (`find`) and long text being written (`text`, `body`,
 `form`) are logged as lengths only. The collectors mask secrets in the
 line before it leaves the node.
 
-The six Sculta tools, the five model tools and `metrics_query`,
+The six Sculta tools, the five model tools, the two package tools, the
+geometry tools and `metrics_query`,
 `notes_backlinks`, `notes_archive` and `files_inspect` log less: every text
 argument as its length (`"code": "<412 chars>"`), lists as their count,
 only numbers and true/false as they are, and of an error only its kind
 (`"error": "ToolError"`), never its text. Instead they may add `run`, facts
-about the work, with no code, no names and no file names; the Sculta tools
-and `models_save` always do:
+about the work, with no code, no names and no file names; the Sculta tools,
+`models_save` and the geometry tools always do:
 
 ```json
 {"event": "lab-mcp", "tool": "sculta_export", "ok": true, "ms": 230, "args": {"code": "<24 chars>", "format": "<3 chars>"},
@@ -253,16 +298,28 @@ request count includes attempts that timed out before headers arrived,
 not time waiting for a slot. If the last attempt got no headers, its
 status is absent. `ods.sculta_runs` keeps one typed row per call to the
 six Sculta tools and `models_save`, including a disabled save
-(`pipelines/README.md`).
+(`pipelines/README.md`). `ods.geometry_runs` projects the geometry tools'
+lines the same way, as run metadata: one row per call with the fields
+listed in [`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md)
+("What a geometry call logs"), which hold no file names, params, report or
+job id. The package tools' lines are not runs: a save refused because it
+is switched off has only `"run": {"failure_kind": "disabled"}`.
 
 The libraries under the server write lines of their own: the HTTP
 client's for each request it makes, with the address, and the MCP
-library's for a failed call, with the error. While one of these fifteen
+library's for a failed call, with the error. While one of these private
 tools runs, both are dropped, since they would carry search words,
 queries, document ids, file names or code. For every other tool they
-stay. The inherited `/files`
-route and HTTP access logs can still record caller-chosen Sculta output
-names on download; use generated names if the name is private. Files
+stay.
+
+A download or upload at `/files/<name>` logs one line with the name and
+its bytes, except that a geometry result's name (`geo-<12 hex>...`, whose
+prefix ties the file to its job) is shown by its length, there, in the
+lab-mcp lines of other tools (their arguments and errors) and in uvicorn's
+error lines. The server runs with uvicorn's access log off. The
+ingress controller's access log is not the server's: it still records every
+`/files/<name>` path, geometry names and caller-chosen Sculta output names
+included, so use generated names if a name is private. Files
 copied by `models_get` use an opaque workspace name with a safe extension,
 not the Manyfold name or model ID.
 
@@ -381,7 +438,7 @@ it has an API worth giving an agent:
 3. If the service's namespace has an ingress policy, a matching rule
    there. Today those are Outline, Vikunja, Karakeep, Immich, Manyfold,
    Mealie, Dawarich, BMM (in its HelmRelease), Forgejo, SearXNG, `firefly-broker`,
-   Sculta and ClickHouse.
+   Sculta, the geometry worker and ClickHouse.
 4. A row in the services table above. If it needs a key, also add it to
    the Secret and the keys table.
 
@@ -409,4 +466,8 @@ kubectl -n lab-mcp logs deploy/lab-mcp --tail=50
   missing. "Sculta is busy" means the worker's queue is full. "Sculta tools
   are busy" means lab-mcp is still processing another file or revision.
   In either case, try again when the other work finishes.
+- **A geometry tool says the worker cannot be reached:** it is off
+  (`kubectl -n geometry get deploy geometry` shows `0/0`), restarting, or
+  the egress rule to it is missing. If it is off, `GEOMETRY_WORKER_URL`
+  should be empty too (`docs/runbooks/geometry-worker.md`).
 - **Restart it:** `kubectl -n lab-mcp delete pod -l app.kubernetes.io/name=lab-mcp`

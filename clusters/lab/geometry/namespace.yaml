@@ -1,0 +1,10 @@
+# Pod Security restricted: the worker runs as uid 10001 from the image's
+# first instruction and needs no capability, no host path and no volume but
+# its scratch emptyDir.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: geometry
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

@@ -352,10 +352,16 @@ class Handler(BaseHTTPRequestHandler):
                         "member": [member(*item) for item in shown], "view": view})
 
 
+class ManyfoldServer(ThreadingHTTPServer):
+    # File details fan out eight at a time; the default queue of five can reset loopback connects.
+    request_queue_size = 32
+    fake: Fake
+
+
 @pytest.fixture
 def manyfold(tmp_path, monkeypatch):
     fake = Fake()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ManyfoldServer(("127.0.0.1", 0), Handler)
     server.fake = fake
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)

@@ -1,0 +1,7 @@
+# Test-only packages for images/lab-mcp/manifest-tests, which read the
+# geometry worker's manifests and docs on the checkout and start lab_mcp
+# with each phase's switches, so lab-mcp's own pins come along. Nothing here
+# goes into the image: the Dockerfile copies only lab_mcp/ and requirements.txt.
+-r ../requirements.txt
+pytest==9.2.0
+PyYAML==6.0.4

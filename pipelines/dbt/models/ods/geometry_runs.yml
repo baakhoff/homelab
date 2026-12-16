@@ -1,0 +1,58 @@
+version: 2
+
+models:
+  - name: geometry_runs
+    description: >-
+      One row per lab-mcp geometry tool call. Keeps only typed operational
+      metadata, not geometry payloads, job IDs, or project identifiers.
+    columns:
+      - name: run_id
+        description: Random 16-hex identifier for the tool call, not the worker job.
+        tests: [not_null, unique]
+      - name: ts
+        description: Event time from ods.logs.
+        tests: [not_null]
+      - name: tool
+        description: Registered geometry, CAD or Blender operation tool, or a geometry control tool.
+        tests: [not_null]
+      - name: ok
+        description: Whether the MCP call returned successfully; not whether the worker job succeeded.
+        tests: [not_null]
+      - name: duration_ms
+        description: Wall time of the tool call in integer milliseconds.
+        tests: [not_null]
+      - name: operation
+        description: Allowlisted worker operation, when known.
+      - name: job_ref
+        description: Short digest logged by lab-mcp to correlate calls; cannot be used as a worker job ID.
+      - name: state
+        description: Worker job state as observed by this call, when known.
+      - name: failure_kind
+        description: Allowlisted MCP failure category, when recorded.
+      - name: worker_status
+        description: Last worker HTTP response status, when available.
+      - name: worker_error
+        description: Recognized worker code only; unrecognized codes are null.
+      - name: params_bytes
+        description: Encoded parameters in bytes, not the parameters themselves.
+      - name: input_files
+        description: Number of files sent to the worker.
+      - name: input_bytes
+        description: Input bytes before encoding.
+      - name: request_bytes
+        description: Worker request body size in bytes.
+      - name: worker_requests
+        description: Requests attempted, including requests that timed out without an answer.
+      - name: report_bytes
+        description: Encoded result report size in bytes.
+      - name: output_files
+        description: Number of files returned by the worker.
+      - name: output_bytes
+        description: Decoded bytes in those files.
+      - name: saved_files
+        description: Number of returned files written to the workspace, excluding the report.
+      - name: reused_files
+        description: Number of returned files found already in the workspace, excluding the report.
+      - name: ingested_at
+        description: Source ingestion time from ods.logs.
+        tests: [not_null]

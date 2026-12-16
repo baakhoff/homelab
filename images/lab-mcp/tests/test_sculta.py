@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from lab_mcp import core, sculta, tools
+from lab_mcp import core, geometry, sculta, tools
 from lab_mcp.app import PRIVATE_TOOLS, PROJECTED_TOOLS, _logged
 
 SIX = ["sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec"]
@@ -199,15 +199,21 @@ def test_six_tools_are_exported_and_registered_last():
 NEW = ["metrics_query", "notes_backlinks", "notes_archive", "files_inspect", "models_verify", "models_preview"]
 
 
-def test_the_private_tools_are_the_nine_and_the_six_new_ones_each_registered_once():
-    assert PRIVATE_TOOLS == {*SIX, "models_search", "models_get", "models_save", *NEW} and len(PRIVATE_TOOLS) == 15
+PACKAGE = {"models_package_save", "models_package_verify"}
+
+
+def test_the_private_tools_are_the_nine_the_six_new_ones_the_package_and_the_geometry_tools():
+    assert PRIVATE_TOOLS == {*SIX, "models_search", "models_get", "models_save", *NEW, *PACKAGE, *geometry.TOOL_NAMES}
+    assert len(PRIVATE_TOOLS) == 15 + 2 + 25
     names = [fn.__name__ for fn in tools.TOOLS]
-    assert len(names) == len(set(names)) and PRIVATE_TOOLS <= set(names)
+    # The geometry tools are registered only with GEOMETRY_WORKER_URL set (tests/test_geometry.py).
+    assert len(names) == len(set(names)) and PRIVATE_TOOLS - geometry.TOOL_NAMES <= set(names)
 
 
-def test_only_the_sculta_tools_and_models_save_note_runs_for_the_warehouse():
-    # pipelines/dbt/models/ods/sculta_runs.sql keeps the log lines of exactly these tools.
-    assert PROJECTED_TOOLS == {*SIX, "models_save"}
+def test_only_the_sculta_tools_models_save_and_the_geometry_tools_note_runs_for_the_warehouse():
+    # pipelines/dbt/models/ods/sculta_runs.sql keeps the log lines of the first seven;
+    # the geometry tools' run fields are in README.md ("What a geometry call logs").
+    assert PROJECTED_TOOLS == {*SIX, "models_save", *geometry.TOOL_NAMES}
 
 
 def test_lab_services_points_at_the_sculta_and_model_tools():

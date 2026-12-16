@@ -1,0 +1,19 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: geometry
+# Below the default of 0 that every service here runs at, and above the
+# agent pods (clusters/lab/agents/priorityclass.yaml). Priority is one input
+# to node-pressure eviction, not the order itself: the kubelet ranks first
+# the pods using more memory than they request, then by priority, then by
+# how far over their requests they are. A running job is far over this
+# worker's 128 MiB request, but neither it nor the agent pods is guaranteed
+# to be evicted first. A job lost to an eviction may leave lab-mcp with an
+# unknown job or a missing result rather than a failure answer; nothing
+# else is lost, because the worker keeps nothing.
+value: -50
+globalDefault: false
+# The worker must never bump another pod off a node to make room for itself.
+# With this the scheduler waits for room instead.
+preemptionPolicy: Never
+description: "The geometry worker: below every service, above the agent pods, never preempting."

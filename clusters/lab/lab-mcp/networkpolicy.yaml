@@ -251,6 +251,18 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # The geometry worker, which runs the geometry tools' mesh, CAD and
+    # Blender jobs. Harmless while it is off: no pod carries the label.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: geometry
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: geometry
+      ports:
+        - protocol: TCP
+          port: 8080
     # The public internet, and only it: every private range is cut out, so
     # a URL handed to web_read cannot be pointed at the house or the cluster.
     - to:

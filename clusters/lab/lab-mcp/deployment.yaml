@@ -34,7 +34,7 @@ spec:
           # The tag is images/lab-mcp/VERSION. A code change bumps both in
           # one commit; until the new image is built the old pod keeps
           # serving, because the rollout waits for the new one to be ready.
-          image: ghcr.io/baakhoff/lab-mcp:0.2.1
+          image: ghcr.io/baakhoff/lab-mcp:0.3.0
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -51,6 +51,17 @@ spec:
             # Scratch files are deleted this long after they were written.
             - name: KEEP_HOURS
               value: "48"
+            # The geometry worker's address (clusters/lab/geometry/). Empty
+            # turns the geometry tools off. It is set only after the worker
+            # is running, and emptied before it is stopped
+            # (docs/runbooks/geometry-worker.md). Here rather than in the
+            # Secret: it is no secret, and `env` wins over `envFrom`.
+            - name: GEOMETRY_WORKER_URL
+              value: ""
+            # "true" lets models_package_save add revisions to Manyfold;
+            # "false" keeps it off. Separate from MANYFOLD_SAVE_ENABLED.
+            - name: MANYFOLD_PACKAGE_SAVE_ENABLED
+              value: "false"
           # MCP_TOKEN, the warehouse password and one key per service, all
           # made by hand (README.md). A service whose key is missing is
           # simply not offered; only MCP_TOKEN is required to start.

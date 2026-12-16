@@ -32,3 +32,4 @@ What follows — good and bad.
 - [0008 — TrueNAS Community Edition on the NAS, not Ubuntu with ZFS by hand](0008-truenas-for-the-nas.md)
 - [0009 — Reboots wait for the backup, through an alert kured already reads](0009-reboots-wait-for-the-backup.md)
 - [0010 — Sculta runs as a stateless worker with no network, reached only through lab-mcp](0010-sculta-runs-as-a-worker-with-no-network.md)
+- [0011 — Geometry runs as a gated worker with no network, reached only through lab-mcp](0011-geometry-runs-as-a-gated-worker-with-no-network.md)

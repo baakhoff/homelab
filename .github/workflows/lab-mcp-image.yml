@@ -1,6 +1,8 @@
 # Builds images/lab-mcp and tests it before publishing it to GHCR, tagged
-# with images/lab-mcp/VERSION. Pull requests only build and test. A push
-# to main or a manual run also publishes and scans the tested image.
+# with images/lab-mcp/VERSION. Pull requests only build and test, and also
+# run when the geometry worker's manifests, lab-mcp's, the geometry runbook
+# or the decisions change, since the manifest tests read those. A push to
+# main or a manual run also publishes and scans the tested image.
 name: lab-mcp image
 
 on:
@@ -12,6 +14,12 @@ on:
   pull_request:
     paths:
       - images/lab-mcp/**
+      - clusters/lab/geometry/**
+      - clusters/lab/lab-mcp/**
+      - clusters/lab/agents/priorityclass.yaml
+      - docs/runbooks/geometry-worker.md
+      - docs/decisions/**
+      - README.md
       - .github/workflows/lab-mcp-image.yml
   workflow_dispatch:
 
@@ -21,8 +29,26 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # The manifest tests run in this image rather than on the runner, so
+      # their Python is the image's own (images/lab-mcp/Dockerfile).
+      PYTHON_IMAGE: python:3.13.18-slim-trixie
     steps:
       - uses: actions/checkout@v7
+
+      # The geometry worker's manifests and docs, read as data on the
+      # checkout: nothing from them goes into the image. Test-only packages
+      # go into this disposable container.
+      - name: Run the manifest tests
+        run: |
+          docker run --rm \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --workdir /src \
+            "$PYTHON_IMAGE" sh -ec '
+              python -m pip install --user --no-cache-dir --quiet -r images/lab-mcp/manifest-tests/requirements.txt
+              python -m pytest -q -p no:cacheprovider images/lab-mcp/manifest-tests
+            '
 
       - name: Build the image
         run: |

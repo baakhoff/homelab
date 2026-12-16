@@ -1,0 +1,132 @@
+# The geometry worker (README.md): meshes, CAD and Blender jobs in, results
+# out, nothing kept. The image is images/geometry: a small HTTP supervisor
+# that runs one job at a time in a short-lived child process.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: geometry
+  namespace: geometry
+spec:
+  # Off until the owner turns it on: zero pods, so nothing is pulled,
+  # scheduled or reserved. Turning it on is a commit that makes this 1, then
+  # one that gives lab-mcp the worker's address, in that order
+  # (docs/runbooks/geometry-worker.md). It is never set above 1. One job at
+  # a time is a promise of each supervisor about its own pod, not of the
+  # Service: a job and its result live only in the pod that ran it.
+  replicas: 0
+  # Recreate orders rollouts only: when the template changes, the old pod is
+  # gone before a new one is created, so a rollout never doubles the worker.
+  # It fences nothing else. When a pod is deleted, evicted (a kured drain,
+  # node pressure) or lost with its node, the ReplicaSet makes a replacement
+  # without waiting for the old one to finish terminating. Two pods can then
+  # exist side by side, each with its own one job and its own 6 GiB ceiling:
+  # after a delete or drain normally up to the grace period below, after a
+  # pressure eviction as the kubelet's eviction policy allows, and, on a
+  # node that stopped answering, until that node returns or the owner
+  # removes the pod (the runbook, "When a replacement is ambiguous"). A job
+  # running on the old pod is lost either way, and its id means nothing to
+  # the new one.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: geometry
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: geometry
+    spec:
+      enableServiceLinks: false
+      # It calls nothing, least of all the Kubernetes API.
+      automountServiceAccountToken: false
+      # Below every service and never preempting (priorityclass.yaml).
+      priorityClassName: geometry
+      # Stopping: SIGTERM goes to the supervisor, which is PID 1 here and
+      # should end the running job's process group and exit. A job is lost
+      # on shutdown anyway, so there is nothing to wait for. In a normal
+      # deletion the kubelet waits up to this period after SIGTERM, then
+      # kills the container, and with PID 1 gone every process in it, the
+      # job's included; a supervisor that ignores SIGTERM (PID 1 has no
+      # default handler for it) costs that whole period. It is not a wall
+      # clock bound on every stop: an eviction at a hard memory threshold
+      # gives no grace, one at a soft threshold the kubelet's own, and a
+      # node that stops answering kills nothing until it returns.
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        # The image's USER.
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: geometry
+          # Published by CI only after its tests pass. Until the tag exists a
+          # new pod waits in ErrImagePull and lab-mcp's tools stay off,
+          # because the address is given to lab-mcp only after this pod is
+          # ready.
+          image: ghcr.io/baakhoff/geometry:0.1.0
+          # Here so the entry point the Service reaches is visible; the
+          # supervisor listens on 8080.
+          command: [python, -m, geometry_worker]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            # The only writable path: jobs' files, and the caches the CAD
+            # kernel and Blender write under HOME. The root is read-only.
+            - name: TMPDIR
+              value: /tmp
+            - name: HOME
+              value: /tmp
+          ports:
+            - name: http
+              containerPort: 8080
+          # A job runs in a child process; the supervisor keeps answering
+          # /health while it runs. The timeout allows for a render holding
+          # all four cores.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Two minutes without an answer is a wedged supervisor, not a long
+          # job: jobs have their own time limits, enforced by the supervisor,
+          # which kills the child's whole process group.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            # Set low, not measured: the scheduler counts these on the node
+            # for as long as the pod exists, job or no job. Nothing more is
+            # reserved for jobs: a job borrows room under the limits while it
+            # runs, and the supervisor refuses to start one (503) when the
+            # node or this container lacks the memory its profile needs.
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            # The ceiling for supervisor and job together, per pod. A job
+            # past it is throttled (CPU), or killed by the kernel inside the
+            # container (memory) - the job alone, or the whole container,
+            # which the kubelet then restarts in place. The job is lost,
+            # nothing else is, because nothing is kept here.
+            limits:
+              cpu: "4"
+              memory: 6Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # Job inputs, outputs and the engines' scratch. On the node's disk,
+        # not in memory, where it would count against the 6 GiB; capped, and
+        # gone with the pod.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi
