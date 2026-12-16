@@ -17,12 +17,13 @@ import json
 import os
 import re
 import threading
-from http.server import ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 from PIL import Image
-from test_models import EXTERNAL, HOSTS, MESH, OLD, TYPES, Fake, Handler, display, kind, public_id, run, sha
+from test_models import (
+    EXTERNAL, HOSTS, MESH, OLD, TYPES, Fake, Handler, ManyfoldServer, display, kind, public_id, run, sha,
+)
 
 from lab_mcp import core, models, packages, sculta, services
 
@@ -147,7 +148,7 @@ class PackageHandler(Handler):
 @pytest.fixture
 def manyfold(tmp_path, monkeypatch):
     fake = PackageFake()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), PackageHandler)
+    server = ManyfoldServer(("127.0.0.1", 0), PackageHandler)
     server.fake = fake
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
