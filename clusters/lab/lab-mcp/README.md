@@ -201,9 +201,9 @@ parameters are in [`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md
 
 Two plain values in `deployment.yaml`, not in the Secret, switch them:
 
-- `GEOMETRY_WORKER_URL`: empty, and the tools are off. The owner sets it to
-  `http://geometry.geometry.svc.cluster.local` only after the worker is
-  running, and empties it before stopping the worker
+- `GEOMETRY_WORKER_URL` points to `http://geometry.geometry.svc.cluster.local`,
+  so lab-mcp offers the geometry tools. Set it only after the worker is
+  ready. Clear it to hide the tools before stopping the worker
   ([the runbook](../../../docs/runbooks/geometry-worker.md)).
 - `MANYFOLD_PACKAGE_SAVE_ENABLED`: `"false"`, and `models_package_save` is
   off. A package save needs both opt-ins: this value `"true"` and

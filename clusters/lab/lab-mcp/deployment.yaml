@@ -57,7 +57,7 @@ spec:
             # (docs/runbooks/geometry-worker.md). Here rather than in the
             # Secret: it is no secret, and `env` wins over `envFrom`.
             - name: GEOMETRY_WORKER_URL
-              value: ""
+              value: http://geometry.geometry.svc.cluster.local
             # "true" lets models_package_save add revisions to Manyfold;
             # "false" keeps it off. Separate from MANYFOLD_SAVE_ENABLED.
             - name: MANYFOLD_PACKAGE_SAVE_ENABLED

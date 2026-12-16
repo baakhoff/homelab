@@ -11,8 +11,8 @@ The image, `ghcr.io/baakhoff/geometry:0.1.0`, is built from
 (`python -m geometry_worker`, port 8080) that runs one job at a time in a
 short-lived child process. It holds no credentials and keeps nothing.
 
-The Deployment requests one worker. The tools stay hidden while lab-mcp's
-`GEOMETRY_WORKER_URL` is empty. Set the address only after the worker is
+The Deployment requests one worker. lab-mcp's `GEOMETRY_WORKER_URL` points
+to its Service. Set the address only after the worker is
 ready, and clear it before scaling down to zero. See
 [the runbook](../../../docs/runbooks/geometry-worker.md) for the order.
 Why it is built this way: [ADR 0011](../../../docs/decisions/0011-geometry-runs-as-a-gated-worker-with-no-network.md).
@@ -136,6 +136,6 @@ kubectl -n geometry logs deploy/geometry --tail=50
 ## Turning it on and off
 
 In [docs/runbooks/geometry-worker.md](../../../docs/runbooks/geometry-worker.md):
-what must exist first, the two commits that turn it on and the order they
-go in, the three that turn it off, an emergency stop, what to do when a
-replacement is ambiguous, and the checks after each step.
+what must exist first, how to start the worker, connect the tools and
+optionally enable package saves, how to reverse those steps, an emergency
+stop, what to do when a replacement is ambiguous, and the checks after each step.
