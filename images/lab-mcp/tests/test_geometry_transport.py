@@ -13,7 +13,11 @@ What this file proves about lab_mcp/geometry.py:
 - long result names that end alike are saved as distinct files, named the
   same on every fetch, never sharing a file because their bytes are equal;
 - only internal protocol v1's own error codes reach the log line; any other
-  text in an error field still reaches the caller.
+  text in an error field still reaches the caller;
+- an answer's JSON is strict (UTF-8, no repeated keys) and its structure and
+  depth are bounded before it is parsed, while every document the worker
+  writes, up to a full 256 KiB report in UTF-8 and base64 files, comes
+  through byte for byte.
 
 The pretend worker keeps its jobs in memory like the one in test_geometry.py,
 and a test can hand it a reply that writes the answer itself: none, late,
@@ -465,6 +469,197 @@ def test_an_in_memory_refusal_over_the_limit_is_still_a_refusal(tmp_path, monkey
 
     with pytest.raises(core.ToolError, match="running another job"):
         in_memory(monkeypatch, tmp_path, respond, lambda: geometry.cad_evaluate(params={}))
+
+
+# --- JSON answers: strict, and bounded before they are parsed -------------------------------
+
+
+def compact(value) -> bytes:
+    """JSON as the worker's protocol.dumps writes it."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def worker_result(job_id: str, report: bytes, files: dict[str, bytes], operation: str = "cad_export") -> bytes:
+    """A succeeded job's result document byte for byte as the worker's supervisor streams it."""
+    parts = [compact({"id": job_id, "state": "succeeded", "operation": operation})[:-1], b',"report":', report,
+             b',"files":{']
+    for index, (name, data) in enumerate(files.items()):
+        parts += [b"," if index else b"", b'"', name.encode("ascii"), b'":"', base64.b64encode(data), b'"']
+    parts.append(b"}}")
+    return b"".join(parts)
+
+
+def nested(levels: int) -> dict:
+    """A report of `levels` containers, itself included, the innermost empty."""
+    value: list = []
+    for _ in range(levels - 2):
+        value = [value]
+    return {"a": value}
+
+
+@pytest.fixture
+def parses(monkeypatch) -> list[int]:
+    """The length of every answer the client parses as JSON."""
+    seen: list[int] = []
+    real = geometry._DECODER
+
+    class Recording:
+        def decode(self, text: str):
+            seen.append(len(text))
+            return real.decode(text)
+
+    monkeypatch.setattr(geometry, "_DECODER", Recording())
+    return seen
+
+
+def send_raw(worker: Worker, raw: bytes, status: int = 200) -> None:
+    worker.replies.append(lambda h: h.send(status, raw))
+
+
+def refused_result(worker, capsys, raw: bytes, match: str) -> dict:
+    send_raw(worker, raw)
+    capsys.readouterr()
+    with pytest.raises(core.ToolError, match=match):
+        run(_logged(geometry.geometry_result)(id=JOB_ID))
+    return logged_line(capsys)[1]["run"]
+
+
+def test_a_full_size_report_of_the_densest_structure_comes_through_byte_for_byte(worker, tmp_path, parses):
+    # "[[],[],...]" is structure in every byte, the most a 256 KiB report can hold; the strings
+    # around it carry UTF-8, escapes and structural characters that are text, not structure.
+    report = {"text": "é🙂\n\"\\ ,:[]{}", "tail": "ends in a backslash\\", "d": [], "pad": ""}
+    report["d"] = [[]] * ((geometry.MAX_REPORT_BYTES - len(compact(report))) // 3)
+    report["pad"] = "," * (geometry.MAX_REPORT_BYTES - len(compact(report)))
+    report_bytes = compact(report)
+    assert len(report_bytes) == geometry.MAX_REPORT_BYTES == 256 * 1024
+    made = {f"f{index:02d}.bin": bytes(range(index % 7)) for index in range(geometry.MAX_OUTPUT_FILES)}
+    made["f31.bin"] = bytes(range(256)) * 9
+    send_raw(worker, worker_result(JOB_ID, report_bytes, made))
+    shown = result(JOB_ID)
+    assert (tmp_path / shown["report_file"]["name"]).read_bytes() == report_bytes
+    assert {entry["from"]: (tmp_path / entry["name"]).read_bytes() for entry in shown["files"]} == made
+    assert len(parses) == 1
+
+
+def test_a_report_nested_as_deep_as_the_worker_allows_comes_through(worker, tmp_path, parses):
+    report = nested(64)
+    send_raw(worker, worker_result(JOB_ID, compact(report), {"part.stl": STL}))
+    shown = result(JOB_ID)
+    assert shown["report"] == report and len(parses) == 1
+
+
+def test_a_report_nested_deeper_is_refused_before_it_is_parsed(worker, tmp_path, parses, capsys):
+    run_facts = refused_result(worker, capsys, worker_result(JOB_ID, compact(nested(65)), {"part.stl": STL}),
+                               "unexpected answer.*deeper")
+    assert run_facts["failure_kind"] == "bad_answer" and parses == [] and workspace(tmp_path) == []
+
+
+@pytest.mark.parametrize("report", [
+    b'{"d":[' + b",".join([b"0"] * 400) + b"]}",
+    b'{"d":[' + b",".join([b"[]"] * 400) + b"]}",
+    b'{"d":[' + b",".join([b"{}"] * 400) + b"]}",
+    b'{"d":[' + b",".join([b'""'] * 400) + b"]}",
+    b"{" + b",".join(b'"k%d":0' % index for index in range(400)) + b"}",
+], ids=["numbers", "lists", "objects", "strings", "keys"])
+def test_more_structure_than_a_report_holds_is_refused_before_it_is_parsed(worker, tmp_path, parses, capsys,
+                                                                            monkeypatch, report):
+    # With a 64-byte report, a valid answer holds a few hundred items at most; these hold over a thousand.
+    monkeypatch.setattr(geometry, "MAX_REPORT_BYTES", 64)
+    raw = worker_result(JOB_ID, report, {"part.stl": STL})
+    run_facts = refused_result(worker, capsys, raw, "more JSON structure than protocol v1 allows")
+    assert run_facts["failure_kind"] == "too_large" and parses == [] and workspace(tmp_path) == []
+
+
+def test_an_unterminated_string_is_refused(worker, tmp_path, capsys):
+    raw = worker_result(JOB_ID, compact({"a": 1}), {"part.stl": STL})[:-4] + b'\\"' * 64
+    run_facts = refused_result(worker, capsys, raw, "unexpected answer")
+    assert run_facts["failure_kind"] == "bad_answer" and workspace(tmp_path) == []
+
+
+def test_a_report_at_a_scaled_limit_still_comes_through_and_one_over_it_is_refused_after_parsing(
+        worker, tmp_path, parses, monkeypatch):
+    monkeypatch.setattr(geometry, "MAX_REPORT_BYTES", 64)
+    exact = {"d": "," * (64 - len(compact({"d": ""})))}
+    send_raw(worker, worker_result(JOB_ID, compact(exact), {"part.stl": STL}))
+    assert result(JOB_ID)["report"] == exact
+    over = {"d": "," * 65}
+    send_raw(worker, worker_result(JOB_ID, compact(over), {}))
+    with pytest.raises(core.ToolError, match="report is larger than"):
+        run(geometry.geometry_result(id=JOB_ID))
+    assert len(parses) == 2 and len(workspace(tmp_path)) == 1
+
+
+def test_a_submit_answer_with_too_much_structure_is_lost_not_parsed(worker, parses, monkeypatch):
+    monkeypatch.setattr(geometry, "MAX_REPORT_BYTES", 64)
+    worker.replies.append(started(lambda h, job: h.send(202, {**job, "pad": [0] * 400})))
+    with pytest.raises(core.ToolError) as caught:
+        run(geometry.cad_evaluate(params={}))
+    text = str(caught.value)
+    assert "more JSON structure" in text and LOST in text and UNKNOWN_ID in text and "geometry_status" not in text
+    assert parses == [] and len(worker.seen) == 1 and len(worker.jobs) == 1
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"id":"%s","state":"succeeded","operation":"cad_export","report":{},"files":{"a.stl":"MQ=="},'
+    b'"files":{"b.stl":"Mg=="}}' % JOB_ID.encode(),
+    b'{"id":"%s","state":"succeeded","operation":"cad_export","report":{},"files":{"a.stl":"MQ==","a.stl":"Mg=="}}'
+    % JOB_ID.encode(),
+    b'{"id":"%s","state":"succeeded","operation":"cad_export","report":{"v":1,"v":2},"files":{}}' % JOB_ID.encode(),
+    b'{"id":"%s","state":"failed","state":"succeeded","operation":"cad_export","report":{},"files":{}}'
+    % JOB_ID.encode(),
+], ids=["files-twice", "file-twice", "report-key-twice", "state-twice"])
+def test_a_result_with_a_repeated_key_is_refused_and_writes_nothing(worker, tmp_path, capsys, raw):
+    run_facts = refused_result(worker, capsys, raw, "unexpected answer.*strict JSON")
+    assert run_facts["failure_kind"] == "bad_answer" and workspace(tmp_path) == []
+
+
+def test_a_status_with_a_repeated_key_is_refused(worker):
+    send_raw(worker, b'{"id":"%s","state":"running","operation":"cad_export","state":"succeeded"}' % JOB_ID.encode())
+    with pytest.raises(core.ToolError, match="unexpected answer.*strict JSON"):
+        run(geometry.geometry_status(id=JOB_ID))
+
+
+def test_a_submit_answer_with_a_repeated_key_says_the_job_may_have_started(worker):
+    worker.replies.append(started(lambda h, job: h.send(202, compact(job)[:-1] + b',"id":"%s"}' % JOB_ID.encode())))
+    with pytest.raises(core.ToolError) as caught:
+        run(geometry.cad_evaluate(params={}))
+    text = str(caught.value)
+    assert "strict JSON" in text and LOST in text and UNKNOWN_ID in text and len(worker.jobs) == 1
+
+
+def test_a_refusal_with_a_repeated_key_is_still_a_refusal_without_its_code(worker, capsys):
+    send_raw(worker, b'{"error":"busy","error":"invalid_params"}', status=400)
+    with pytest.raises(core.ToolError) as caught:
+        run(_logged(geometry.cad_evaluate)(params={}))
+    assert str(caught.value) == "the geometry worker refused the job"
+    run_facts = logged_line(capsys)[1]["run"]
+    assert run_facts["failure_kind"] == "rejected" and "worker_error" not in run_facts
+
+
+@pytest.mark.parametrize("encode", [
+    lambda raw: raw.replace(b"caf\xc3\xa9", b"caf\xff"),  # not UTF-8
+    lambda raw: raw.replace(b"caf\xc3\xa9", b"caf\xed\xa0\x80"),  # a surrogate written as UTF-8 bytes
+    lambda raw: b"\xef\xbb\xbf" + raw,  # a byte order mark
+    lambda raw: raw.decode("utf-8").encode("utf-16"),
+    lambda raw: raw.decode("utf-8").encode("utf-16-le"),
+    lambda raw: raw.decode("utf-8").encode("utf-32"),
+], ids=["invalid-utf8", "utf8-surrogate", "bom", "utf16", "utf16le", "utf32"])
+def test_an_answer_that_is_not_utf8_is_refused_and_writes_nothing(worker, tmp_path, capsys, encode):
+    raw = worker_result(JOB_ID, compact({"name": "café"}), {"part.stl": STL})
+    run_facts = refused_result(worker, capsys, encode(raw), "unexpected answer")
+    assert run_facts["failure_kind"] == "bad_answer" and workspace(tmp_path) == []
+
+
+def test_a_report_with_an_unpaired_surrogate_escape_is_refused_and_writes_nothing(worker, tmp_path, capsys):
+    raw = worker_result(JOB_ID, b'{"name":"\\ud800"}', {"part.stl": STL})
+    run_facts = refused_result(worker, capsys, raw, "unexpected answer.*UTF-8")
+    assert run_facts["failure_kind"] == "bad_answer" and workspace(tmp_path) == []
+
+
+def test_a_status_that_is_not_utf8_is_refused(worker):
+    send_raw(worker, compact({"id": JOB_ID, "state": "running", "operation": "cad_export"}).decode().encode("utf-16"))
+    with pytest.raises(core.ToolError, match="unexpected answer"):
+        run(geometry.geometry_status(id=JOB_ID))
 
 
 # --- long result names ----------------------------------------------------------------------

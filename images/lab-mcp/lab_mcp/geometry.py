@@ -29,7 +29,9 @@ is one of the protocol's own codes.
 A submit is sent once. When its answer is lost or cannot be used, the tool
 says the job may have started without its id; it neither sends it again nor
 points at geometry_status, which needs that id. Every answer is asked for and
-read uncompressed, its size bounded on the bytes that come over the wire.
+read uncompressed, its size bounded on the bytes that come over the wire, and
+parsed as strict UTF-8 JSON only once its structure and nesting are known to
+fit what protocol v1 writes.
 """
 
 from __future__ import annotations
@@ -335,8 +337,62 @@ def _finite(text: str) -> float:
     return value
 
 
+class _Repeated(ValueError):
+    """An object with a key twice: the worker never writes one."""
+
+
+class _TooMuch(ValueError):
+    """More JSON structure than any answer of protocol v1 holds."""
+
+
+class _TooDeep(ValueError):
+    """JSON nested deeper than any answer of protocol v1."""
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise _Repeated("a key is repeated")
+        found[key] = value
+    return found
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique, parse_constant=_reject_constant, parse_float=_finite)
+# One JSON string with its escapes (an unterminated one runs to the end, so no
+# start is tried twice), or one structural character. Possessive, so linear.
+_ITEM = re.compile(rb'"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\\?\Z)|[\[\]{},:]', re.DOTALL)
+_OPEN, _CLOSE = frozenset(b"[{"), frozenset(b"]}")
+# The worker refuses a report nested deeper than this (protocol MAX_PARAMS_DEPTH,
+# the report itself at depth 1); an answer holds the report one level down.
+MAX_REPORT_DEPTH = 64
+
+
+def _shape(data: bytes | bytearray) -> None:
+    """Refuse, before anything is parsed, an answer with more strings and
+    structural characters, or deeper nesting, than protocol v1 writes. Each
+    of these items takes at least one byte of the worker's compact report or
+    is part of the answer's frame (its fields, and four per file), so a valid
+    answer always passes, whatever it holds in its strings."""
+    budget = MAX_REPORT_BYTES + 64 + 4 * MAX_OUTPUT_FILES
+    depth = 0
+    for count, item in enumerate(_ITEM.finditer(data), 1):
+        if count > budget:
+            raise _TooMuch("more JSON structure than protocol v1 allows")
+        first = data[item.start()]
+        if first in _OPEN:
+            depth += 1
+            if depth > MAX_REPORT_DEPTH + 1:
+                raise _TooDeep("nested deeper than protocol v1 allows")
+        elif first in _CLOSE:
+            depth -= 1
+
+
 def _decode(data: bytes | bytearray) -> Any:
-    return json.loads(data, parse_constant=_reject_constant, parse_float=_finite)
+    """An answer as protocol v1 writes it: strict UTF-8 JSON, no key twice,
+    finite numbers, its structure bounded before it is parsed."""
+    _shape(data)
+    return _DECODER.decode(data.decode("utf-8"))
 
 
 def _bad_answer(what: str, then: str = _SAVED) -> NoReturn:
@@ -346,6 +402,14 @@ def _bad_answer(what: str, then: str = _SAVED) -> NoReturn:
 def _json(data: bytes | bytearray, then: str = _SAVED) -> Any:
     try:
         return _decode(data)
+    except _TooMuch:
+        _fail("too_large", f"the geometry worker's answer holds more JSON structure than protocol v1 allows; {then}")
+    except _TooDeep:
+        _bad_answer("it is nested deeper than protocol v1 allows", then)
+    except UnicodeDecodeError:
+        _bad_answer("it is not UTF-8", then)
+    except _Repeated:
+        _bad_answer("it is not strict JSON: a key is repeated", then)
     except (ValueError, RecursionError):
         _bad_answer("it is not finite JSON", then)
 
@@ -519,7 +583,10 @@ def _result_parts(data: dict[str, Any]) -> tuple[dict[str, Any], bytes, list[tup
     report = data.get("report")
     if not isinstance(report, dict):
         _bad_answer("its report is not a JSON object")
-    report_json = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    try:
+        report_json = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    except UnicodeEncodeError:  # a lone surrogate escape, which the worker never writes
+        _bad_answer("its report is not UTF-8 text")
     if len(report_json) > MAX_REPORT_BYTES:
         _fail("too_large", f"the job's report is larger than {_size(MAX_REPORT_BYTES)}; nothing was saved")
     _note(report_bytes=len(report_json))
