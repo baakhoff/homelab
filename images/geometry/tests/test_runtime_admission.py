@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import subprocess
 import sys
@@ -324,6 +325,74 @@ def test_cgroup_v1_hierarchy(tmp_path):
     admission.check(settings, 1 * GIB)
     (tmp_path / "self").write_text("12:cpu,memory:/pod/../ctr\n")
     assert refused(settings, MIB) == "memory_unknown"
+
+
+V1_NO_LIMIT_MIB = 9223372036854771712 // MIB
+
+
+def v1_level(directory, limit_mib, usage_mib):
+    """One cgroup v1 memory level: memory.limit_in_bytes and memory.usage_in_bytes."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "memory.limit_in_bytes").write_text(f"{limit_mib * MIB}\n")
+    (directory / "memory.usage_in_bytes").write_text(f"{usage_mib * MIB}\n")
+    return directory
+
+
+def direct_v1_settings(tmp_path, cgroup_dir, own=None):
+    """Settings whose GEOMETRY_CGROUP_DIR is a v1 memory cgroup itself, not a mount holding memory/."""
+    meminfo, _ = rs.write_memory_fixture(tmp_path / "memory", available_mib=8000)
+    settings = config.Settings.from_env({"GEOMETRY_MEMINFO_PATH": str(meminfo), "GEOMETRY_CGROUP_DIR": str(cgroup_dir)})
+    self_cgroup = tmp_path / "self-cgroup"
+    if own is not None:
+        self_cgroup.write_text(own)
+    return dataclasses.replace(settings, self_cgroup_path=self_cgroup)
+
+
+def test_direct_v1_unlimited_leaf_under_a_capped_parent(tmp_path):
+    # The worker's own v1 directory: no limit of its own, a parent capped at
+    # 2560 MiB with 1024 in use. 1536 MiB of headroom: 1280 + 256 fits exactly.
+    parent = v1_level(tmp_path / "v1" / "memory" / "pod", 2560, 1024)
+    leaf = v1_level(parent / "ctr", V1_NO_LIMIT_MIB, 128)
+    settings = direct_v1_settings(tmp_path, leaf)
+    assert admission.cgroup_headroom(leaf, tmp_path / "missing") == 1536 * MIB
+    admission.check(settings, 1280 * MIB)
+    assert refused(settings, 1281 * MIB) == "insufficient_memory"
+
+
+def test_direct_v1_leaf_with_its_own_limit(tmp_path):
+    leaf = v1_level(tmp_path / "ctr", 2048, 512)
+    (leaf / "memory.stat").write_text(f"cache 1\ntotal_inactive_file {256 * MIB}\n")
+    settings = direct_v1_settings(tmp_path, leaf)
+    admission.check(settings, 1536 * MIB)  # 2048 - (512 - 256) = 1792 MiB: 1536 + 256 fits exactly
+    assert refused(settings, 1537 * MIB) == "insufficient_memory"
+
+
+def test_direct_v1_mount_places_the_worker_from_proc(tmp_path):
+    mount = v1_level(tmp_path / "v1" / "memory", 2560, 1024)
+    v1_level(mount / "pod", V1_NO_LIMIT_MIB, 1000)
+    v1_level(mount / "pod" / "ctr", 1024, 512)
+    settings = direct_v1_settings(tmp_path, mount, own="12:memory:/pod/ctr\n0::/\n")
+    admission.check(settings, 256 * MIB)  # the leaf is the tightest: 512 MiB
+    assert refused(settings, 257 * MIB) == "insufficient_memory"
+    (tmp_path / "self-cgroup").write_text("12:memory:/pod/../ctr\n")
+    assert refused(settings, MIB) == "memory_unknown"
+
+
+def test_direct_v1_walk_stops_at_a_directory_that_is_not_a_cgroup(tmp_path):
+    decoy = v1_level(tmp_path / "decoy", 1, 1)
+    leaf = v1_level(decoy / "plain" / "ctr", V1_NO_LIMIT_MIB, 128)
+    v1_level(leaf / "memory", 1, 1)  # a child cgroup named "memory" is not this level
+    settings = direct_v1_settings(tmp_path, leaf)
+    assert admission.cgroup_headroom(leaf, tmp_path / "missing") == math.inf
+    admission.check(settings, 5 * GIB)  # meminfo (8000 MiB) is in charge
+
+
+@pytest.mark.parametrize("broken", ["leaf", "parent"])
+def test_direct_v1_unreadable_level_fails_closed(tmp_path, broken):
+    parent = v1_level(tmp_path / "v1" / "memory" / "pod", 2560, 1024)
+    leaf = v1_level(parent / "ctr", V1_NO_LIMIT_MIB, 128)
+    ({"leaf": leaf, "parent": parent}[broken] / "memory.usage_in_bytes").write_text("lots\n")
+    assert refused(direct_v1_settings(tmp_path, leaf), MIB) == "memory_unknown"
 
 
 # --- process-group memory -------------------------------------------------------

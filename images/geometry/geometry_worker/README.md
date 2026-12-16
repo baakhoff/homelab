@@ -54,9 +54,16 @@ A job request:
   before its body is read and keeps it until its job has started or it is
   refused (an error, a dropped connection). Any other submission meanwhile,
   or while a job runs, is answered 409 `busy` at once, without waiting for
-  its body; that body is then read and dropped (up to its declared length,
-  for at most 30 s), never kept. So at most one request body is in memory.
-  Status, result, cancel and health never wait for the slot.
+  its body. So at most one request body is in memory. Status, result,
+  cancel and health never wait for the slot.
+- A body that was answered before it was read (busy, or any other early
+  error) is read and dropped before the connection closes, never kept, so
+  the answer is not lost to a connection reset: exactly its declared
+  `Content-Length` (nothing when it is 0). Without a valid length (no
+  `Content-Length`, two of them, one that is not a whole number, one over
+  48 MiB, or a `Transfer-Encoding`) at most 1 MiB is dropped. Either way the
+  reading stops at the end of the stream, after 1 s without data, or after
+  30 s in all.
 
 ### Limits
 
@@ -148,9 +155,10 @@ admission overhead (256 MiB by default):
   under the cgroup mount; the tightest binds, so a capped parent refuses a
   job even under an unlimited leaf. cgroup v2 (`memory.max`,
   `memory.current`, `memory.stat`) is read first, then v1
-  (`memory/memory.limit_in_bytes`, `memory.usage_in_bytes`, `memory.stat`).
-  Levels without a limit (`max`, the v2 root) leave the others and meminfo
-  in charge.
+  (`memory.limit_in_bytes`, `memory.usage_in_bytes`, `memory.stat`, under
+  `memory/` of the mount, or in `GEOMETRY_CGROUP_DIR` itself when it is a
+  v1 memory cgroup). Levels without a limit (`max`, the v2 root, the v1
+  "no limit" value) leave the others and meminfo in charge.
 
 Where the worker sits under the mount is read from `/proc/self/cgroup`: the
 `0::` line for v2, the line naming `memory` for v1. Inside a cgroup
@@ -158,7 +166,11 @@ namespace that is `/`, the mount itself. A position that is not a directory
 under the mount (a fixture, or a mount of the worker's own cgroup) also
 means the mount itself; a missing file (macOS) too. `GEOMETRY_CGROUP_DIR`
 may also name the worker's own cgroup directory, from which the walk goes
-up.
+up: for v2 one holding `memory.max` or `cgroup.controllers`, for v1 one
+holding `memory.limit_in_bytes` (such as
+`/sys/fs/cgroup/memory/<the worker's cgroup>`). A directory holding both its
+own `memory.limit_in_bytes` and a child named `memory` is read as that v1
+cgroup.
 
 The walk never goes past the cgroup mount point, and it stops at the first
 directory that is not a cgroup, so with fixtures it stays in the fixture.

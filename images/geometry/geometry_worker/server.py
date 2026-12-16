@@ -188,39 +188,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def _linger_if_unread(self) -> None:
-        """Read and drop what the client is still sending before closing.
+        """Read and drop an unread body before closing, never keeping it.
 
         Closing a socket with unread data resets the connection, and a reset
         can destroy the answer before the client reads it. A body answered
-        before it was read (busy, say) is drained up to its declared length
-        within the request limit, chunk by chunk, and never kept.
+        before it was read (busy, say) is dropped chunk by chunk: exactly its
+        declared length when that is valid (nothing for 0), otherwise (no
+        Content-Length, an invalid one, one over the request limit, or a
+        Transfer-Encoding) at most LINGER_BYTES. Reading also stops at the
+        end of the stream, after LINGER_SECONDS without data and after
+        LINGER_TOTAL_SECONDS in all. It goes through rfile, so what the
+        header parser has already buffered counts too.
         """
         if getattr(self, "_body_read", False):
             return
+        declared = self._declared_length()
+        remaining = LINGER_BYTES if declared is None else declared
         try:
             self.connection.shutdown(socket.SHUT_WR)
             self.connection.settimeout(LINGER_SECONDS)
-            remaining = max(LINGER_BYTES, self._declared_length())
             deadline = time.monotonic() + LINGER_TOTAL_SECONDS
             while remaining > 0 and time.monotonic() < deadline:
-                chunk = self.connection.recv(min(65536, remaining))
+                chunk = self.rfile.read1(min(65536, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
         except OSError:
             pass
 
-    def _declared_length(self) -> int:
-        """The request's Content-Length when valid and within the request limit, else 0."""
+    def _declared_length(self) -> int | None:
+        """The body length the request declares, or None when it does not declare a valid one.
+
+        Valid as _read_body takes it: no Transfer-Encoding, and one
+        Content-Length of digits within the request limit.
+        """
         headers = getattr(self, "headers", None)
-        values = headers.get_all("Content-Length") if headers is not None else None
-        if not values or len(values) != 1:
-            return 0
+        if headers is None or headers.get("Transfer-Encoding") is not None:
+            return None
+        values = headers.get_all("Content-Length") or []
+        if len(values) != 1:
+            return None
         value = values[0].strip()
         if not value.isascii() or not value.isdigit() or len(value) > 12:
-            return 0
+            return None
         length = int(value)
-        return length if length <= protocol.MAX_REQUEST_BYTES else 0
+        return length if length <= protocol.MAX_REQUEST_BYTES else None
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         """Errors raised by the HTTP parser itself, answered in JSON too."""

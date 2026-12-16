@@ -3,10 +3,13 @@
 An in-process server on a loopback port with a real supervisor (fake engines
 from a throwaway package copy) and real clients on raw sockets. The hooks
 only report how far a request has got, or hold it there; tiny bodies, no load.
+The last tests drive one handler on a socket pair: what an answered but
+unread body leaves on the stream.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import queue
 import socket
@@ -171,3 +174,101 @@ def test_every_refused_submission_releases_the_slot(worker, tmp_path):
     rs.write_memory_fixture(tmp_path / "memory")
     assert_runs(worker)
     assert_runs(worker)
+
+
+# --- the unread body of a refused submission -----------------------------------
+#
+# One handler on one end of a socket pair, its request line and headers read
+# the way the base class reads them. The client sends `sent` after the
+# headers, either in the same write (so the parser has already buffered it)
+# or once they are parsed (so it still waits in the socket), then ends its
+# side: every read ends at once, and what the drain left is what is still
+# on the stream.
+
+EXTRA = b"after-body!!"  # 12 bytes beyond the declared body: never the body's to drop
+BODY = b'{"a":1}'  # 7 bytes
+
+
+def pair_handler(ours, theirs, head: bytes):
+    """A Handler on `ours` after the client sent `head`, parsed as the base class parses it."""
+    theirs.sendall(head)
+    handler = server.Handler.__new__(server.Handler)
+    handler.connection = ours
+    handler.rfile = ours.makefile("rb", -1)
+    handler.rfile.readline(65537)  # the request line
+    handler.headers = http.client.parse_headers(handler.rfile)
+    handler._body_read = False
+    return handler
+
+
+def leftover(headers, sent, buffered, **limits):
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        ours.settimeout(WAIT)
+        head = "POST /v1/jobs HTTP/1.1\r\nHost: x\r\n" + "".join(f"{line}\r\n" for line in headers) + "\r\n"
+        handler = pair_handler(ours, theirs, head.encode() + (sent if buffered else b""))
+        if not buffered:
+            theirs.sendall(sent)
+        theirs.shutdown(socket.SHUT_WR)
+        with pytest.MonkeyPatch.context() as patch:
+            for name, value in limits.items():
+                patch.setattr(server, name, value)
+            handler._linger_if_unread()
+        ours.settimeout(WAIT)
+        left = handler.rfile.read()
+        handler.rfile.close()
+    return left
+
+
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "in-socket"])
+@pytest.mark.parametrize(
+    ("length", "sent", "left"),
+    [
+        (len(BODY), BODY + EXTRA, EXTRA),  # exactly the declared body
+        (0, EXTRA, EXTRA),  # zero: nothing is read
+        (3, BODY + EXTRA, BODY[3:] + EXTRA),  # a short declared length bounds the drain
+        (len(BODY), BODY[:3], b""),  # the client sent less: the drain ends with the stream
+    ],
+    ids=["exact", "zero", "short-length", "short-body"],
+)
+def test_a_valid_declared_length_bounds_what_is_dropped(length, sent, left, buffered):
+    assert leftover([f"Content-Length: {length}"], sent, buffered) == left
+
+
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "in-socket"])
+def test_a_valid_length_above_the_fallback_is_dropped_whole(buffered):
+    body = bytes(range(16))
+    assert leftover(["Content-Length: 16"], body + EXTRA, buffered, LINGER_BYTES=10) == EXTRA
+
+
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "in-socket"])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [],
+        ["Content-Length: 7", "Content-Length: 7"],
+        ["Content-Length: 7x"],
+        ["Content-Length: -7"],
+        [f"Content-Length: {protocol.MAX_REQUEST_BYTES + 1}"],
+        ["Transfer-Encoding: chunked", "Content-Length: 7"],
+    ],
+    ids=["none", "twice", "not-a-number", "negative", "over-the-limit", "with-transfer-encoding"],
+)
+def test_without_a_valid_length_the_fallback_bound_applies(headers, buffered):
+    sent = bytes(range(10)) + EXTRA
+    assert leftover(headers, sent, buffered, LINGER_BYTES=10) == EXTRA
+
+
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "in-socket"])
+def test_the_total_time_limit_still_bounds_the_drain(buffered):
+    assert leftover([f"Content-Length: {len(BODY)}"], BODY + EXTRA, buffered, LINGER_TOTAL_SECONDS=0) == BODY + EXTRA
+
+
+def test_a_silent_client_ends_the_drain_after_the_read_timeout():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        handler = pair_handler(ours, theirs, b"POST /v1/jobs HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\n")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(server, "LINGER_SECONDS", 0.05)
+            handler._linger_if_unread()  # returns: nothing arrives, the read times out
+        handler.rfile.close()

@@ -162,12 +162,16 @@ def cgroup_headroom(cgroup_dir: pathlib.Path, self_cgroup: pathlib.Path | None =
     """Bytes the worker's cgroup can still use (math.inf without a limit), or None when unknown.
 
     The tightest of the worker's cgroup and every ancestor visible under the
-    mount: a parent's limit binds an unlimited child. cgroup_dir is the mount
-    (or the worker's own cgroup directory); self_cgroup, read like
-    /proc/self/cgroup, places the worker below it.
+    mount: a parent's limit binds an unlimited child. cgroup_dir is the v2
+    mount or a v1 mount holding memory/, or else the worker's own cgroup
+    directory (v2, or v1 in the memory hierarchy: one holding
+    memory.limit_in_bytes); self_cgroup, read like /proc/self/cgroup, places
+    the worker below it.
     """
     if (cgroup_dir / "memory.max").exists() or (cgroup_dir / "cgroup.controllers").exists():
         mount, v2 = cgroup_dir, True
+    elif (cgroup_dir / "memory.limit_in_bytes").exists():
+        mount, v2 = cgroup_dir, False  # a v1 memory cgroup itself, not a mount holding memory/
     elif (cgroup_dir / "memory" / "memory.limit_in_bytes").exists():
         mount, v2 = cgroup_dir / "memory", False
     else:
