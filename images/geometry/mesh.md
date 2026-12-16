@@ -134,13 +134,15 @@ and 256 MiB unpacked, 10,000 instances. Nothing outside the file is read.
   distances and winding numbers, makes it interference with the whole Boolean volume, film
   included; with neither shown, the pair is `indeterminate`. An average never stands in for a
   local overlap.
-- Containment comes from the material each part has outside the other (A minus B and B minus A),
-  never from an allowance on volumes. A part is inside the other when that remainder is empty
+- For overlapping parts the worker checks the material each part has outside the other
+  (A minus B and B minus A), never an allowance on volumes. A part is inside the other when that remainder is empty
   or every point of it is shown to lie within the tolerance of the other part (the same 14
   shifts); a point of it farther than the tolerance from the other part, checked exactly, rules
-  containment out. If either side cannot be shown, `containment` is `null`. Each such check is
-  bounded (40,000,000 triangles fed to its Booleans and ray tests, and the point-in-part work
-  limit); past a bound the answer is `indeterminate` or `null`, never contact or containment.
+  containment out. Each check is bounded by 40,000,000 triangles for Booleans and ray tests
+  and by the point-in-part work limit. When surfaces meet, an inconclusive difference in
+  either direction leaves `containment` `null`. When surfaces are apart, the shell test can
+  establish containment even if a difference check hits its limit. If both differences are
+  conclusive but disagree with the shell test, the pair is `indeterminate`.
 - Volumes and containment need closed, consistently oriented meshes (manifold3d booleans);
   where a surface meets an open part the pair is `indeterminate`, never contact.
 - Collision is sampled. An interval between two clear poses is certified when the two gaps add
