@@ -25,6 +25,9 @@ never point at a pod that is not there.
 
    ```bash
    kubectl -n geometry get deploy,svc,networkpolicy
+   ```
+
+   ```bash
    kubectl get priorityclass geometry
    ```
 
@@ -60,7 +63,13 @@ After Flux applies it:
 
 ```bash
 kubectl -n geometry rollout status deploy/geometry --timeout=10m
+```
+
+```bash
 kubectl -n geometry get pod -o wide
+```
+
+```bash
 kubectl -n geometry get pod -o jsonpath='{.items[0].spec.priorityClassName} {.items[0].spec.priority}{"\n"}'
 ```
 
@@ -230,9 +239,10 @@ tool reporting that the worker does not know a job it was following.
 
 5. **The jobs.** Count every job that was running across the replacement as
    lost, whatever its last state said. A job has no effect outside its pod,
-   so running it again is safe. A package save to Manyfold that was cut off
-   is the exception: check it with `models_package_verify` before repeating
-   it.
+   so running it again is safe. Do not repeat an interrupted Manyfold save:
+   use the returned `models_package_verify` call if available, or inspect
+   Manyfold directly if the model ID is unknown. A missing result does not
+   rule out a write. See [package verification](../../images/lab-mcp/packages.md#verifying).
 
 ## Verification checklist
 
