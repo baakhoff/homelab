@@ -446,6 +446,99 @@ def _shells_inside(inner, outer, work):
     return _inside(inner.shell_points, outer.outward_tris(), work)
 
 
+# Triangles fed to the Booleans and ray tests of one overlap or containment check.
+MAX_SHAVE_WORK = 40_000_000
+
+
+def _found(points, X, Y, eps, in_y, work):
+    """Whether a point lies strictly inside X and, with in_y, strictly inside
+    Y and more than eps from either surface; without it, outside Y and more
+    than eps from Y. Distances are exact; the inside tests run in small
+    batches on the points that pass them, stopping at the first witness."""
+    if not len(points):
+        return False
+    dx, _, _ = geom.points_to_mesh(points, X.tset)
+    dy, _, _ = geom.points_to_mesh(points, Y.tset)
+    if in_y:
+        keep = (dx > 0) & (dy > 0) & (np.maximum(dx, dy) > eps)
+    else:
+        keep = (dx > 0) & (dy > eps)
+    points = points[keep]
+    for s in range(0, len(points), 16):
+        p = points[s:s + 16]
+        ok = _inside(p, X.outward_tris(), work)
+        ok[ok] = _inside(p[ok], Y.outward_tris(), work) == in_y
+        if ok.any():
+            return True
+    return False
+
+
+def _deep_overlap(A, B, eps):
+    """Whether A and B share material deeper than eps inside either part.
+
+    The Boolean intersection may be a contact film thinner than eps over a
+    large area with a small solid overlap elsewhere, so its mean thickness
+    decides nothing. True when a point inside both parts lies more than eps
+    from either surface (checked exactly); False when every point of the
+    intersection is shown to lie within eps of both surfaces; None when
+    neither can be shown.
+    """
+    shaving, inside = _Budget(MAX_SHAVE_WORK), _Budget(MAX_INSIDE_WORK)
+
+    def deep(m):
+        return _found(geom.inner_points(m, shaving.take), A, B, eps, True, inside)
+
+    try:
+        inter = geom.manifold_op(A.manifold, B.manifold, "intersect")
+        if inter is None:
+            return None
+        if not geom.has_material(inter):
+            return False
+        if deep(inter):
+            return True
+        rest = []
+        for solid in (A, B):
+            r = geom.shave(inter, solid.manifold, eps, True, shaving.take)
+            if r is None:
+                return None
+            if geom.has_material(r):
+                rest.append(r)
+        if not rest:
+            return False
+        if any(deep(r) for r in rest):
+            return True
+    except geom.TooComplex:
+        return None
+    return None
+
+
+def _within(X, Y, eps):
+    """Whether all of X's material lies in Y, up to eps.
+
+    Checks X minus Y itself, never an allowance on volumes. False when a
+    point inside X and outside Y lies more than eps from Y (checked exactly);
+    True when X minus Y is empty or each of its points is shown to lie within
+    eps of Y; None when neither can be shown.
+    """
+    shaving, inside = _Budget(MAX_SHAVE_WORK), _Budget(MAX_INSIDE_WORK)
+    try:
+        rest = geom.manifold_op(X.manifold, Y.manifold, "subtract")
+        if rest is None:
+            return None
+        for step in range(2):
+            if not geom.has_material(rest):
+                return True
+            if _found(geom.inner_points(rest, shaving.take), X, Y, eps, False, inside):
+                return False
+            if step == 0:
+                rest = geom.shave(rest, Y.manifold, eps, False, shaving.take)
+                if rest is None:
+                    return None
+    except geom.TooComplex:
+        return None
+    return None
+
+
 def _pair(A, B, closest=True):
     """State, gap and overlap of two solids (shared by clearance and assembly).
 
@@ -463,9 +556,16 @@ def _pair(A, B, closest=True):
     overlap = ivol = ibounds = None
     if boolean is not None:
         v, area, ibounds = boolean
-        # Overlap counts when its mean thickness (2 V / area) exceeds the
-        # contact tolerance; a touching face pair has zero volume.
-        overlap = bool(v > 0 and 2 * v > eps * area)
+        if v > 0 and 2 * v > eps * area:
+            # Thicker on average (2 V / area) than the contact tolerance.
+            overlap = True
+        elif v > 0 and touching:
+            # Thinner on average where the surfaces meet: a broad contact
+            # film can hide a small solid overlap, so the material must be
+            # shown to be thin everywhere.
+            overlap = _deep_overlap(A, B, eps)
+        else:
+            overlap = False
         ivol = v if overlap else 0.0
     a_in = b_in = None
     reason = None
@@ -473,7 +573,10 @@ def _pair(A, B, closest=True):
     if touching:
         if overlap is None:
             state = "indeterminate"
-            reason = "the surfaces meet and no Boolean can tell contact from overlap"
+            reason = ("the surfaces meet and no Boolean can tell contact from overlap"
+                      if boolean is None else
+                      "the surfaces meet and the overlap, thinner on average than the "
+                      "tolerance, could not be shown to be contact everywhere")
         else:
             state = "interfering" if overlap else "contact"
     else:
@@ -498,15 +601,15 @@ def _pair(A, B, closest=True):
         else:
             a_all = b_all = False
         if overlap:
-            va, vb = float(ma.volume()), float(mb.volume())
-            fit_a = abs(va - ivol) <= eps * A.topo["area_mm2"] + 1e-9 * va
-            fit_b = abs(vb - ivol) <= eps * B.topo["area_mm2"] + 1e-9 * vb
+            # Containment from the material each part has outside the other,
+            # never from an allowance on the volumes.
+            fit_a, fit_b = _within(A, B, eps), _within(B, A, eps)
             if touching:
                 a_all, b_all = fit_a, fit_b
-            elif (a_all, b_all) != (fit_a, fit_b):
+            elif None not in (fit_a, fit_b) and (a_all, b_all) != (fit_a, fit_b):
                 state = "indeterminate"
-                reason = "the shell test and the Boolean volumes disagree on containment"
-        if state != "indeterminate":
+                reason = "the shell test and the Boolean differences disagree on containment"
+        if state != "indeterminate" and None not in (a_all, b_all):
             containment = ("equal" if a_all and b_all else "a_in_b" if a_all
                            else "b_in_a" if b_all else "none")
     if state == "indeterminate":

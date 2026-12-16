@@ -61,11 +61,13 @@ and 256 MiB unpacked, 10,000 instances. Nothing outside the file is read.
   mesh only). Also reports the convex hull volume.
 - **`geometry_clearance`**: `a`, `b` (file names), `min_gap_mm` (default 0). Reports `state`
   (`separated`, `contact`, `interfering` or `indeterminate`), `gap_mm`, `closest`, the
-  intersection volume and its bounds, `containment` (`none`, `a_in_b`, `b_in_a`, `equal`), and
+  intersection volume and its bounds, `containment` (`none`, `a_in_b`, `b_in_a`, `equal`, or
+  `null` when it cannot be shown), and
   `passes`. The state combines two independent judgements: the triangles (whether the surfaces
   meet and, where they do not, whether any shell of either part lies inside the other) and
   manifold3d's Boolean intersection. When they disagree, or neither can decide (a surface meets
-  an open part), the state is `indeterminate` with an `indeterminate_reason`, and `gap_mm`,
+  an open part, or an overlap can be shown neither thin nor deep), the state is
+  `indeterminate` with an `indeterminate_reason`, and `gap_mm`,
   volume and containment are `null`. `closest` holds the two closest points when separated, and
   where the surfaces meet a point checked to lie on both surfaces, or `null` when no tested
   triangle pair gives one. `controls` repeats the gap with manifold3d's `min_gap` where it is
@@ -123,10 +125,24 @@ and 256 MiB unpacked, 10,000 instances. Nothing outside the file is read.
 - Distances (gaps, points, compare deviations) are exact triangle-to-triangle or
   point-to-triangle distances in float64. STL stores float32, so expect about 1e-6 of the
   coordinate size from the file itself.
-- Contact means the surfaces meet within about 1e-9 of the parts' size. Interference needs a
-  Boolean intersection thicker on average than that, confirmed by the triangles. Volumes and
-  containment need closed, consistently oriented meshes (manifold3d booleans); where a surface
-  meets an open part the pair is `indeterminate`, never contact.
+- Contact means the surfaces meet within about 1e-9 of the parts' size (the tolerance). Where
+  they meet, a Boolean intersection thicker on average (2 V / area) than the tolerance is
+  interference. A thinner one is contact only when every point of it is shown to lie within the
+  tolerance of both surfaces: what is left after keeping only the points that stay inside each
+  part when moved by the tolerance along 14 directions (axes and diagonals) must be empty. A
+  point inside both parts farther than the tolerance from either surface, checked with exact
+  distances and winding numbers, makes it interference with the whole Boolean volume, film
+  included; with neither shown, the pair is `indeterminate`. An average never stands in for a
+  local overlap.
+- Containment comes from the material each part has outside the other (A minus B and B minus A),
+  never from an allowance on volumes. A part is inside the other when that remainder is empty
+  or every point of it is shown to lie within the tolerance of the other part (the same 14
+  shifts); a point of it farther than the tolerance from the other part, checked exactly, rules
+  containment out. If either side cannot be shown, `containment` is `null`. Each such check is
+  bounded (40,000,000 triangles fed to its Booleans and ray tests, and the point-in-part work
+  limit); past a bound the answer is `indeterminate` or `null`, never contact or containment.
+- Volumes and containment need closed, consistently oriented meshes (manifold3d booleans);
+  where a surface meets an open part the pair is `indeterminate`, never contact.
 - Collision is sampled. An interval between two clear poses is certified when the two gaps add
   up to more than the farthest any point moves in it; otherwise it is listed as uncertain and
   `proven_first` is false. `first_contact` is a bracket, never a single invented value.

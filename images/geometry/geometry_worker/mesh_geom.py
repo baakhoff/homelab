@@ -992,3 +992,87 @@ def manifold_intersection(a, b):
     if not (math.isfinite(vol) and math.isfinite(area)) or area < 0:
         return None
     return max(vol, 0.0), area, manifold_bounds(inter)
+
+
+def manifold_op(a, b, op):
+    """a ^ b ("intersect") or a - b ("subtract") as a Manifold, or None if the
+    Boolean reports an error or a non-finite volume."""
+    import manifold3d
+
+    try:
+        r = (a ^ b) if op == "intersect" else (a - b)
+        if r.status() != manifold3d.Error.NoError or not math.isfinite(r.volume()):
+            return None
+    except (RuntimeError, ValueError):
+        return None
+    return r
+
+
+def has_material(m):
+    return not m.is_empty() and m.volume() > 0
+
+
+_DIAG = 1 / math.sqrt(3)
+# Unit offsets: the six axes, then the eight cube diagonals.
+SHAVE_OFFSETS = np.array(
+    [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+    + [[sx * _DIAG, sy * _DIAG, sz * _DIAG]
+       for sx in (1, -1) for sy in (1, -1) for sz in (1, -1)], dtype=np.float64)
+
+
+def shave(r, y, d, inside, work):
+    """What is left of r once the points provably within d of y's surface
+    are removed.
+
+    inside=True (r lies in y): a point x is kept only while x + k stays in y
+    for every offset k of length d, so each removed point has a point outside
+    y within d. inside=False (r lies outside y): x is kept only while x + k
+    stays outside y, so each removed point is within d of y. Whatever lies
+    deeper than d is always kept; the remainder may hold more. Returns the
+    remainder, or None if a Boolean fails. work(n) is charged with the
+    triangles fed to each Boolean.
+    """
+    for k in SHAVE_OFFSETS * d:
+        if not has_material(r):
+            break
+        work(r.num_tri() + y.num_tri())
+        r = manifold_op(r, y.translate((-k).tolist()), "intersect" if inside else "subtract")
+        if r is None:
+            return None
+    return r
+
+
+def inner_points(m, work, max_pieces=64, rays=4):
+    """Points inside the solid m, for exact checks elsewhere.
+
+    For each connected piece (the largest max_pieces by volume): its volume
+    centroid, and the midpoints of rays cast inward from the centres of its
+    largest faces to the next surface, which lie inside the piece even when
+    the centroid does not.
+    """
+    pieces = [p for p in m.decompose() if p.volume() > 0]
+    pieces.sort(key=lambda p: -p.volume())
+    out = []
+    for p in pieces[:max_pieces]:
+        g = p.to_mesh64()
+        f = np.asarray(g.tri_verts, dtype=np.int64).reshape(-1, 3)
+        tris = np.asarray(g.vert_properties, dtype=np.float64)[:, :3][f]
+        work(len(tris) * (rays + 1))
+        ref = tris.reshape(-1, 3).mean(0)
+        a, b, c = tris[:, 0] - ref, tris[:, 1] - ref, tris[:, 2] - ref
+        six = np.einsum("ij,ij->i", a, np.cross(b, c))
+        if six.sum() > 0:
+            out.append(ref + (six[:, None] * (a + b + c)).sum(0) / (4 * six.sum()))
+        cross = face_cross(tris)
+        size = np.linalg.norm(cross, axis=1)
+        for j in np.argsort(-size)[:rays]:
+            if not size[j] > 0:
+                continue
+            inward = np.broadcast_to(-cross[j] / size[j], (len(tris), 3))
+            start = tris[j].mean(0)
+            t = _ray_triangle(np.broadcast_to(start, (len(tris), 3)), inward, tris, 0.0)
+            t[j] = np.inf
+            hit = float(t.min())
+            if math.isfinite(hit):
+                out.append(start + inward[0] * hit / 2)
+    return np.asarray(out, dtype=np.float64).reshape(-1, 3)

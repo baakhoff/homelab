@@ -1127,6 +1127,170 @@ def test_clearance_tells_a_tiny_corner_overlap_from_corner_contact(tmp_path):
     assert touch["gap_mm"] == 0 and touch["intersection_volume_mm3"] == 0
 
 
+def obj_exact(*meshes):
+    """OBJ with full float64 coordinates, so sub-micron offsets survive."""
+    v, f = combine(*meshes)
+    lines = ["v %.17g %.17g %.17g" % tuple(p) for p in v]
+    lines += ["f %d %d %d" % tuple(int(i) + 1 for i in t) for t in f]
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def mf_mesh(m):
+    g = m.to_mesh64()
+    return (np.asarray(g.vert_properties)[:, :3].copy(),
+            np.asarray(g.tri_verts, dtype=np.int64).reshape(-1, 3))
+
+
+# Four 1000 x 1000 mm plates of each part overlap by GRAZE, below the contact
+# tolerance of these parts (about 1.4e-6 mm): broad grazing contact.
+GRAZE = 1e-6
+
+
+def plates(shift):
+    return [box((1000, 1000, 1), (0, 0, 20 * i + shift)) for i in range(4)]
+
+
+def pair_both_ways(tmp_path, a, b, a_first, label):
+    """Clearance of a and b in the given order; assembly must agree."""
+    files = [("a.obj", a), ("b.obj", b)]
+    if not a_first:
+        files.reverse()
+    c = run(tmp_path, "geometry_clearance", {}, files, label=label + "c")
+    s = run(tmp_path, "geometry_assembly", {}, files, label=label + "s")["pairs"][0]
+    for key in ("state", "gap_mm", "intersection_volume_mm3", "containment"):
+        assert s[key] == c[key], key
+    return c
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+@pytest.mark.parametrize("shift, volume", [(1 - GRAZE, 4.125), (1, 0.125)])
+def test_embedded_cube_is_not_averaged_away_by_broad_grazing_contact(tmp_path, a_first,
+                                                                     shift, volume):
+    # A 0.5 mm cube sits inside a 10 mm host. With the plates grazing, the
+    # mean thickness of the whole overlap (2 V / area) is below the tolerance;
+    # with them in exact contact, only the cube overlaps.
+    host = box((10, 10, 10), (100, 100, 80))
+    insert = box((0.5, 0.5, 0.5), (104, 104, 84))
+    c = pair_both_ways(tmp_path, obj_exact(*plates(0), host),
+                       obj_exact(*plates(shift), insert), a_first, "m")
+    assert c["surfaces_touch"] is True
+    assert c["state"] == "interfering"
+    assert c["passes"] is False and c["gap_mm"] is None
+    assert c["intersection_volume_mm3"] == pytest.approx(volume, rel=1e-6)
+    assert c["containment"] == "none"
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+def test_protrusion_from_a_grazing_contact_is_interference(tmp_path, a_first):
+    # One connected overlap: a GRAZE film over 1000 x 1000 mm with a 0.5 mm
+    # peg sunk 0.5 mm into the lower plate near a corner, away from the
+    # middle of the overlap. Its mean thickness, 1.125e-6 mm, is still below
+    # the tolerance.
+    import manifold3d
+    upper = (manifold3d.Manifold.cube([1000, 1000, 1]).translate([0, 0, 1 - GRAZE])
+             + manifold3d.Manifold.cube([0.5, 0.5, 0.5]).translate([900, 900, 0.5]))
+    c = pair_both_ways(tmp_path, obj_exact(box((1000, 1000, 1))), obj_exact(mf_mesh(upper)),
+                       a_first, "p")
+    assert c["state"] == "interfering"
+    assert c["passes"] is False and c["gap_mm"] is None
+    assert c["intersection_volume_mm3"] == pytest.approx(1.125, rel=1e-5)
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+def test_sheet_thinner_than_the_tolerance_through_a_part_is_not_contact(tmp_path, a_first):
+    # The overlap is thin, but both of its faces belong to the sheet, so it is
+    # not two surfaces meeting: it is not certified as contact.
+    sheet = box((20, 20, 1e-9), (-5, -5, 5))
+    c = pair_both_ways(tmp_path, obj_exact(box((10, 10, 10))), obj_exact(sheet), a_first, "s")
+    assert c["surfaces_touch"] is True
+    assert c["state"] in ("interfering", "indeterminate")
+    assert c["passes"] is False and c["gap_mm"] is None
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+@pytest.mark.parametrize("shift, state", [(1, "contact"), (1 - GRAZE, "contact"),
+                                          (1.5, "separated")])
+def test_plate_pairs_in_contact_grazing_or_clear_still_pass(tmp_path, a_first, shift, state):
+    c = pair_both_ways(tmp_path, obj_exact(*plates(0)), obj_exact(*plates(shift)),
+                       a_first, "c")
+    assert c["state"] == state and c["passes"] is True
+    assert c["intersection_volume_mm3"] == 0
+    assert c["gap_mm"] == pytest.approx(0.5 if state == "separated" else 0)
+
+
+@pytest.mark.parametrize("cause", ["boolean", "work"])
+def test_overlap_that_cannot_be_shown_thin_does_not_pass_as_contact(tmp_path, monkeypatch,
+                                                                     cause):
+    # The grazing overlap is real material; if it cannot be shown to lie
+    # within the tolerance of both surfaces, the pair is not judged.
+    if cause == "boolean":
+        monkeypatch.setattr(mesh.geom, "shave", lambda *a, **k: None, raising=False)
+    else:
+        monkeypatch.setattr(mesh, "MAX_SHAVE_WORK", 1, raising=False)
+    c = run(tmp_path, "geometry_clearance", {},
+            [("a.obj", obj_exact(*plates(0))), ("b.obj", obj_exact(*plates(1 - GRAZE)))])
+    assert c["state"] == "indeterminate" and c["passes"] is False
+    assert c["gap_mm"] is None and c["intersection_volume_mm3"] is None
+    assert "indeterminate_reason" in c
+
+
+def core_plus(extra_at):
+    import manifold3d
+    return mf_mesh(manifold3d.Manifold.cube([1000, 1000, 1000])
+                   + manifold3d.Manifold.cube([2, 2, 2]).translate(list(extra_at)))
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+@pytest.mark.parametrize("extra_at", [(1005, 0, 0), (1000, 0, 0)], ids=["apart", "attached"])
+def test_extra_material_beside_a_matching_core_is_not_equal(tmp_path, a_first, extra_at):
+    # 8 mm^3 of extra material is below the old global allowance (about
+    # 11 mm^3 here) but is real: the core is inside the other part, not equal.
+    c = pair_both_ways(tmp_path, obj_exact(box((1000, 1000, 1000))),
+                       obj_exact(core_plus(extra_at)), a_first, "x")
+    assert c["state"] == "interfering" and c["passes"] is False
+    assert c["intersection_volume_mm3"] == pytest.approx(1e9, rel=1e-9)
+    assert c["containment"] == ("a_in_b" if a_first else "b_in_a")
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+@pytest.mark.parametrize("shift", [0, 1e-7])
+def test_matching_parts_are_equal_within_the_tolerance(tmp_path, a_first, shift):
+    c = pair_both_ways(tmp_path, obj_exact(box((1000, 1000, 1000))),
+                       obj_exact(box((1000, 1000, 1000), (shift, 0, 0))), a_first, "e")
+    assert c["state"] == "interfering"
+    assert c["intersection_volume_mm3"] == pytest.approx(1e9, rel=1e-9)
+    assert c["containment"] == "equal"
+
+
+@pytest.mark.parametrize("cause", ["boolean", "work"])
+def test_containment_is_null_when_unmatched_material_cannot_be_judged(tmp_path, monkeypatch,
+                                                                     cause):
+    # Each part has a 1e-7 mm sliver outside the other; if the slivers
+    # cannot be shown to lie within the tolerance, equality is not claimed.
+    if cause == "boolean":
+        monkeypatch.setattr(mesh.geom, "shave", lambda *a, **k: None, raising=False)
+    else:
+        monkeypatch.setattr(mesh, "MAX_SHAVE_WORK", 1, raising=False)
+    c = run(tmp_path, "geometry_clearance", {},
+            [("a.obj", obj_exact(box((1000, 1000, 1000)))),
+             ("b.obj", obj_exact(box((1000, 1000, 1000), (1e-7, 0, 0))))])
+    assert c["state"] == "interfering" and c["passes"] is False
+    assert c["containment"] is None
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+def test_nested_core_with_a_separate_part_outside_has_no_containment(tmp_path, a_first):
+    # The surfaces are apart: the core lies inside the box, the 2 mm cube
+    # outside it. The shells and the unmatched material agree on "none".
+    c = pair_both_ways(tmp_path,
+                       obj_exact(box((1000, 1000, 1000)), box((2, 2, 2), (2000, 0, 0))),
+                       obj_exact(box((1010, 1010, 1010), (-5, -5, -5))), a_first, "n")
+    assert c["surfaces_touch"] is False
+    assert c["state"] == "interfering"
+    assert c["intersection_volume_mm3"] == pytest.approx(1e9, rel=1e-9)
+    assert c["containment"] == "none"
+
+
 def test_clearance_does_not_pass_when_the_boolean_contradicts_the_shells(tmp_path, monkeypatch):
     # The shells say the small box is inside; a Boolean claiming no overlap
     # cannot be reconciled with that, so the pair is not judged.
