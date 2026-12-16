@@ -8,8 +8,8 @@ restored.
 
 At <https://notes.lab.baakhoff.com>, and on Homepage under Home.
 
-The `brand` agent pod reads and writes documents too, through Outline's API
-with an API key (step 3).
+The brand project's scheduled jobs (`clusters/lab/brand-jobs/`) write
+documents too, through Outline's API with an API key of their own.
 
 ## How login works
 
@@ -35,7 +35,7 @@ browser's menu.
 | `postgres.yaml` | its own Postgres 18: the documents, their history, collections, users, API keys |
 | `pvc.yaml` | the images and attachments added to documents |
 | `ingress.yaml` | `notes.lab.baakhoff.com`, behind the gate |
-| `networkpolicy.yaml` | in: ingress-nginx, the brand pod and Airflow's scheduler to Outline; only Outline to Postgres |
+| `networkpolicy.yaml` | in: ingress-nginx, lab-mcp, the brand project's scheduled jobs and Airflow's scheduler to Outline; only Outline to Postgres |
 | `secret.sops.yaml` | made by you, step 1 |
 
 ## Setup, in this order
@@ -94,22 +94,22 @@ before anyone else does: that first account is the workspace's admin.
 Outline refuses a sign-in without an email. Under Administration → Users in
 Pocket ID, check that each person's email is set.
 
-**3. The brand agent's key.** In your own Outline account, Settings → API →
-New API key, named `brand agent` so it can be told apart and revoked on its
-own. Paste it into a session in the `brand` pod and ask the agent to keep it
-under its home directory.
+**3. No longer needed: the brand agent's key.** The brand agent pod read
+and wrote documents with a key named `brand agent` (Settings → API). The pod
+is retired and its door here is closed (`networkpolicy.yaml`); the weekly
+wiki import in `brand-jobs` has a key of its own. Unless you gave
+`brand agent` to something else, revoke it.
 
-Outline records which account made an edit, not which key, so the agent's
-edits show in each document's history as yours. Restore works the same; ask
-the agent to note its own changes if you want to tell them apart. The key
-reaches everything your account does. To keep the agent to some
-collections, or to see its edits under its own name, it needs an account of
-its own instead, and Outline makes accounts only at sign-in: a Pocket ID
-user for it (e.g. `brand-agent`, in the client's allowed group), a one-time
-login link from Pocket ID opened in a private window, a sign-in to Outline
-there, and the API key made in that window.
+Outline records which account made an edit, not which key, so edits through
+a key show in each document's history as the account's. A key reaches
+everything its account does. To keep a caller to some collections, or to
+see its edits under its own name, it needs an account of its own, and
+Outline makes accounts only at sign-in: a Pocket ID user for it, in the
+client's allowed group, a one-time login link from Pocket ID opened in a
+private window, a sign-in to Outline there, and the API key made in that
+window.
 
-The agent calls:
+A caller with a key calls:
 
 ```
 POST http://outline.notes.svc.cluster.local/api/<method>
@@ -121,8 +121,7 @@ with methods such as `documents.list`, `documents.info`, `documents.search`,
 `documents.create` and `documents.update` - Outline's API reference is at
 <https://www.getoutline.com/developers>.
 
-`clusters/lab/agents/networkpolicy-brand.yaml` is what lets that pod, and no
-other agent, reach Outline.
+No agent pod reaches Outline: `networkpolicy.yaml` admits none.
 
 **4. Feed the data warehouse.** Airflow's `ingest_outline` DAG copies every
 published document, text included, and the collections into ClickHouse's
@@ -158,10 +157,11 @@ is affected.
   pick the version, Restore.
 - **Drafts are private** until published, and `documents.list` does not
   return them, so they reach neither the warehouse nor another account.
-- **Only `brand` among the agent pods.** Another pod gets access with a key
-  and a door in `networkpolicy.yaml` plus an egress rule on its side, like
-  brand's. An agent outside the cluster comes in through the tools server
-  (`clusters/lab/lab-mcp/`), which has such a door and its own key.
+- **No agent pod.** The one that had access, `brand`, is retired. Another
+  pod gets access with a key and a door in `networkpolicy.yaml` plus an
+  egress rule on its side. An agent outside the cluster comes in through the
+  tools server (`clusters/lab/lab-mcp/`), which has such a door and its own
+  key.
 - **No email.** No SMTP is configured, so there are no notification mails
   and no email sign-in; Pocket ID is the only way in.
 - **Sizes.** Postgres and the attachments volume are 5Gi each, expandable in

@@ -11,11 +11,10 @@
 # telegram.py), whose key uploads Telegram's photos into the album Telegram
 # (pipelines/telegram.md).
 #
-# And the brand agent and its scheduled jobs, with the owner's own
-# key (README, step 9) - reading and downloading every photo, for posts that
-# carry an image and for links in its notes. The owner chose this knowing
-# brand reads text from outside the house and has the open internet; no
-# other agent and no n8n gets in.
+# And the brand project's scheduled jobs in brand-jobs, with the owner's
+# own key (README, step 9) - reading and downloading every photo, for posts
+# that carry an image. The owner chose this knowing those jobs have the open
+# internet; no agent pod and no n8n gets in.
 #
 # Egress is open but for the NAS (networkpolicy-no-nas.yaml): the server
 # goes out to Pocket ID for the login, and machine learning to Hugging Face
@@ -65,12 +64,6 @@ spec:
         - protocol: TCP
           port: 2283
     - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agents
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: brand
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: brand-jobs

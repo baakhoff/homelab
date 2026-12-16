@@ -17,12 +17,12 @@ Two doors, deliberately different:
   OIDC phase replaces it).
 - **The Service, from inside only.**
   `http://vikunja.vikunja.svc.cluster.local` (port 80 -> 3456), reachable
-  from the `brand` agent pod, Airflow's scheduler, n8n and the tools server
-  (`clusters/lab/lab-mcp/`), and nowhere else:
-  `networkpolicy.yaml` here admits them. `brand` also needs its egress door
-  out of the agents namespace, `clusters/lab/agents/networkpolicy-brand.yaml`;
-  another agent needs a rule in both. n8n has no egress policy, so the rule
-  here is all it needs. No gate on this path
+  from the brand project's scheduled jobs (`clusters/lab/brand-jobs/`),
+  Airflow's scheduler, n8n and the tools server (`clusters/lab/lab-mcp/`),
+  and nowhere else: `networkpolicy.yaml` here admits them, and each but n8n
+  has its egress door in its own namespace's policy. n8n has no egress
+  policy, so the rule here is all it needs. No agent pod gets in. No gate on
+  this path
   by construction - callers skip the proxy by talking to the Service
   directly. API tokens are the authentication here, per seat.
 

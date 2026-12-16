@@ -1,35 +1,36 @@
 # brand-jobs
 
-Scheduled work for the brand agent: Kubernetes CronJobs that the `brand` pod
-(`clusters/lab/agents/brand.yaml`) creates, runs and deletes itself, through
-the Kubernetes API, in this namespace and nowhere else.
+Scheduled work for the brand project: Kubernetes CronJobs that the `brand`
+agent pod created, ran and deleted itself, through the Kubernetes API, in this
+namespace and nowhere else. That pod is retired, with its ServiceAccount, Role
+and RoleBinding; the CronJobs it left were never in this repository, so Flux
+does not prune them, and they keep running on their own schedules.
 
 ## The exception to GitOps
 
 Everything else in the lab is in this repository and Flux applies it. The
-CronJobs here are not: brand creates them live, so the namespace's *contents*
+CronJobs here are not: brand created them live, so the namespace's *contents*
 exist only in the cluster. Flux owns the frame around them - the namespace,
-the permissions, the quota and the network policy, all in this directory -
-and never touches what brand puts inside, because those objects are not in
-its inventory and pruning only removes what Flux itself applied.
+the jobs' account, the quota and the network policy, all in this directory -
+and never touches what is inside, because those objects are not in its
+inventory and pruning only removes what Flux itself applied.
 
-The cost is that a rebuilt cluster comes back with an empty namespace. brand
-should keep the manifests of anything worth keeping in its own repositories
-and `kubectl apply` them from there, so a lost CronJob is one command away.
+The cost is that a rebuilt cluster comes back with an empty namespace. The
+manifests of anything worth keeping belong in the brand project's own
+repositories, to `kubectl apply` from there, so a lost CronJob is one command
+away.
 
-## What brand can do here
+## Who can change them
 
-`rbac.yaml` is the whole list. CronJobs and Jobs: everything, including
-running one now with `kubectl create job --from=cronjob/<name> <run-name>`.
-Pods, logs and events: read, and delete a stuck pod. ConfigMaps and Secrets:
-everything - a job's script and its credentials live here and never in the
-repository.
+No agent. The brand pod could manage CronJobs, Jobs, ConfigMaps and Secrets
+here until it was retired; now a change to a job, running one now
+(`kubectl create job --from=cronjob/<name> <run-name>`) or deleting one is
+the owner's, with their own cluster access. A job's script and its
+credentials stay here and never enter the repository.
 
-It cannot create ServiceAccounts, Roles or bindings, so every job runs as
-this namespace's `default` account, which has no rights and mounts no token
-unless a job's pod spec asks for one - and then it is a token for nothing.
-It cannot act in any other namespace, and no job can reach the Kubernetes
-API at all.
+Every job runs as this namespace's `default` account (`rbac.yaml`), which has
+no rights and mounts no token unless a job's pod spec asks for one - and then
+it is a token for nothing. No job can reach the Kubernetes API at all.
 
 ## What a job may reach
 
@@ -38,8 +39,8 @@ Immich's API (`networkpolicy.yaml`, with matching rules in those three
 services' own policies) - so a scheduled post fetches its photo when it
 fires, with the key in the Secret `immich` here (`IMMICH_API_KEY`, the same
 key as brand's, made by the owner: `clusters/lab/immich/README.md`, step
-9). Not the house LAN, the tailnet or any other lab service. Nothing can
-reach a job.
+9; the jobs still use it, so it is not revoked with the brand pod). Not the
+house LAN, the tailnet or any other lab service. Nothing can reach a job.
 
 ## Writing a CronJob that is admitted
 
@@ -72,7 +73,8 @@ other. Deleting the failed Job clears it.
 
 ```bash
 kubectl -n brand-jobs get cronjobs,jobs,pods
-kubectl auth can-i --list --as=system:serviceaccount:agents:brand -n brand-jobs
+kubectl -n brand-jobs get roles,rolebindings
 ```
 
-From inside the brand pod, `kubectl` already points at this namespace.
+The first lists the jobs and their last runs. The second should list
+nothing: the one Role and binding this directory had went with the brand pod.

@@ -1,11 +1,10 @@
-# Three ways in to Outline, each with its own reason:
+# The ways in to Outline, each with its own reason:
 #
 # - ingress-nginx, for browsers, through the gate in ingress.yaml.
-# - The brand agent pod, which reads and writes documents through Outline's
-#   API with an API key (README, step 3). The matching egress rule is in
-#   clusters/lab/agents/networkpolicy-brand.yaml. Its scheduled jobs in
-#   brand-jobs (the weekly wiki import) come in the same way, with their own
-#   key; egress in clusters/lab/brand-jobs/networkpolicy.yaml.
+# - lab-mcp, the tools server, with its own key.
+# - The brand project's scheduled jobs in brand-jobs (the weekly wiki
+#   import), which read and write documents through Outline's API with their
+#   own key; egress in clusters/lab/brand-jobs/networkpolicy.yaml.
 # - Airflow's scheduler, for the ingest_outline DAG, which copies documents
 #   into the warehouse (pipelines/dags/ingest.py; the egress rule is in
 #   clusters/lab/airflow/networkpolicy.yaml).
@@ -44,16 +43,6 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: ingress-nginx
-      ports:
-        - protocol: TCP
-          port: 3000
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agents
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: brand
       ports:
         - protocol: TCP
           port: 3000

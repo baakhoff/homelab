@@ -128,14 +128,14 @@ data:
       GRANT CREATE TEMPORARY TABLE ON *.* TO dbt;
     "
 
-    # The brand agent's user (clusters/lab/agents/brand.yaml): reads the
-    # modelled layers - ods, ads and dm - so it can help manage what they
-    # describe, and nothing else: not raw, no writes, no DDL. More is one
+    # The brand user, for the brand project's scheduled jobs
+    # (clusters/lab/brand-jobs/): reads the modelled layers - ods, ads and
+    # dm - and nothing else: not raw, no writes, no DDL. More is one
     # GRANT line here; a grant taken away needs a REVOKE run by hand
     # as well, since this only ever adds. The profile keeps one bad query
     # from hurting the server; CONST, so a query cannot raise the limits.
     # Rotating the password: the clickhouse-brand Secret, the next run of
-    # this job, and the file on brand's pod (README).
+    # this job, and the jobs' copy in brand-jobs (README).
     ch --query "
       CREATE SETTINGS PROFILE IF NOT EXISTS brand;
       ALTER SETTINGS PROFILE brand SETTINGS

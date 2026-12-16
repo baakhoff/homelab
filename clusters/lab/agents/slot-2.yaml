@@ -1,9 +1,10 @@
 # Anonymous slot 2.
 #
-# The annotated template is homelab.yaml in this directory: every field here is
-# explained there and nothing structural varies. What varies per file is the
-# name - PVC, Deployment, two label blocks, PROJECT, claimName - and whether
-# there is a REPO_URL.
+# Every field here is explained in the annotated template, homelab.yaml, which
+# was retired with its pod: `git show 0958c79:clusters/lab/agents/homelab.yaml`.
+# Nothing structural varies. What varies per file is the name - PVC,
+# Deployment, two label blocks, PROJECT, claimName - and whether there is a
+# REPO_URL.
 #
 # A general slot: no REPO_URL, so it starts with an empty ~/work and you clone
 # whatever you want from inside a session. It gives up --spawn worktree, which

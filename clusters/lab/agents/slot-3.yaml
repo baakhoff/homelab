@@ -1,9 +1,10 @@
 # Anonymous slot 3.
 #
-# The annotated template is homelab.yaml in this directory: every field here is
-# explained there and nothing structural varies. What varies per file is the
-# name - PVC, Deployment, two label blocks, PROJECT, claimName - and whether
-# there is a REPO_URL.
+# Every field here is explained in the annotated template, homelab.yaml, which
+# was retired with its pod: `git show 0958c79:clusters/lab/agents/homelab.yaml`.
+# Nothing structural varies. What varies per file is the name - PVC,
+# Deployment, two label blocks, PROJECT, claimName - and whether there is a
+# REPO_URL.
 #
 # A general slot: no REPO_URL, so it starts with an empty ~/work and you clone
 # whatever you want from inside a session. It gives up --spawn worktree, which
@@ -159,7 +160,7 @@ spec:
               cpu: 250m
               memory: 512Mi
             limits:
-              # 6Gi, as slot-2 and slot-4, and the quota knows - see
+              # 6Gi, as slot-2, and the quota knows - see
               # resourcequota.yaml. At 3Gi this container was OOM-killed on
               # 2026-11-04, taking the server and every open session in the
               # slot with it.

@@ -137,14 +137,8 @@ spec:
                     termix/termix-data
                     forgejo/forgejo-data
                     data/data-clickhouse-0
-                    agents/homelab
-                    agents/brand
-                    agents/epicurus
-                    agents/scratch
-                    agents/slot-1
                     agents/slot-2
                     agents/slot-3
-                    agents/slot-4
                 # More targets, from another Flux source (clusters/lab/private/):
                 # the ConfigMap backup-extra, if it exists, backed up after the
                 # ones above. Its namespaces need a RoleBinding and a

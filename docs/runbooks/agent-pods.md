@@ -15,7 +15,8 @@ serves many concurrent sessions, each in its own git worktree of the project.
 count (0 = parked), and the scheduler places it on whichever node has room. So
 they are bounded together by the cluster, not by one node, and a node reboot
 takes down a share of them rather than all. A spread preference
-(`topologySpreadConstraints`, explained in `homelab.yaml`) keeps them from
+(`topologySpreadConstraints`, explained in the annotated template, see
+[Add a project or a slot](#add-a-project-or-a-slot)) keeps them from
 gathering on one node: their requests are small beside what they use, and on
 2026-10-30 seven of the eight sat on node04 at 88% of its memory. It applies
 when a pod is placed, so `kubectl -n agents get pods -o wide` after a node
@@ -32,6 +33,11 @@ the full trade.
 
 Manifests: `clusters/lab/agents/`. Image:
 `images/claude-agent/`.
+
+**Two pods run now: the general slots `slot-2` and `slot-3`.** The other six
+agent homes - `homelab`, `brand`, `epicurus`, `scratch`, `slot-1` and the
+parked `slot-4` - were retired, and their work moved off the cluster. What
+that removed and how to check it is in [Retire a pod](#retire-a-pod).
 
 **A pod's home directory is an RBD image, not a directory on a node.** The
 volumes take `ceph-block`, replicated across all three nodes and mapped by
@@ -50,17 +56,21 @@ writers on one filesystem.
 
 ## Add a project or a slot
 
-1. Copy the cluster's own `agents/homelab.yaml` and change the name — it appears
-   in four places (PVC, Deployment, and two label blocks) plus `PROJECT` — and
-   the resources. For a named project set `REPO_URL`; for a general slot delete
-   that env entry. A private repo cloned at startup needs a `GH_TOKEN` env from
+1. Copy `agents/slot-2.yaml` (`slot-3.yaml` for a pod with a sidecar) and
+   change the name — it appears in four places (PVC, Deployment, and two label
+   blocks) plus `PROJECT` and `claimName` — and the resources. Every field is
+   explained in the annotated template, `homelab.yaml`, retired with its pod:
+   `git show 0958c79:clusters/lab/agents/homelab.yaml`. For a named project add
+   `REPO_URL` as that file does; a general slot has none. A private repo
+   cloned at startup needs a `GH_TOKEN` env from
    a SOPS-encrypted Secret, a fine-grained token scoped to that repo; a slot
    does not, because `gh auth login` inside the pod covers every repo the
    account can see. If that clone fails the pod still comes up and says why in
    its log — it has to, because the fix is `kubectl exec` into a running
    container. Authenticate, restart the pod, and the clone is retried.
-2. Check the namespace quota first. `agents/resourcequota.yaml` sets `pods`, and
-   a pod over that number is rejected **at admission** — a Deployment that never
+2. Raise the namespace quota in the same change. `agents/resourcequota.yaml`
+   has room for exactly `slot-2`, `slot-3` and the nightly backup's restic pod,
+   and a pod over it is rejected **at admission** — a Deployment that never
    scales up plus a quota event, which reads like a scheduling problem and is
    not one.
 3. Open a PR, merge. Flux creates the volume and the pod. The pod clones the
@@ -74,7 +84,7 @@ confirmation all need a person. All of it lands on the volume, so it survives
 restarts and parking.
 
 ```bash
-kubectl -n agents exec -it deploy/homelab -- bash
+kubectl -n agents exec -it deploy/slot-2 -- bash
 ```
 
 Inside the pod, in order:
@@ -89,7 +99,7 @@ long-lived token from `claude setup-token` can only make model requests and
 cannot open Remote Control sessions.
 
 ```
-cd ~/work/homelab && claude
+cd ~/work/slot-2 && claude
 ```
 
 Accept the workspace trust dialog, then `/exit`.
@@ -127,10 +137,10 @@ Within a minute the entrypoint starts the server. Its log shows the session
 URL:
 
 ```bash
-kubectl -n agents logs deploy/homelab -f
+kubectl -n agents logs deploy/slot-2 -f
 ```
 
-What a healthy server prints: a `Connected · homelab` line, the capacity
+What a healthy server prints: a `Connected · slot-2` line, the capacity
 (`1/32` with one session), a note that new sessions get an isolated worktree,
 and a claude.ai/code link.
 
@@ -227,7 +237,7 @@ by a person — not in this repository, which is public.
 ## Park and wake
 
 ```bash
-kubectl -n agents scale deploy/homelab --replicas=0
+kubectl -n agents scale deploy/slot-2 --replicas=0
 ```
 
 and back to `1`, or use the scale control in Headlamp. An idle server costs
@@ -240,6 +250,45 @@ should stay down, change `replicas` in its file and merge. Suspending the
 Kustomization also works and is worse: it stops applying the whole cluster, and
 it does so silently.
 
+## Retire a pod
+
+Deleting a pod's manifest is final. Flux prunes the Deployment and the claim,
+and `ceph-block` deletes the volume behind a deleted claim
+(`reclaimPolicy: Delete`): the login, the checkouts, every session's
+transcript and unpushed work go with it. The backup's snapshots of it are
+then the only copy.
+
+Before the merge:
+
+1. Push or copy out anything that matters from the pod.
+2. Check that the backup has a recent snapshot of the volume: the listing in
+   [Verification](../../clusters/lab/backup/README.md#verification) should
+   show `/data/agents/<name>` from the last night.
+3. Take the name out of `BACKUP_TARGETS` in
+   `clusters/lab/backup/cronjob-backup.yaml` and lower
+   `agents/resourcequota.yaml` in the same change; a name left in the list
+   fails that night's backup.
+
+After it, from the workstation:
+
+```bash
+kubectl -n agents get deploy,pvc
+kubectl get pv | grep 'agents/'
+kubectl -n agents describe resourcequota agents
+```
+
+expects only the pods that are left, no volume of the retired one, and the
+quota's `Used` within its `Hard`.
+
+What a restore can and cannot do. Snapshots of a volume dropped from the
+backup stay in the repository (the weekly prune keeps a dropped volume's
+newest snapshots, and is suspended for now). Restoring one is the procedure
+in [Restoring](../../clusters/lab/backup/README.md#restoring) into a fresh
+claim in `agents`. It has been rehearsed on Grafana's volume, never on an
+agent's, so treat it as untested here. Its pod must declare requests and
+limits within the quota, and it takes the backup's room: run it outside the
+nightly backup.
+
 ## Restart a pod
 
 The image tag is the Claude Code version and is mutable, so a change to the
@@ -250,7 +299,7 @@ running keeps the image it started with, so the pod has to be replaced.
 Replace it by deleting the pod, not with `rollout restart`:
 
 ```bash
-kubectl -n agents delete pod -l app.kubernetes.io/name=brand
+kubectl -n agents delete pod -l app.kubernetes.io/name=slot-2
 ```
 
 **`kubectl rollout restart` costs two restarts here, not one.** It works by
@@ -269,7 +318,7 @@ new one is scheduled, and the scheduler is free to place it on a different node
 — where the attach blocks on `FailedAttachVolume`, *"already exclusively
 attached to one node, waiting on detach"*, until the old node's
 `VolumeAttachment` clears. That is correct behaviour and it resolves itself in
-tens of seconds. Restarting all eight pods at once means eight of those at once,
+tens of seconds. Restarting both pods at once means two of those at once,
 and the namespace is briefly unavailable.
 
 What survives a restart is what is on the volume, which is all of `/home/node`:
@@ -310,8 +359,8 @@ The server log says which state the pod is in, and the states need different
 fixes, so read it before restarting anything:
 
 ```bash
-kubectl -n agents logs deploy/slot-4 --tail=20
-kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'last state\|restart count'
+kubectl -n agents logs deploy/slot-2 --tail=20
+kubectl -n agents describe pod -l app.kubernetes.io/name=slot-2 | grep -iA3 'last state\|restart count'
 ```
 
 - **`not logged in: run this ...` every minute.** The pod's Claude login has
@@ -339,7 +388,7 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
   that outgrows the limit takes down the server and every open session, and a
   session comes back only when the server resumes it, with its in-flight work
   lost. Raise the limit in the slot's file and account for it in
-  `resourcequota.yaml`; `slot-4.yaml` is the worked example.
+  `resourcequota.yaml`; `slot-2.yaml` is the worked example.
 - **`Connected · <name>`, no kills.** The session is alive and busy or waiting.
   `kubectl exec` in and run `ps -eo pid,etime,args --sort=-rss` — a `sleep`
   under a `bash -c` is the session pacing itself, a command running for a long
@@ -355,13 +404,13 @@ pod](#restart-a-pod). It kills every open session in the slot.
 Verify the network boundary instead of trusting it. From the pod, the internet:
 
 ```bash
-kubectl -n agents exec deploy/homelab -- curl -sS -m 5 -o /dev/null -w '%{http_code}\n' https://api.github.com/
+kubectl -n agents exec deploy/slot-2 -- curl -sS -m 5 -o /dev/null -w '%{http_code}\n' https://api.github.com/
 ```
 
 expects `200`. And the Kubernetes API:
 
 ```bash
-kubectl -n agents exec deploy/homelab -- curl -sS -m 5 https://kubernetes.default.svc/; echo "exit $?"
+kubectl -n agents exec deploy/slot-2 -- curl -sS -m 5 https://kubernetes.default.svc/; echo "exit $?"
 ```
 
 expects the connection to fail before any TLS handshake: either refused at
@@ -370,17 +419,8 @@ controller: k3s's rejects denied packets, so it is exit 7 here. A certificate
 error, exit code 60, means the API server answered, so the policy is not
 being enforced.
 
-Run it against any pod except `brand`. The brand pod is meant to reach the
-API, and its check is the opposite: it can act in its own namespace and
-nowhere else.
-
-```bash
-kubectl -n agents exec deploy/brand -- kubectl auth can-i create cronjobs
-kubectl -n agents exec deploy/brand -- kubectl auth can-i list pods -n agents
-```
-
-expects `yes`, then `no`. A `yes` to the second means the Role in
-`clusters/lab/brand-jobs/rbac.yaml` has grown past its namespace.
+Run it against either pod: no agent pod is meant to reach the API. The one
+that was, `brand`, is retired, with its ServiceAccount and rights.
 
 ## When the login expires
 
@@ -393,7 +433,7 @@ reports its date to Prometheus (`images/claude-agent/login-metrics`), and
 this lists them all:
 
 ```bash
-for p in brand epicurus homelab scratch slot-1 slot-2 slot-3; do printf '%-10s ' $p; kubectl -n agents exec deploy/$p -c claude -- jq -r '.claudeAiOauth.refreshTokenExpiresAt / 1000 | todate' /home/node/.claude/.credentials.json; done
+for p in slot-2 slot-3; do printf '%-10s ' $p; kubectl -n agents exec deploy/$p -c claude -- jq -r '.claudeAiOauth.refreshTokenExpiresAt / 1000 | todate' /home/node/.claude/.credentials.json; done
 ```
 
 Renew with the login alone; the marker file stays and nothing else from the
@@ -401,7 +441,7 @@ bootstrap is repeated. Doing every pod that is close in one sitting keeps
 them running out together the next month:
 
 ```bash
-kubectl -n agents exec -it deploy/homelab -c claude -- claude auth login
+kubectl -n agents exec -it deploy/slot-2 -c claude -- claude auth login
 ```
 
 Once a login has ended, the pod stays up and waits: its log says
@@ -427,12 +467,13 @@ the NetworkPolicy keeps it off the LAN and the tailnet, anything on the public
 internet is still reachable from inside. A key's blast radius is whatever it
 unlocks.
 
-## The pod that edits this repo runs in this cluster
+## An agent pod cannot help recover its own cluster
 
-The `homelab` pod is a Claude Code server working on the repository that defines
-the cluster it runs in. That is circular, and it fails in the one case where it
-would be most useful: if the cluster is down, so is the agent that could help
-reason about why.
+The `homelab` pod, now retired, was a Claude Code server working on the
+repository that defines the cluster it ran in. That is circular, and it fails
+in the one case where it would be most useful: if the cluster is down, so is
+the agent that could help reason about why. The same holds for any agent pod
+given this repository again.
 
 [ADR 0006](../decisions/0006-claude-code-remote-control-pods.md) argued for
 moving agents *off* the workstation and did not consider this, so it is recorded
@@ -458,12 +499,9 @@ the problem in miniature.
   its working directory to branch from. Two concurrent sessions in one slot
   share a directory and can edit the same files. Giving the slot a `REPO_URL`
   restores the isolation.
-- No cluster access, no LAN, no tailnet from inside, by policy. One
-  exception: the `brand` pod reaches the Firefly API broker, Vikunja's API,
-  ClickHouse, Outline, Immich, Karakeep and Manyfold
-  (`clusters/lab/agents/networkpolicy-brand.yaml`), and the Kubernetes
-  API, where it manages its own CronJobs in the `brand-jobs` namespace and
-  nothing else (`clusters/lab/brand-jobs/README.md`).
+- No cluster access, no LAN, no tailnet from inside, by policy, and no lab
+  service but SearXNG. The one exception, the `brand` pod, is retired; the
+  CronJobs it made run on in `brand-jobs` (`clusters/lab/brand-jobs/README.md`).
 - Deleting a project's manifest prunes its volume: the checkout, the login and
   any uncommitted work go with it. Commit or push first.
 - The volumes are in the nightly backup

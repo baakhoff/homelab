@@ -163,7 +163,7 @@ whose loss would hurt most are written first:
 | 26 | `termix/termix-data` | the servers saved in Termix and their passwords and SSH keys, encrypted with the key in its Secret |
 | 27 | `forgejo/forgejo-data` | the git server: the repositories that live only there, users and issues; the GitHub mirrors could be pulled again |
 | 28 | `data/data-clickhouse-0` | the warehouse's history |
-| 29-36 | the eight `agents/*` volumes | session transcripts and unpushed work |
+| 29-30 | `agents/slot-2`, `agents/slot-3` | session transcripts and unpushed work |
 
 Firefly is second because the household's books are the next thing that
 cannot be rebuilt, and because an agent can now delete through the Firefly
@@ -183,6 +183,15 @@ the driver runs restic there as uid 1000 under that profile
 (`RESTIC_NONROOT_NAMESPACES`) - enough to read every file, since the agents
 write everything as that uid. The agents quota keeps one pod's room for it.
 `forgejo` is the same: `restricted`, and every file is uid 1000's.
+
+Six agent homes left the list when their pods were retired: `homelab`,
+`brand`, `epicurus`, `scratch`, `slot-1` and `slot-4`. Their claims went with
+their manifests, and `ceph-block` deletes the volume behind a deleted claim
+(`reclaimPolicy: Delete`), so their last snapshots here, under
+`/data/agents/<name>`, are the only copy. They stay, like those of any dropped
+volume ([Known limitations](#known-limitations)). Getting one back is
+[Restoring](#restoring) into a fresh claim; that has been rehearsed on
+Grafana's volume, never on an agent's.
 
 The `data` namespace allows no internet by default, so the restic pod gets
 its way to the bucket from a policy of its own there

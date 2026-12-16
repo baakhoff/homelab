@@ -107,21 +107,9 @@ spec:
       ports:
         - protocol: TCP
           port: 8123
-    # The brand agent, as ClickHouse's read-only `brand` user
-    # (clickhouse-schema.yaml). HTTP only, not the native port; the other
-    # half is clusters/lab/agents/networkpolicy-brand.yaml.
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agents
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: brand
-      ports:
-        - protocol: TCP
-          port: 8123
-    # Jobs the brand agent schedules in brand-jobs (the weekly wiki import),
-    # with the same read-only `brand` user. HTTP only; the other half is
+    # The brand project's scheduled jobs in brand-jobs (the weekly wiki
+    # import), as ClickHouse's read-only `brand` user (clickhouse-schema.yaml).
+    # HTTP only, not the native port; the other half is
     # clusters/lab/brand-jobs/networkpolicy.yaml.
     - from:
         - namespaceSelector:

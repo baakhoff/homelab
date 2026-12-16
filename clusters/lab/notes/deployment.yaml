@@ -44,8 +44,8 @@ spec:
             - name: PORT
               value: "3000"
             # TLS ends at ingress-nginx. Outline's own redirect to https would
-            # also bounce the in-cluster API calls (brand, Airflow), which
-            # come in over plain http - networkpolicy.yaml.
+            # also bounce the in-cluster API calls (lab-mcp, brand-jobs,
+            # Airflow), which come in over plain http - networkpolicy.yaml.
             - name: FORCE_HTTPS
               value: "false"
             # One web process: a household wiki, and each process is about
