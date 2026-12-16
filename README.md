@@ -70,7 +70,7 @@ accounts, the only login its TV apps know.
 | [Immich](https://immich.app) | The family's photos and videos: phones back up to it, with faces, places and search in any language, and the library on the NAS. |
 | [Manyfold](https://manyfold.app) | The 3D models in one library on the NAS, by creator, collection and tag, each in a 3D viewer, and sent on to the slicer. |
 | [Sculta](https://github.com/wrong-nebula/sculta) | 3D parts from a few lines of text, as measurements, pictures and files to print, for the agents' tools; evaluated in a worker with no network. |
-| Geometry worker | Mesh checks, parametric CAD with STEP out and Blender renders for the agents' tools, one job at a time in a worker with no network; off until the owner turns it on. |
+| Geometry worker | Mesh checks, parametric CAD with STEP out and Blender renders for the agents' tools, one job at a time in a worker with no outbound network access. |
 | [Plex](https://www.plex.tv) | Films and series from the NAS to the TVs, phones and browsers, converting on the cluster's Intel graphics what a device cannot play. |
 | [Grafana](https://grafana.com/oss/grafana/) | Dashboards for the cluster's metrics and logs. |
 | [Prometheus](https://prometheus.io) | The metrics store and its alert rules. |
@@ -133,8 +133,8 @@ accounts, the only login its TV apps know.
   Manyfold for the 3D models ([how](clusters/lab/manyfold/README.md)), and
   Sculta turning a few lines of text into 3D parts for the agents, with no
   network at all ([how](clusters/lab/sculta/README.md)), and a geometry
-  worker for their mesh checks, CAD and renders, also with no network and
-  off until it is wanted ([how](clusters/lab/geometry/README.md)), and
+  worker for their mesh checks, CAD and renders, with no outbound network
+  access ([how](clusters/lab/geometry/README.md)), and
   BMM for social media ([how](clusters/lab/bmm/README.md)), and n8n for
   automations between all of it ([how](clusters/lab/n8n/README.md)), and Kafka
   feeding ClickHouse, where every source's raw data is kept for querying
