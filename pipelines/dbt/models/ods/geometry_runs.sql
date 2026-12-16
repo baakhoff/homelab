@@ -87,7 +87,7 @@ select
     'timeout', 'unreachable', 'worker_error', 'bad_answer', 'exists', 'workspace_error', 'tool_error'
   ) then raw_failure_kind end as failure_kind,
   case when match(raw_worker_status, '^[1-5][0-9]{2}$') then toUInt16OrNull(raw_worker_status) end as worker_status,
-  -- The client's short-code pattern also accepts a private slug or basename.
+  -- A short code shown to the caller is not necessarily safe to log.
   -- Match geometry.py's WORKER_ERRORS. Unknown codes are intentionally discarded.
   case when raw_worker_error in (
     'invalid_json', 'invalid_request', 'length_required', 'unknown_operation', 'invalid_params', 'invalid_file_name',
