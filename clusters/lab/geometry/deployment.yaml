@@ -16,14 +16,16 @@ spec:
   replicas: 0
   # Recreate orders rollouts only: when the template changes, the old pod is
   # gone before a new one is created, so a rollout never doubles the worker.
-  # It fences nothing else. A pod that is deleted, evicted (a kured drain,
-  # node pressure) or lost with its node is replaced by the ReplicaSet at
-  # once, while the old one is still terminating. Two pods can then exist
-  # side by side, each with its own one job and its own 6 GiB ceiling: for
-  # up to the grace period below, or, on a node that stopped answering,
-  # until that node returns or the owner removes the pod (the runbook, "When
-  # a replacement is ambiguous"). A job running on the old pod is lost
-  # either way, and its id means nothing to the new one.
+  # It fences nothing else. When a pod is deleted, evicted (a kured drain,
+  # node pressure) or lost with its node, the ReplicaSet makes a replacement
+  # without waiting for the old one to finish terminating. Two pods can then
+  # exist side by side, each with its own one job and its own 6 GiB ceiling:
+  # after a delete or drain normally up to the grace period below, after a
+  # pressure eviction as the kubelet's eviction policy allows, and, on a
+  # node that stopped answering, until that node returns or the owner
+  # removes the pod (the runbook, "When a replacement is ambiguous"). A job
+  # running on the old pod is lost either way, and its id means nothing to
+  # the new one.
   strategy:
     type: Recreate
   selector:
@@ -41,12 +43,14 @@ spec:
       priorityClassName: geometry
       # Stopping: SIGTERM goes to the supervisor, which is PID 1 here and
       # should end the running job's process group and exit. A job is lost
-      # on shutdown anyway, so there is nothing to wait for; the period only
-      # bounds how long a stopping pod overlaps its replacement. A supervisor
-      # that ignores SIGTERM (PID 1 has no default handler for it) costs the
-      # whole period and no more: past it the runtime kills the container,
-      # and with PID 1 gone every process in it, the job's included, is
-      # killed too. Nothing outlives the pod.
+      # on shutdown anyway, so there is nothing to wait for. In a normal
+      # deletion the kubelet waits up to this period after SIGTERM, then
+      # kills the container, and with PID 1 gone every process in it, the
+      # job's included; a supervisor that ignores SIGTERM (PID 1 has no
+      # default handler for it) costs that whole period. It is not a wall
+      # clock bound on every stop: an eviction at a hard memory threshold
+      # gives no grace, one at a soft threshold the kubelet's own, and a
+      # node that stops answering kills nothing until it returns.
       terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
@@ -100,10 +104,11 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 4
           resources:
-            # What the idle supervisor needs. Nothing is reserved for jobs:
-            # a job borrows room under the limits while it runs, and the
-            # supervisor refuses to start one (503) when the node or this
-            # container lacks the memory its profile needs.
+            # Set low, not measured: the scheduler counts these on the node
+            # for as long as the pod exists, job or no job. Nothing more is
+            # reserved for jobs: a job borrows room under the limits while it
+            # runs, and the supervisor refuses to start one (503) when the
+            # node or this container lacks the memory its profile needs.
             requests:
               cpu: 50m
               memory: 128Mi

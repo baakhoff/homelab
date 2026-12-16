@@ -446,8 +446,8 @@ def test_low_priority_that_never_preempts(pod):
     assert pod["priorityClassName"] == pc["metadata"]["name"] == "geometry"
     assert pc["preemptionPolicy"] == "Never"
     assert pc["globalDefault"] is False
-    # Below every service (0); the agent pods stay the first to go, as
-    # their PriorityClass and ADR 0006 say.
+    # Below every service (0) and above the agent pods (-100) in value; the
+    # kubelet's eviction order also weighs usage against requests.
     assert agents["value"] < pc["value"] < 0
 
 

@@ -130,14 +130,15 @@ next:
    kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --timeout=2m
    ```
 
-   It returns within seconds: the grace period is 15 seconds. If it times
-   out, a pod is held by a node that stopped answering; see "When a
-   replacement is ambiguous".
+   It normally returns within seconds: in a normal deletion the grace
+   period is 15 seconds. If it times out, a pod is held, most likely by a
+   node that stopped answering; see "When a replacement is ambiguous".
 
-To turn it off for good, a fourth commit removes `clusters/lab/geometry/`,
-the geometry egress rule in `clusters/lab/lab-mcp/networkpolicy.yaml` and
-the two lines in lab-mcp's Deployment; Flux prunes the namespace and the
-PriorityClass.
+Removing the worker for good is not one of these steps. The manifest tests
+in `images/lab-mcp/manifest-tests` require its objects, so decommissioning
+is a separate change that also updates those tests and the docs that name
+the worker. The three steps above turn it off and leave its objects in
+place.
 
 **Rolling back a bad worker image** is a commit that puts the previous tag
 back in the geometry Deployment. With `0.1.0`, the first, there is no
@@ -158,7 +159,10 @@ kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --t
 ```
 
 The pod gets SIGTERM: the worker kills the running job at once, deletes its
-storage and exits; one that has not exited 15 seconds later is killed.
+storage and exits; on a node that answers, one that has not exited after
+the 15-second grace period is killed by its kubelet. A node that stops
+answering kills nothing until it returns ("When a replacement is
+ambiguous").
 
 This stop is not in git. Flux puts `replicas` back to what git says within
 ten minutes, and a pod starts again; until `replicas: 0` is applied from
@@ -171,10 +175,10 @@ the empty `GEOMETRY_WORKER_URL`, then `replicas: 0`.
 ## When a replacement is ambiguous
 
 `Recreate` orders rollouts only. A pod that is deleted, drained by kured,
-evicted under memory pressure or lost with its node is replaced at once,
-while the old one is still terminating, so for a while there can be two
-(clusters/lab/geometry/README.md, "Stopping and replacement"). Each runs
-at most one job; neither knows the other's.
+evicted under memory pressure or lost with its node gets a replacement that
+does not wait for the old one to finish terminating, so for a while, with
+no fixed end, there can be two (clusters/lab/geometry/README.md, "Stopping
+and replacement"). Each runs at most one job; neither knows the other's.
 
 Signs: more than one geometry pod, a pod in `Terminating` or `Unknown`, or a
 tool reporting that the worker does not know a job it was following.
@@ -183,12 +187,16 @@ tool reporting that the worker does not know a job it was following.
 
    ```bash
    kubectl -n geometry get pods -o wide
+   ```
+
+   ```bash
    kubectl get nodes
    ```
 
 2. **The old pod is `Terminating` on a `Ready` node.** A normal handover;
-   it is gone within the 15-second grace period. Nothing to do. If it stays
-   for minutes on a node that is `Ready`, the kubelet is stuck on it:
+   it normally goes within the 15-second grace period, counted from when
+   its kubelet acts. Nothing to do. If it stays for minutes on a node that
+   is `Ready`, the kubelet is stuck on it:
    `kubectl -n geometry describe pod <old pod>` says why.
 3. **The old pod is `Terminating` or `Unknown` on a `NotReady` node.** The
    node is lost, and the pod on a `Ready` node is the worker. The old one is
@@ -204,14 +212,21 @@ tool reporting that the worker does not know a job it was following.
    fact still running, the old worker would run on until the node rejoins;
    it reaches nothing and keeps nothing, but holds that node's memory. So
    never force it while the node may be up.
-4. **Still unsure, or exactly one is wanted now:** go through zero. Run the
-   emergency stop above and wait until no geometry pod is left, removing
-   one held by a node only as in step 3. Then put back the one replica git
-   says, at once or within ten minutes:
+4. **Still unsure, or exactly one is wanted now:** go through zero for a
+   moment. This is a temporary scale-down for a clean replacement, not the
+   full emergency stop: run only that section's two commands, the scale to
+   zero and the wait, and none of its commits. Wait until no geometry pod
+   is left, removing one held by a node only as in step 3. Then let Flux
+   put back the one replica git says, at once or within ten minutes:
 
    ```bash
    flux reconcile kustomization flux-system --with-source
    ```
+
+   That brings the worker back only while git says `replicas: 1`;
+   reconciling a git state of `replicas: 0` leaves it off. If the worker is
+   to stay off, follow the full emergency stop, its commits included,
+   instead.
 
 5. **The jobs.** Count every job that was running across the replacement as
    lost, whatever its last state said. A job has no effect outside its pod,

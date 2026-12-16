@@ -42,22 +42,30 @@ The worker is held in the way Sculta's is:
 What is new is how it shares the nodes:
 
 - **A ceiling, not a reservation.** The pod may use 4 cores and 6 GiB, and
-  asks for 50m and 128 MiB. Room for a job is borrowed while it runs; before
-  starting one the supervisor checks that the node and the container have
-  the memory its profile needs and refuses the job if not.
+  requests 50m and 128 MiB, set low rather than measured; the scheduler
+  counts those on its node for as long as the pod exists, job or no job.
+  Nothing more is reserved: room for a job is borrowed while it runs, and
+  before starting one the supervisor checks that the node and the
+  container have the memory its profile needs and refuses the job if not.
 - **Low priority, never preempting.** Its own PriorityClass, -50: below
-  every service at 0, above the agent pods at -100, which stay the first to
-  go (0006). Under memory pressure a running job is evicted before any
-  service, and the worker never moves another pod to make room.
+  every service at 0, above the agent pods at -100 (0006). `Never` means
+  the scheduler will not evict other pods to place the worker; it waits
+  for room. Priority does not set the node-pressure eviction order on its
+  own: the kubelet ranks first the pods using more memory than they
+  request, then by priority, then by how far over they are. Neither the
+  worker nor the agent pods is guaranteed to go first, and a running job's
+  memory use can bring its node under pressure for other pods.
 - **One replica, and `Recreate` for rollouts**, so changing the image or
   the spec never runs old and new side by side. That is all `Recreate`
-  fences. A pod deleted, drained, evicted or lost with its node is replaced
-  by its ReplicaSet at once, while the old one is still terminating, so
-  "one job at a time" holds per pod, not for the Service. The overlap is
-  kept short rather than prevented: a 15-second grace period, after which
-  the runtime kills the container and the job with it. A pod held by a
-  node that stopped answering stays until the node returns or the owner
-  removes it, by the runbook's steps for an ambiguous replacement. Strict
+  fences. A pod deleted, drained, evicted or lost with its node gets a
+  replacement from its ReplicaSet that does not wait for the old one to
+  finish terminating, so "one job at a time" holds per pod, not for the
+  Service. The overlap is kept short rather than prevented: in a normal
+  deletion a 15-second grace period, after which the kubelet kills the
+  container and the job with it; a pressure eviction follows the kubelet's
+  eviction policy instead. A pod held by a node that stopped answering
+  stays until the node returns or the owner removes it, by the runbook's
+  steps for an ambiguous replacement. Strict
   at-most-one would take a StatefulSet's identity, and with it waiting for
   a lost node before any replacement; a worker that keeps nothing and
   reaches nothing does not need that, and should not wait for it.
@@ -70,19 +78,26 @@ What is new is how it shares the nodes:
 
 ## Consequences
 
-- A job that misbehaves costs at most a restart of a pod that keeps
-  nothing. With one job at a time, it takes only itself down.
-- While it is off it costs nothing: no pod, no pull, no reservation. While
-  it is on and idle it costs about one small pod.
+- A job that misbehaves is stopped by its time limit or by the container's
+  memory limit, at worst with a restart of a pod that keeps nothing. Below
+  those limits it still shares its node: its memory use can bring the node
+  under pressure, and then the kubelet's ranking decides which pod is
+  evicted.
+- While it is off there is no pod: nothing pulled, scheduled or requested.
+  While it is on, its 50m and 128 MiB requests count on its node whether
+  or not a job runs; no idle usage has been measured.
 - A job can be refused, or evicted while it runs, when the nodes are busy.
-  The services win; the agent retries later.
+  A lost job may show as an unknown job or a missing result rather than a
+  failure answer; the agent retries later.
 - No backup and no storage to look after.
 - A rollout or an emergency stop leaves the tools without a worker until
   the new pod is ready; a job running at that moment is lost.
-- Any other replacement can briefly give two workers, each with its own
-  job and its own 6 GiB ceiling: up to 15 seconds after a delete, drain or
-  eviction, longer when a node is lost. Each supervisor's memory check
-  still applies on its own node. A job on the replaced pod is lost and its
+- Any other replacement can give two workers for a while, each with its
+  own job and its own 6 GiB ceiling: after a delete or drain normally up to
+  the 15-second grace period, after a pressure eviction as the kubelet's
+  policy allows, and with no fixed end when a node is lost. Each
+  supervisor's memory check still applies on its own node. A job on the
+  replaced pod is lost and its
   id unknown to the new one; since a job has no effect outside its pod,
   running it again is safe, and only a cut-off package save to Manyfold is
   checked by reading it back before it is repeated.

@@ -58,18 +58,25 @@ pod's 48-hour rule. No backup entry, no PVC.
   is each supervisor's promise about its own pod, not the Service's: while
   a replaced pod is still terminating, two pods can each run one job
   ("Stopping and replacement" below).
-- **4 cores and 6 GiB per pod**, supervisor and job together. A job that
-  goes past the memory limit is killed inside the container, which the
-  kubelet restarts if the supervisor went with it; the job is lost, nothing
-  else is.
-- **Nothing reserved.** The pod asks for 50m and 128 MiB, what the idle
-  supervisor needs, so it holds no room on a node while it waits. Before a
-  job starts the supervisor checks that the node and the container have the
-  memory its profile needs, and refuses it (503) if not.
+- **4 cores and 6 GiB per pod**, supervisor and job together: ceilings, not
+  reservations for jobs. A job that goes past the memory limit is killed
+  inside the container, which the kubelet restarts if the supervisor went
+  with it; the job is lost, nothing else is.
+- **Nothing reserved for jobs.** The pod requests 50m and 128 MiB, set low
+  rather than measured, and the scheduler counts them on its node for as
+  long as the pod exists, job or no job. A job uses room above them only
+  while it runs. Before a job starts the supervisor checks that the node
+  and the container have the memory its profile needs, and refuses it
+  (503) if not.
 - **Low priority, never preempting** (`priorityclass.yaml`, value -50):
-  below every service and above the agent pods. Under memory pressure a
-  running job is evicted before any service; the scheduler waits for room
-  rather than moving another pod.
+  below every service and above the agent pods. `Never` means the
+  scheduler does not evict other pods to place this one; it waits for room
+  instead. Priority does not set the node-pressure eviction order on its
+  own: the kubelet ranks first the pods using more memory than they
+  request, then by priority, then by how far over they are. So neither the
+  worker nor the agent pods is guaranteed to be evicted first, and a
+  running job's memory use can bring its node under pressure for other
+  pods.
 - **One replica, never set higher.** `Recreate` keeps a rollout from
   doubling the worker, and nothing more (below). During a rollout the tools
   answer that the worker cannot be reached, for as long as the new pod
@@ -80,23 +87,28 @@ pod's 48-hour rule. No backup entry, no PVC.
 ## Stopping and replacement
 
 **Stopping.** The supervisor is PID 1 in its container and gets SIGTERM;
-it should end the running job's process group and exit. The grace period is
-15 seconds, kept short on purpose: the job is lost on shutdown either way,
-so the period only bounds how long a stopping pod lingers. Past it the
-runtime kills the container, and every process in it with PID 1, the job's
-included. Nothing outlives the pod, and nothing in it was kept.
+it should end the running job's process group and exit. In a normal
+deletion - a delete, a scale-down, a drain - the kubelet waits up to the
+pod's 15-second grace period, kept short on purpose because the job is
+lost on shutdown either way, then kills the container, and every process
+in it with PID 1, the job's included. Those 15 seconds are not a wall
+clock bound on every stop: they count from when the kubelet acts, an
+eviction at a hard memory threshold gives no grace, one at a soft
+threshold the grace the kubelet's settings give, and a node that stops
+answering kills nothing until it returns. Nothing in the pod was kept.
 
 **What `Recreate` does not fence.** It orders rollouts only: when the
 Deployment's template changes, the old pod is gone before a new one is
-created. Every other replacement is the ReplicaSet's, and it creates the new
-pod at once, while the old one is still terminating:
+created. Every other replacement is the ReplicaSet's, and it does not wait
+for the old pod to finish terminating:
 
 | How the pod goes | The overlap |
 |---|---|
 | a rollout (an image or spec change) | none: `Recreate` waits |
-| `kubectl delete pod`, a kured drain, an eviction under node pressure | up to the 15-second grace period |
+| `kubectl delete pod`, a kured drain | normally up to the 15-second grace period, from when the kubelet acts |
+| an eviction under node pressure | as the kubelet's eviction policy allows: no grace at a hard threshold, the kubelet's own at a soft one |
 | a container restart (liveness, out of memory) | none: same pod, restarted in place |
-| its node stops answering | about five minutes until the replacement is made, then for as long as the old pod shows `Terminating` or `Unknown`: until the node returns or the owner removes it |
+| its node stops answering | the replacement waits for the pod's tolerations, about five minutes by default; then for as long as the old pod shows `Terminating` or `Unknown`, with no fixed end: until the node returns or the owner removes it |
 
 While two pods exist, each runs its own one job under its own 4 cores and
 6 GiB, and each supervisor's memory check still refuses a job its node
