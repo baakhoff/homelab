@@ -484,6 +484,10 @@ class Supervisor:
             if exited is None:
                 exited = child.poll() is not None
             if exited:
+                # An end first seen at or after the deadline is not a success:
+                # the job ran out of its budget before the watcher saw it end.
+                if self._clock() >= deadline:
+                    reason = "timeout"
                 break
             if job.cancel_requested:
                 reason = "cancelled"

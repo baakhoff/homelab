@@ -16,11 +16,12 @@ import pathlib
 import stat
 import sys
 import threading
+from unittest import mock
 
 import pytest
 
 import runtime_support as rs
-from geometry_worker import protocol, supervisor
+from geometry_worker import config, process, protocol, supervisor
 from geometry_worker.protocol import ApiError
 
 MIB = rs.MIB
@@ -294,6 +295,64 @@ def test_timeout_kills_the_whole_process_group(make, tmp_path):
     assert final == {"id": info["id"], "state": "timed_out", "operation": "geometry_inspect", "error": "timeout"}
     assert_gone(child, grandchild)
     assert not job_dir(sup, info["id"]).exists()
+
+
+SYNTHETIC_PID = 987654321  # never a real process: every group signal to it is mocked
+
+
+@pytest.fixture
+def watch(make, tmp_path, monkeypatch):
+    """Drive _supervise once with a controlled clock and a synthetic child.
+
+    The job started at 0.0 with a 1 s budget, so its deadline is 1.00 s.
+    Group signalling, memory sampling, collection and cleanup are mocks.
+    """
+
+    clock = FakeClock()
+    sup = make(clock=clock)
+
+    def run(now: float, exited: bool, cancel: bool = False):
+        clock.now = now
+        child = mock.Mock(pid=SYNTHETIC_PID)
+        child.wait.return_value = 0
+        child.poll.return_value = 0 if exited else None
+        profile = config.Profile("mesh", 1, 32 * MIB, 1)
+        job = supervisor.Job("0" * 32, "geometry_inspect", "mesh", profile, tmp_path / "job", 0.0, 0, 0, child=child)
+        job.cancel_requested = cancel
+        calls = mock.Mock()
+        calls.collect.return_value = (b"{}", [])
+        monkeypatch.setattr(process, "leader_exited", lambda pid: exited)
+        monkeypatch.setattr(process, "kill_group", calls.kill_group)
+        monkeypatch.setattr(process, "group_rss_bytes", lambda pid: 0)
+        monkeypatch.setattr(sup, "_collect", calls.collect)
+        monkeypatch.setattr(sup, "_clean", calls.clean)
+        state, error, *_ = sup._supervise(job)
+        calls.kill_group.assert_called_once_with(SYNTHETIC_PID)
+        child.wait.assert_called_once_with()
+        calls.clean.assert_called_once_with(job, keep_outputs=state == "succeeded")
+        assert calls.collect.called == (state == "succeeded")
+        return state, error
+
+    return run
+
+
+def test_an_end_first_seen_after_the_deadline_is_a_timeout(watch):
+    # The child has exited, but the watcher only sees it at 1.01 s against a
+    # 1.00 s budget: the late success is not accepted.
+    assert watch(1.01, exited=True) == ("timed_out", "timeout")
+
+
+def test_a_child_still_running_at_the_deadline_times_out(watch):
+    assert watch(1.01, exited=False) == ("timed_out", "timeout")
+
+
+def test_an_end_seen_in_time_succeeds(watch):
+    assert watch(0.99, exited=True) == ("succeeded", None)
+    assert watch(0.0, exited=True) == ("succeeded", None)
+
+
+def test_a_cancel_before_the_deadline_still_cancels_and_cleans(watch):
+    assert watch(0.5, exited=False, cancel=True) == ("cancelled", "cancelled")
 
 
 def test_cancel_kills_the_whole_process_group(make, tmp_path):

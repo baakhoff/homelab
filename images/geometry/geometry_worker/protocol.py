@@ -25,6 +25,10 @@ MAX_OUTPUT_BYTES = 48 * MIB
 MAX_REPORT_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 68 * MIB
 MAX_PARAMS_DEPTH = 64
+# Each "," "[" "{" in a valid request is one byte of its params or one of the
+# few its envelope needs (the outer object, three members, the files object
+# and its 16 entries), so a body with more is refused before it is parsed.
+MAX_STRUCTURE = MAX_PARAMS_BYTES + MAX_INPUT_FILES + 3
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
@@ -135,6 +139,8 @@ def parse_job_request(body: bytes) -> JobRequest:
     """Validate a POST /v1/jobs body. Raises ApiError with the status to answer."""
     if len(body) > MAX_REQUEST_BYTES:
         raise ApiError(413, "request_too_large")
+    if body.count(b",") + body.count(b"[") + body.count(b"{") > MAX_STRUCTURE:
+        raise ApiError(413, "params_too_large")  # not one JSON value is built for it
     try:
         document = loads_strict(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):

@@ -88,6 +88,9 @@ def settings_env(tmp: pathlib.Path, **overrides: str) -> dict[str, str]:
         "GEOMETRY_STORAGE_DIR": str(tmp / "storage"),
         "GEOMETRY_MEMINFO_PATH": str(meminfo),
         "GEOMETRY_CGROUP_DIR": str(cgroup),
+        # Absent on purpose: the worker's own position in the host's cgroups
+        # is never mixed into the fixture, on Linux as on macOS.
+        "GEOMETRY_SELF_CGROUP_PATH": str(tmp / "memory" / "self-cgroup"),
         "GEOMETRY_MESH_TIMEOUT_SECONDS": "20",
         "GEOMETRY_CAD_TIMEOUT_SECONDS": "20",
         "GEOMETRY_BLENDER_TIMEOUT_SECONDS": "20",

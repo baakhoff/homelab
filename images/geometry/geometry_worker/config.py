@@ -116,6 +116,7 @@ class Settings:
     retained_jobs: int = 8
     meminfo_path: pathlib.Path = pathlib.Path("/proc/meminfo")
     cgroup_dir: pathlib.Path = pathlib.Path("/sys/fs/cgroup")
+    self_cgroup_path: pathlib.Path = pathlib.Path("/proc/self/cgroup")
     admission_overhead_bytes: int = 256 * MIB
     profiles: Mapping[str, Profile] = dataclasses.field(default_factory=lambda: DEFAULT_PROFILES)
     watch_interval_seconds: float = 0.1
@@ -140,6 +141,7 @@ class Settings:
             retained_jobs=reader.integer("GEOMETRY_RETAINED_JOBS", defaults.retained_jobs, 1, 64),
             meminfo_path=reader.path("GEOMETRY_MEMINFO_PATH", defaults.meminfo_path),
             cgroup_dir=reader.path("GEOMETRY_CGROUP_DIR", defaults.cgroup_dir),
+            self_cgroup_path=reader.path("GEOMETRY_SELF_CGROUP_PATH", defaults.self_cgroup_path),
             admission_overhead_bytes=reader.integer(
                 "GEOMETRY_ADMISSION_OVERHEAD_MIB", defaults.admission_overhead_bytes // MIB, 0, 2048
             )

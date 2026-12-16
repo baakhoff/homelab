@@ -26,6 +26,7 @@ CANCEL_RE = re.compile(r"/v1/jobs/([^/]+)/cancel")
 MAX_CANCEL_BODY = 1024
 LINGER_BYTES = 1024 * 1024
 LINGER_SECONDS = 1.0
+LINGER_TOTAL_SECONDS = 30.0
 SOCKET_TIMEOUT_SECONDS = 60
 LOGGED_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 SEND_ERROR_CODES = {
@@ -106,13 +107,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._log_request(499)
 
     def _submit(self) -> None:
-        body = self._read_body(protocol.MAX_REQUEST_BYTES)
-        sup = self.worker.supervisor
-        if sup.busy():
+        # One submission at a time holds the worker's slot, from before its
+        # body is read until its job is handed over or it fails: any other is
+        # answered busy at once, unread, so one request body at most is held.
+        worker = self.worker
+        if not worker.reserve_submission():
             raise ApiError(409, "busy")
-        request = protocol.parse_job_request(body)
-        del body
-        self._answer(202, sup.submit(request))
+        try:
+            sup = worker.supervisor
+            if sup.busy():
+                raise ApiError(409, "busy")
+            body = self._read_body(protocol.MAX_REQUEST_BYTES)
+            request = protocol.parse_job_request(body)
+            del body
+            info = sup.submit(request)
+        finally:
+            worker.release_submission()
+        self._answer(202, info)
 
     def _result(self, job_id: str) -> None:
         with self.worker.supervisor.result(job_id) as view:
@@ -180,21 +191,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """Read and drop what the client is still sending before closing.
 
         Closing a socket with unread data resets the connection, and a reset
-        can destroy the answer before the client reads it.
+        can destroy the answer before the client reads it. A body answered
+        before it was read (busy, say) is drained up to its declared length
+        within the request limit, chunk by chunk, and never kept.
         """
         if getattr(self, "_body_read", False):
             return
         try:
             self.connection.shutdown(socket.SHUT_WR)
             self.connection.settimeout(LINGER_SECONDS)
-            remaining = LINGER_BYTES
-            while remaining > 0:
+            remaining = max(LINGER_BYTES, self._declared_length())
+            deadline = time.monotonic() + LINGER_TOTAL_SECONDS
+            while remaining > 0 and time.monotonic() < deadline:
                 chunk = self.connection.recv(min(65536, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
         except OSError:
             pass
+
+    def _declared_length(self) -> int:
+        """The request's Content-Length when valid and within the request limit, else 0."""
+        headers = getattr(self, "headers", None)
+        values = headers.get_all("Content-Length") if headers is not None else None
+        if not values or len(values) != 1:
+            return 0
+        value = values[0].strip()
+        if not value.isascii() or not value.isdigit() or len(value) > 12:
+            return 0
+        length = int(value)
+        return length if length <= protocol.MAX_REQUEST_BYTES else 0
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         """Errors raised by the HTTP parser itself, answered in JSON too."""
@@ -242,7 +268,15 @@ class WorkerServer(http.server.ThreadingHTTPServer):
         self.supervisor = sup
         self.log = log
         self._slots = threading.BoundedSemaphore(max_connections)
+        self._submission = threading.Lock()
         super().__init__(address, Handler)
+
+    def reserve_submission(self) -> bool:
+        """Take the one submission slot without waiting; False when it is taken."""
+        return self._submission.acquire(blocking=False)
+
+    def release_submission(self) -> None:
+        self._submission.release()
 
     def process_request(self, request, client_address) -> None:
         if not self._slots.acquire(blocking=False):

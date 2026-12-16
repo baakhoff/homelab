@@ -50,6 +50,13 @@ A job request:
   result's `files` are sorted by name.
 - Cancelling a job that has ended changes nothing and answers its state.
   Cancel waits up to 15 s for the job to end.
+- One submission at a time: a `POST /v1/jobs` takes the worker's single slot
+  before its body is read and keeps it until its job has started or it is
+  refused (an error, a dropped connection). Any other submission meanwhile,
+  or while a job runs, is answered 409 `busy` at once, without waiting for
+  its body; that body is then read and dropped (up to its declared length,
+  for at most 30 s), never kept. So at most one request body is in memory.
+  Status, result, cancel and health never wait for the slot.
 
 ### Limits
 
@@ -57,6 +64,7 @@ A job request:
 |---|---|---|
 | Request body on the wire | 48 MiB, `Content-Length` required, no chunked bodies | 413 `request_too_large` (refused before the body is read) |
 | `params`, as compact UTF-8 JSON | 1 MiB | 413 `params_too_large` |
+| `,` `[` `{` in the body | 1 MiB + 19 (what a valid request can hold) | 413 `params_too_large` (refused before parsing) |
 | Input files | 16 | 413 `too_many_files` |
 | Input files, decoded total | 32 MiB | 413 `files_too_large` (counted before decoding) |
 | Output files | 32 | job fails `invalid_output` |
@@ -79,7 +87,7 @@ Answered to a request:
 | 400 | `invalid_base64` | not standard padded base64 |
 | 404 | `not_found` | no such job, or its result has expired or been evicted |
 | 405 | `method_not_allowed` | the path exists, the method does not |
-| 409 | `busy` | a job is running; try again when it has ended |
+| 409 | `busy` | a job is running, or another submission is being read or checked; try again when it has ended |
 | 413 | see Limits | |
 | 500 | `result_unavailable` | a kept output file could not be read |
 | 503 | `insufficient_memory` | memory admission refused the job (below) |
@@ -125,7 +133,9 @@ memory plus the 256 MiB admission overhead fits in it, and only one job runs.
 - **CPUs** are passed to the engine as thread counts (`OMP_NUM_THREADS` and
   friends, `GEOMETRY_JOB_CPUS`); the container's CPU limit is the hard cap.
   The child's CPU time is limited to `timeout x cpus + 5` seconds.
-- **Timeout** is wall time from the start of the job.
+- **Timeout** is wall time from the start of the job. An end the watcher
+  first sees at or after the deadline is a timeout, not a success, even when
+  the engine finished just before.
 
 ## Memory admission
 
@@ -133,17 +143,37 @@ Before every job, both of these must leave the job's profile memory plus the
 admission overhead (256 MiB by default):
 
 - `MemAvailable` in `/proc/meminfo`, and
-- the container's cgroup headroom: its limit minus its working set (usage
-  less `inactive_file`). cgroup v2 (`memory.max`, `memory.current`,
-  `memory.stat`) is read first, then v1 (`memory/memory.limit_in_bytes`,
-  `memory.usage_in_bytes`, `memory.stat`). A cgroup without a limit leaves
-  meminfo in charge.
+- the cgroup headroom: limit minus working set (usage less
+  `inactive_file`) of the worker's cgroup and of every ancestor visible
+  under the cgroup mount; the tightest binds, so a capped parent refuses a
+  job even under an unlimited leaf. cgroup v2 (`memory.max`,
+  `memory.current`, `memory.stat`) is read first, then v1
+  (`memory/memory.limit_in_bytes`, `memory.usage_in_bytes`, `memory.stat`).
+  Levels without a limit (`max`, the v2 root) leave the others and meminfo
+  in charge.
+
+Where the worker sits under the mount is read from `/proc/self/cgroup`: the
+`0::` line for v2, the line naming `memory` for v1. Inside a cgroup
+namespace that is `/`, the mount itself. A position that is not a directory
+under the mount (a fixture, or a mount of the worker's own cgroup) also
+means the mount itself; a missing file (macOS) too. `GEOMETRY_CGROUP_DIR`
+may also name the worker's own cgroup directory, from which the walk goes
+up.
+
+The walk never goes past the cgroup mount point, and it stops at the first
+directory that is not a cgroup, so with fixtures it stays in the fixture.
+Limitations: ancestors outside the cgroup namespace (a pod-level limit
+above the container, say) are not visible, so the container's own limit is
+then the tightest one seen; v1 assumes the default hierarchical accounting.
 
 Anything missing or unreadable refuses the job with 503 `memory_unknown`:
-admission fails closed. The files are read again on every submit. Where
-they do not exist (macOS), point `GEOMETRY_MEMINFO_PATH` and
-`GEOMETRY_CGROUP_DIR` at fixture files of the same format; the tests do.
-These are the operator's settings and are never taken from a request.
+admission fails closed. That includes a `/proc/self/cgroup` that exists but
+cannot be read, a relative position or one above the namespace root (`..`),
+and a hierarchy where no level on the way accounts memory. The files are
+read again on every submit. Where they do not exist (macOS), point
+`GEOMETRY_MEMINFO_PATH` and `GEOMETRY_CGROUP_DIR` (and, if needed,
+`GEOMETRY_SELF_CGROUP_PATH`) at fixture files of the same format; the tests
+do. These are the operator's settings and are never taken from a request.
 
 ## Job isolation
 
@@ -182,6 +212,7 @@ code 2 and a `config_error` log line naming the variable, never the value.
 | `GEOMETRY_RETAINED_JOBS` | `8` | 1-64 |
 | `GEOMETRY_MEMINFO_PATH` | `/proc/meminfo` | absolute path |
 | `GEOMETRY_CGROUP_DIR` | `/sys/fs/cgroup` | absolute path |
+| `GEOMETRY_SELF_CGROUP_PATH` | `/proc/self/cgroup` | absolute path |
 | `GEOMETRY_ADMISSION_OVERHEAD_MIB` | `256` | 0-2048 |
 | `GEOMETRY_{MESH,CAD,BLENDER,RENDER}_MEMORY_MIB` | the profile table | 16-5120 |
 | `GEOMETRY_{MESH,CAD,BLENDER,RENDER}_TIMEOUT_SECONDS` | the profile table | 1-3600 |

@@ -214,6 +214,33 @@ def test_request_wire_limit():
     assert (caught.value.status, caught.value.code) == (413, "request_too_large")
 
 
+def test_structure_beyond_the_params_cap_is_refused_before_parsing(monkeypatch):
+    # More "," "[" "{" than a 1 MiB params could hold: refused before any JSON
+    # value is built, so a small body cannot make millions of objects.
+    def not_parsed(_text):
+        raise AssertionError("the body was parsed")
+
+    monkeypatch.setattr(protocol, "loads_strict", not_parsed)
+    count = protocol.MAX_PARAMS_BYTES + protocol.MAX_INPUT_FILES + 9
+    for params in ("[" + "0," * count + "0]", "[" + "[]," * count + "[]]", '{"s":"' + "," * count + '"}'):
+        body = b'{"operation":"geometry_inspect","params":{"a":' + params.encode() + b"}}"
+        assert len(body) < protocol.MAX_REQUEST_BYTES
+        with pytest.raises(ApiError) as caught:
+            protocol.parse_job_request(body)
+        assert (caught.value.status, caught.value.code) == (413, "params_too_large")
+
+
+def test_structure_within_the_params_cap_is_parsed():
+    # A params at its cap made only of separators, next to 16 files, still passes.
+    overhead = len(json.dumps({"s": ""}, separators=(",", ":")).encode())
+    params = {"s": ",[{" * ((protocol.MAX_PARAMS_BYTES - overhead) // 3)}
+    files = {f"f{i}.stl": "" for i in range(protocol.MAX_INPUT_FILES)}
+    request = parse({"operation": "geometry_inspect", "params": params, "files": files})
+    assert request.params == params and len(request.files) == 16
+    values = {"a": [0] * ((protocol.MAX_PARAMS_BYTES - 16) // 2)}
+    assert parse({"operation": "geometry_inspect", "params": values}).params == values
+
+
 def test_loads_strict_and_finite_check():
     assert protocol.loads_strict('{"a": [1, 2.5, "x", null, true]}') == {"a": [1, 2.5, "x", None, True]}
     with pytest.raises(ValueError):

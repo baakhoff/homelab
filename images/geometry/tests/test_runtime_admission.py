@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -27,6 +28,7 @@ def test_default_settings_are_the_documented_ones():
     assert settings.retained_jobs == 8
     assert str(settings.meminfo_path) == "/proc/meminfo"
     assert str(settings.cgroup_dir) == "/sys/fs/cgroup"
+    assert str(settings.self_cgroup_path) == "/proc/self/cgroup"
     assert settings.admission_overhead_bytes == 256 * MIB
     profiles = settings.profiles
     assert (profiles["mesh"].cpus, profiles["mesh"].memory_bytes) == (2, 2 * GIB)
@@ -55,9 +57,11 @@ def test_overrides_are_read_and_bounded(tmp_path):
             "GEOMETRY_MESH_MEMORY_MIB": "64",
             "GEOMETRY_RENDER_TIMEOUT_SECONDS": "1",
             "GEOMETRY_ADMISSION_OVERHEAD_MIB": "0",
+            "GEOMETRY_SELF_CGROUP_PATH": str(tmp_path / "self-cgroup"),
         }
     )
     assert settings.storage_dir == tmp_path
+    assert settings.self_cgroup_path == tmp_path / "self-cgroup"
     assert settings.result_ttl_seconds == 5
     assert settings.retained_jobs == 2
     assert settings.profiles["mesh"].memory_bytes == 64 * MIB
@@ -188,6 +192,138 @@ def test_cgroup_v1_layout(tmp_path):
     assert refused(settings, 5 * GIB) == "insufficient_memory"
     (v1 / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n")
     admission.check(settings, 5 * GIB)
+
+
+# --- the cgroup hierarchy ----------------------------------------------------------
+
+
+def cgroup_level(directory, limit_mib, current_mib):
+    """One cgroup v2 level: memory.max ("max" for None) and memory.current."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "memory.max").write_text(("max" if limit_mib is None else str(limit_mib * MIB)) + "\n")
+    (directory / "memory.current").write_text(f"{current_mib * MIB}\n")
+    return directory
+
+
+def nested_settings(tmp_path, cgroup_dir, own=None, **extra):
+    """Settings with a capped parent (2560 MiB, 1024 in use) above an unlimited leaf.
+
+    own is the text of the worker's /proc/self/cgroup, or None for a missing
+    file (as on macOS).
+    """
+    meminfo, parent = rs.write_memory_fixture(
+        tmp_path / "nested", available_mib=8000, cgroup_max_mib=2560, cgroup_current_mib=1024
+    )
+    cgroup_level(parent / "leaf", None, 128)
+    self_cgroup = tmp_path / "self-cgroup"
+    if own is not None:
+        self_cgroup.write_text(own)
+    settings = config.Settings.from_env({"GEOMETRY_MEMINFO_PATH": str(meminfo), "GEOMETRY_CGROUP_DIR": str(cgroup_dir(parent))})
+    return dataclasses.replace(settings, self_cgroup_path=self_cgroup, **extra), parent
+
+
+def test_capped_parent_refuses_through_an_unlimited_leaf(tmp_path):
+    # The worker's cgroup is the leaf; its parent is capped at 2560 MiB with
+    # 1024 in use. Plain settings, as an operator (or run-wire) gives them.
+    meminfo, parent = rs.write_memory_fixture(
+        tmp_path / "nested", available_mib=8000, cgroup_max_mib=2560, cgroup_current_mib=1024
+    )
+    leaf = cgroup_level(parent / "leaf", None, 128)
+    settings = config.Settings.from_env({"GEOMETRY_MEMINFO_PATH": str(meminfo), "GEOMETRY_CGROUP_DIR": str(leaf)})
+    assert admission.cgroup_headroom(leaf) == 1536 * MIB
+    assert refused(settings, 2 * GIB) == "insufficient_memory"
+    admission.check(settings, 1 * GIB)  # 1536 MiB of headroom: 1024 + 256 fits
+
+
+def test_worker_position_is_read_from_proc_under_the_mount(tmp_path):
+    settings, parent = nested_settings(tmp_path, lambda parent: parent, own="0::/leaf\n")
+    cgroup_level(parent / "leaf", 1024, 512)  # the leaf itself is the tighter level now
+    assert refused(settings, 512 * MIB) == "insufficient_memory"
+    admission.check(settings, 256 * MIB)
+    # Without the position the mount alone is seen, and its 1536 MiB would admit.
+    (tmp_path / "self-cgroup").write_text("0::/\n")
+    admission.check(settings, 1 * GIB)
+
+
+def test_position_at_the_namespace_root_or_not_visible_uses_the_mount(tmp_path):
+    for own in ("0::/\n", "0::/kubepods/pod-x/container-y\n", "12:memory:/elsewhere\n", None):
+        settings, _ = nested_settings(tmp_path / str(len(str(own))), lambda parent: parent, own=own)
+        assert refused(settings, 2 * GIB) == "insufficient_memory"
+        admission.check(settings, 1 * GIB)
+
+
+@pytest.mark.parametrize("own", ["0::/../outside\n", "0::relative\n", "0::/leaf/./x\n"])
+def test_position_outside_the_visible_tree_fails_closed(tmp_path, own):
+    settings, _ = nested_settings(tmp_path, lambda parent: parent, own=own)
+    assert refused(settings, MIB) == "memory_unknown"
+
+
+def test_unreadable_position_fails_closed(tmp_path):
+    settings, _ = nested_settings(tmp_path, lambda parent: parent)
+    settings.self_cgroup_path.mkdir()  # exists but cannot be read as a file
+    assert refused(settings, MIB) == "memory_unknown"
+
+
+def test_unreadable_ancestor_fails_closed(tmp_path):
+    settings, parent = nested_settings(tmp_path, lambda parent: parent / "leaf")
+    (parent / "memory.current").write_text("lots\n")
+    assert refused(settings, MIB) == "memory_unknown"
+
+
+def test_walk_never_leaves_the_cgroup_tree(tmp_path):
+    # A directory that is not a cgroup ends the walk: nothing above it is read,
+    # not even a file that looks like a tighter limit.
+    meminfo, _ = rs.write_memory_fixture(tmp_path / "unused", available_mib=65536)
+    decoy = cgroup_level(tmp_path / "decoy", 1, 1)
+    mount = cgroup_level(decoy / "plain" / "cgroup", 6144, 256)
+    leaf = cgroup_level(mount / "leaf", None, 128)
+    settings = config.Settings.from_env({"GEOMETRY_MEMINFO_PATH": str(meminfo), "GEOMETRY_CGROUP_DIR": str(leaf)})
+    settings = dataclasses.replace(settings, self_cgroup_path=tmp_path / "missing")
+    admission.check(settings, 5 * GIB)
+    assert admission.cgroup_headroom(leaf, tmp_path / "missing") == (6144 - 256) * MIB
+
+
+def test_levels_without_a_memory_controller_pass_through(tmp_path):
+    # The v2 root has cgroup.controllers but no memory.max: no limit there,
+    # and the walk goes on above an unlimited level to a capped one.
+    meminfo, _ = rs.write_memory_fixture(tmp_path / "unused", available_mib=65536)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "cgroup.controllers").write_text("cpu memory\n")
+    capped = cgroup_level(root / "capped", 3072, 1024)
+    leaf = cgroup_level(capped / "open" / "leaf", None, 64)
+    cgroup_level(capped / "open", None, 900)
+    settings = config.Settings.from_env({"GEOMETRY_MEMINFO_PATH": str(meminfo), "GEOMETRY_CGROUP_DIR": str(root)})
+    settings = dataclasses.replace(settings, self_cgroup_path=tmp_path / "self")
+    (tmp_path / "self").write_text("0::/capped/open/leaf\n")
+    assert refused(settings, 2 * GIB) == "insufficient_memory"  # 2048 MiB headroom < 2048 + 256
+    admission.check(settings, 1536 * MIB)
+    assert admission.cgroup_headroom(leaf, tmp_path / "missing") == 2048 * MIB
+    (root / "capped" / "memory.max").unlink()
+    (root / "capped" / "memory.current").unlink()
+    (root / "capped" / "open" / "memory.max").unlink()
+    (root / "capped" / "open" / "memory.current").unlink()
+    (root / "capped" / "open" / "leaf" / "memory.max").unlink()
+    (root / "capped" / "open" / "leaf" / "memory.current").unlink()
+    assert refused(settings, MIB) == "memory_unknown"  # nothing on the way is accounted
+
+
+def test_cgroup_v1_hierarchy(tmp_path):
+    meminfo, _ = rs.write_memory_fixture(tmp_path / "memory", available_mib=65536)
+    v1 = tmp_path / "v1"
+    levels = {"": (2560, 1024), "pod": (9223372036854771712 // MIB, 1000), "pod/ctr": (9223372036854771712 // MIB, 100)}
+    for path, (limit_mib, usage_mib) in levels.items():
+        directory = v1 / "memory" / path
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "memory.limit_in_bytes").write_text(f"{limit_mib * MIB}\n")
+        (directory / "memory.usage_in_bytes").write_text(f"{usage_mib * MIB}\n")
+    settings = config.Settings.from_env({"GEOMETRY_MEMINFO_PATH": str(meminfo), "GEOMETRY_CGROUP_DIR": str(v1)})
+    settings = dataclasses.replace(settings, self_cgroup_path=tmp_path / "self")
+    (tmp_path / "self").write_text("12:memory:/pod/ctr\n11:cpu,cpuacct:/pod/ctr\n0::/\n")
+    assert refused(settings, 2 * GIB) == "insufficient_memory"
+    admission.check(settings, 1 * GIB)
+    (tmp_path / "self").write_text("12:cpu,memory:/pod/../ctr\n")
+    assert refused(settings, MIB) == "memory_unknown"
 
 
 # --- process-group memory -------------------------------------------------------
