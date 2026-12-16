@@ -23,7 +23,13 @@ slot as Sculta's heavy calls, so the process holds one large chain at most.
 The examples in the descriptions are the contract's minimal ones where it
 names one (geometry_inspect, cad_inspect, cad_export, blender_render); the
 others show the shape of the inputs. The worker refuses a job it cannot run
-with a short code, which the tools pass on.
+with a short code, which the tools pass on; a log line keeps it only when it
+is one of the protocol's own codes.
+
+A submit is sent once. When its answer is lost or cannot be used, the tool
+says the job may have started without its id; it neither sends it again nor
+points at geometry_status, which needs that id. Every answer is asked for and
+read uncompressed, its size bounded on the bytes that come over the wire.
 """
 
 from __future__ import annotations
@@ -71,7 +77,23 @@ STATUS_TIMEOUT = 30  # seconds for a status or a cancel
 STATES = ("running", "succeeded", "failed", "timed_out", "cancelled")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
-_CODE = re.compile(r"[a-z][a-z0-9_.-]{0,63}")  # the worker's short safe error codes
+_CODE = re.compile(r"[a-z][a-z0-9_.-]{0,63}")  # an error text short enough to pass on to the caller
+# Internal protocol v1's error codes: the refusals it answers to a request,
+# then the errors a job ends with. Only these reach a log line; any other text
+# in an error field, though it has a code's shape, may be a file name or a key,
+# and goes to the caller alone.
+WORKER_ERRORS = frozenset({
+    "invalid_json", "invalid_request", "length_required", "unknown_operation", "invalid_params", "invalid_file_name",
+    "invalid_base64", "not_found", "method_not_allowed", "busy", "request_too_large", "params_too_large",
+    "too_many_files", "files_too_large", "result_unavailable", "insufficient_memory", "memory_unknown",
+    "start_failed", "shutting_down",
+    "invalid_input", "engine_error", "engine_unavailable", "engine_crashed", "killed", "memory_limit",
+    "invalid_report", "invalid_output", "output_too_large", "internal_error", "timeout", "cancelled",
+})
+_SAVED = "nothing was saved"
+# What a submit says once it may have reached the worker but its answer is lost or cannot be used.
+_LOST = ("the job may have started, but the job's id never came back, so it cannot be followed or fetched; nothing "
+         "was retried. While such a job runs, the worker refuses a new one as busy.")
 
 _JOB_NOTE = (
     "Starts a job on the lab's geometry worker and gives its id at once; then geometry_status(id) until it is "
@@ -303,19 +325,19 @@ def _decode(data: bytes | bytearray) -> Any:
     return json.loads(data, parse_constant=_reject_constant, parse_float=_finite)
 
 
-def _bad_answer(what: str) -> NoReturn:
-    _fail("bad_answer", f"unexpected answer from the geometry worker: {what}; nothing was saved")
+def _bad_answer(what: str, then: str = _SAVED) -> NoReturn:
+    _fail("bad_answer", f"unexpected answer from the geometry worker: {what}; {then}")
 
 
-def _json(data: bytes | bytearray) -> Any:
+def _json(data: bytes | bytearray, then: str = _SAVED) -> Any:
     try:
         return _decode(data)
     except (ValueError, RecursionError):
-        _bad_answer("it is not finite JSON")
+        _bad_answer("it is not finite JSON", then)
 
 
 def _code(data: bytes | bytearray) -> str | None:
-    """The worker's error code, when it is one of its short safe codes."""
+    """The worker's error text, when it is short enough to pass on to the caller."""
     try:
         found = _decode(data)
     except (ValueError, RecursionError):
@@ -324,35 +346,83 @@ def _code(data: bytes | bytearray) -> str | None:
     return code if isinstance(code, str) and _CODE.fullmatch(code) else None
 
 
-async def _read(response: httpx.Response, limit: int, strict: bool) -> bytearray:
+def _logged_code(code: Any) -> str | None:
+    """What a log line keeps of a worker's error: one of the protocol's codes, or nothing."""
+    return code if isinstance(code, str) and code in WORKER_ERRORS else None
+
+
+def _identity(response: httpx.Response) -> bool:
+    """Whether the answer's body is sent as it is, the only form every request asks for."""
+    codings = [part.strip().lower() for value in response.headers.get_list("content-encoding")
+               for part in value.split(",")]
+    return all(coding in ("", "identity") for coding in codings)
+
+
+async def _read(response: httpx.Response, limit: int, strict: bool, then: str = _SAVED) -> bytearray:
+    """The body as it came over the wire, up to limit bytes: never unpacked, so
+    the bound holds on what is read. Over the limit, a strict read refuses
+    the answer and any other keeps the start of it."""
     declared = response.headers.get("content-length", "")
     if strict and declared.isdigit() and int(declared) > limit:
-        _fail("too_large", f"the geometry worker's answer is larger than {_size(limit)}; nothing was saved")
+        _fail("too_large", f"the geometry worker's answer is larger than {_size(limit)}; {then}")
     body = bytearray()
-    async for chunk in response.aiter_bytes():
-        if len(body) + len(chunk) > limit:
-            if strict:
-                _fail("too_large", f"the geometry worker's answer is larger than {_size(limit)}; nothing was saved")
-            body += chunk[: limit - len(body)]
-            break
-        body += chunk
+    try:
+        async for chunk in response.aiter_raw():  # leaving the stream's context closes it
+            body += chunk
+            if len(body) > limit:
+                break
+    except httpx.StreamConsumed:
+        # An answer an in-memory test transport made is read whole as it is built.
+        body = bytearray(response.content)
+    if len(body) > limit:
+        if strict:
+            _fail("too_large", f"the geometry worker's answer is larger than {_size(limit)}; {then}")
+        del body[limit:]
     return body
 
 
+# A request that failed with one of these never reached the worker.
+_UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
+
+
+def _unanswered(exc: BaseException, timeout: float, starts: bool) -> NoReturn:
+    """A request whose answer never came, or broke off before it was whole."""
+    timed_out = isinstance(exc, (TimeoutError, httpx.TimeoutException))
+    kind = "timeout" if timed_out else "unreachable"
+    if timed_out:
+        said = f"the geometry worker did not answer in time ({timeout} s)"
+    else:
+        said = f"cannot reach the geometry worker ({type(exc).__name__}); it may be down or restarting"
+    if not starts:
+        _fail(kind, said + ("; geometry_status tells whether the job still runs" if timed_out else ""))
+    if isinstance(exc, _UNSENT):
+        _fail(kind, f"{said}; the job did not start")
+    if not timed_out:
+        said = f"the connection to the geometry worker broke ({type(exc).__name__})"
+    _fail(kind, f"{said}: {_LOST}")
+
+
 async def _call(method: str, path: str, *, body: bytes | None = None, limit: int | None = None,
-                timeout: float | None = None, job: bool = True) -> Any:
-    """One worker request with a Content-Length, no redirects and a bounded
-    answer. A refusal becomes a ToolError here; an answer is decoded JSON."""
+                timeout: float | None = None, job: bool = True, starts: bool = False) -> Any:
+    """One worker request with a Content-Length, no redirects and a bounded,
+    uncompressed answer. A refusal becomes a ToolError here; an answer is
+    decoded JSON. starts: the request starts a job, so an answer that is lost
+    or cannot be used once the request may have reached the worker says the
+    job may have started. Nothing is sent twice."""
     base = _worker()
     limit = MAX_STATUS_BYTES if limit is None else limit
     timeout = STATUS_TIMEOUT if timeout is None else timeout
-    headers = {"Accept": "application/json"}
+    then = _LOST if starts else _SAVED
+    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     run = RUN.get()
     if run is not None:
         run.pop("worker_status", None)
         run["requests"] = run.get("requests", 0) + 1
+    status: int | None = None
+    ok = False
+    data = bytearray()
     try:
         async with asyncio.timeout(timeout):
             async with core.client().stream(method, base + path, content=body, headers=headers, follow_redirects=False,
@@ -360,16 +430,20 @@ async def _call(method: str, path: str, *, body: bytes | None = None, limit: int
                 status = response.status_code
                 _note(worker_status=status)
                 ok = 200 <= status < 300
-                data = await _read(response, limit if ok else MAX_STATUS_BYTES, strict=ok)
-    except (TimeoutError, httpx.TimeoutException):
-        _fail("timeout", f"the geometry worker did not answer in time ({timeout} s); geometry_status tells whether "
-                         "the job still runs")
-    except httpx.HTTPError as exc:
-        _fail("unreachable", f"cannot reach the geometry worker ({type(exc).__name__}); it may be down or restarting")
+                if ok:
+                    if not _identity(response):
+                        _bad_answer("it is compressed, though an uncompressed answer was asked for", then)
+                    data = await _read(response, limit, strict=True, then=then)
+                elif _identity(response):
+                    data = await _read(response, MAX_STATUS_BYTES, strict=False)
+    except (TimeoutError, httpx.HTTPError) as exc:
+        if status is None or ok:
+            _unanswered(exc, timeout, starts)
+        # A refusal whose explanation broke off or came late is still a refusal, without its code.
     if ok:
-        return _json(data)
+        return _json(data, then)
     code = _code(data)
-    _note(worker_error=code)
+    _note(worker_error=_logged_code(code))
     said = f": {code}" if code else ""
     if status == 404 and job:
         _fail("not_found", "no job with that id on the geometry worker: the id is wrong, or the job's result has expired")
@@ -386,22 +460,22 @@ async def _call(method: str, path: str, *, body: bytes | None = None, limit: int
     _fail("worker_error", f"the geometry worker answered HTTP {status}{said}")
 
 
-def _job(data: Any, *, job_id: str | None = None, operation: str | None = None) -> dict[str, Any]:
+def _job(data: Any, *, job_id: str | None = None, operation: str | None = None, then: str = _SAVED) -> dict[str, Any]:
     """The id, state and operation of a job answer, checked against what was asked."""
     if not isinstance(data, dict):
-        _bad_answer("it is not a job")
+        _bad_answer("it is not a job", then)
     found, state, op = data.get("id"), data.get("state"), data.get("operation")
     if not isinstance(found, str) or not _JOB_ID.fullmatch(found) or (job_id is not None and found != job_id):
-        _bad_answer("the job id is not the one asked for")
+        _bad_answer("the job id is not the one asked for", then)
     if not isinstance(state, str) or state not in STATES:
-        _bad_answer("the job state is not one of " + ", ".join(STATES))
+        _bad_answer("the job state is not one of " + ", ".join(STATES), then)
     if not isinstance(op, str) or op not in OPERATIONS or (operation is not None and op != operation):
-        _bad_answer("the job's operation is not the one asked for")
+        _bad_answer("the job's operation is not the one asked for", then)
     _note(job_ref=_ref(found), operation=op, state=state)
     shown: dict[str, Any] = {"id": found, "state": state, "operation": op}
     error = data.get("error")
     if isinstance(error, str) and _CODE.fullmatch(error):
-        _note(worker_error=error)
+        _note(worker_error=_logged_code(error))
         shown["error"] = error
     return shown
 
@@ -467,9 +541,15 @@ def _result_parts(data: dict[str, Any]) -> tuple[dict[str, Any], bytes, list[tup
 
 
 def _fit(prefix: str, name: str) -> str:
-    """prefix + name, cut from the front of the name to 120 characters so the
-    worker takes the file back as an input."""
-    return prefix + name[-(120 - len(prefix)):]
+    """prefix + name, when that fits the 120 characters the worker takes back
+    as an input name. A longer name is shortened to prefix + "_" + 12 hex of
+    the whole name's sha256 + "-" + the name's end (its extension): names that
+    end alike stay apart, each is named the same on every fetch, and none
+    meets a name that fits, as a worker name never starts with "_"."""
+    if len(prefix) + len(name) <= 120:
+        return prefix + name
+    head = f"{prefix}_{hashlib.sha256(name.encode()).hexdigest()[:12]}-"
+    return head + name[len(head) - 120:]
 
 
 def _same(path: Path, blob: bytes, digest: str) -> bool:
@@ -536,9 +616,9 @@ async def _submit(operation: Any, params: Any, files: Any) -> str:
     with _heavy(bool(inputs)):
         body = _request_body(operation, params_json, inputs)
         _note(request_bytes=len(body))
-        data = await _call("POST", "/v1/jobs", body=body, timeout=TIMEOUT, job=False)
+        data = await _call("POST", "/v1/jobs", body=body, timeout=TIMEOUT, job=False, starts=True)
         del body
-    job = _job(data, operation=operation)
+    job = _job(data, operation=operation, then=_LOST)
     return _text({**job, "next": _next(job)})
 
 
@@ -578,7 +658,7 @@ async def geometry_result(id: str) -> str:
         if len(report_json.decode()) <= INLINE_REPORT_CHARS:
             shown["report"] = report
         else:
-            path, digest, new = _keep(f"{stem}.report.json", lambda token: f"{stem}.{token}-report.json", report_json)
+            path, digest, new = _keep(f"{stem}.report.json", lambda token: f"{stem}.{token}.report.json", report_json)
             shown["report_file"] = _entry(path, digest, new)
     shown["next"] = (f"The files are in the workspace (files_list) and are deleted after {core.KEEP_SECONDS // 3600} "
                      "hours; download what should be kept. Geometry tools take them back as inputs by these names.")
