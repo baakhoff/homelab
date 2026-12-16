@@ -1,0 +1,79 @@
+Third-party notices for the geometry image
+========================================================================
+
+This image passes on the following software, each as published, none of
+it modified. Licence texts are in the places named; nothing here replaces
+them.
+
+Blender (bpy 4.5.17)
+------------------------------------------------------------------------
+
+The Python package bpy 4.5.17, installed from PyPI as published, is
+Blender built as a Python module by the Blender Foundation. Blender is
+licensed under the GNU General Public License, version 3 or later. The
+wheel carries neither the licence nor the source, so this image carries
+both, beside this file in /usr/share/doc/geometry/blender/:
+
+  COPYING               Blender's licence statement
+  GPL3-license.txt      the GNU General Public License, version 3
+  license.md            the licences, versions and copyright notices of
+                        the libraries bpy bundles
+  blender-4.5.17.tar.xz Blender's source release of the same version,
+                        https://download.blender.org/source/blender-4.5.17.tar.xz
+                        SHA-256 05ce0568b7a9d0d21b9a67ed877f2f8f3a6fa8fa7d97cd64ca462069e5872722
+
+The first three files are taken unchanged from that archive. Inside it,
+build_files/build_environment/cmake/versions.cmake names the upstream
+source, version and checksum of each library bpy bundles.
+
+Python packages
+------------------------------------------------------------------------
+
+Installed from PyPI as published wheels, at the versions in
+requirements-art.txt, requirements-cad.txt and requirements-mesh.txt
+(`pip list` in the image shows them). Each keeps its licence text in its
+*.dist-info directory under /usr/local/lib/python3.11/site-packages/,
+except where noted.
+
+  cadquery            Apache-2.0
+  cadquery-ocp        Apache-2.0; bundles OpenCascade (LGPL-2.1), VTK
+                      (BSD-3-Clause), FreeImage, FreeType and other
+                      libraries, each named with its licence and the
+                      conda-forge package it came from in LICENSES_bundled
+  casadi              LGPL-3.0-or-later; it bundles IPOPT and other
+                      solvers, whose licences are in casadi/include/licenses/
+  certifi             MPL-2.0
+  charset-normalizer  MIT
+  cython              Apache-2.0 (licence text: https://github.com/cython/cython)
+  ezdxf               MIT
+  fonttools           MIT
+  idna                BSD-3-Clause
+  manifold3d          Apache-2.0
+  multimethod         Apache-2.0
+  nlopt               MIT and LGPL-2.1-or-later: its LICENSE explains that
+                      the compiled library falls under the LGPL because of
+                      the Luksan routines it includes
+  nptyping            MIT
+  numpy               BSD-3-Clause, with the bundled libraries in LICENSE.txt
+  path                MIT
+  pillow              MIT-CMU
+  pyparsing           MIT
+  requests            Apache-2.0
+  rtree               MIT
+  scipy               BSD-3-Clause, with the bundled libraries in LICENSE.txt
+  trimesh             MIT
+  typing-extensions   PSF-2.0
+  typish              MIT
+  urllib3             MIT
+  zstandard           BSD-3-Clause
+
+An engine that adds a package adds it here.
+
+The base image
+------------------------------------------------------------------------
+
+Debian 13 (trixie) from the official python:3.11.18-slim-trixie image,
+with CPython 3.11.18 under the Python Software Foundation License
+(/usr/local/lib/python3.11/LICENSE.txt). Each Debian package, including
+the OpenGL and X11 client libraries added for bpy and cadquery-ocp, keeps
+its copyright and licence in /usr/share/doc/<package>/copyright.

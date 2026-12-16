@@ -1,0 +1,226 @@
+# Builds images/geometry - the lab's shared geometry worker with its mesh,
+# CAD and Blender engines - and tests it before publishing it to GHCR,
+# tagged with the Dockerfile's ARG GEOMETRY_VERSION. Pull requests only
+# build and test: every test in images/geometry/tests runs inside the
+# image with no network, and the real worker, started with no network, a
+# read-only root and no capabilities, answers the contract's minimal
+# examples over loopback. A push to main that changes images/geometry, or
+# a manual run on main, also scans and may publish the tested image.
+# Production tags are write-once through this workflow.
+name: geometry image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - images/geometry/**
+      - .github/workflows/geometry-image.yml
+  pull_request:
+    paths:
+      - images/geometry/**
+      - .github/workflows/geometry-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # The CI checks run in this image rather than on the runner, so their
+      # Python is pinned like the rest of the lab's (images/lab-mcp).
+      PYTHON_IMAGE: python:3.13.18-slim-trixie
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the image
+        run: |
+          docker build --tag geometry:tested \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            images/geometry
+
+      # The worker, the notices, and Blender's licence and source are in
+      # the image; the tests and the CI checks are not.
+      - name: Check what the image holds
+        run: |
+          blender=$(sed -n 's/^ARG BLENDER_VERSION=//p' images/geometry/Dockerfile)
+          test -n "$blender"
+          docker create --name geometry-files geometry:tested
+          docker export geometry-files | tar -t | sed 's#^\./##; s#^/##' > "$RUNNER_TEMP/files"
+          docker rm geometry-files
+          for f in app/geometry_worker/__main__.py \
+                   usr/share/doc/geometry/THIRD-PARTY-NOTICES \
+                   usr/share/doc/geometry/blender/COPYING \
+                   usr/share/doc/geometry/blender/GPL3-license.txt \
+                   usr/share/doc/geometry/blender/license.md \
+                   "usr/share/doc/geometry/blender/blender-$blender.tar.xz"; do
+            grep -qx "$f" "$RUNNER_TEMP/files" || { echo "missing: $f"; exit 1; }
+          done
+          for d in app/tests/ app/ci/; do
+            if grep -q "^$d" "$RUNNER_TEMP/files"; then echo "built into the image: $d"; exit 1; fi
+          done
+
+      - name: Check how the image starts
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' geometry:tested)" = 10001:10001
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' geometry:tested)" = '["python","-m","geometry_worker"]'
+          test "$(docker image inspect --format '{{range .Config.Env}}{{if eq . "HOME=/tmp"}}set{{end}}{{end}}' geometry:tested)" = set
+
+      # The CI checks' own tests (against a stand-in worker on loopback)
+      # and the Dockerfile and workflow tests. Test-only packages go into
+      # this disposable container, never into the image.
+      - name: Run the tests of the CI checks
+        run: |
+          docker run --rm \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --workdir /src \
+            "$PYTHON_IMAGE" sh -ec '
+              python -m pip install --user --no-cache-dir --quiet -r images/geometry/ci/requirements.txt
+              python -m pytest -q -p no:cacheprovider images/geometry/ci
+            '
+
+      # pytest goes into a local image on top of the tested one, made now:
+      # the tests then run with no network to install anything with.
+      - name: Build a test image on top
+        run: |
+          docker build --tag geometry:tests - <<'EOF'
+          FROM geometry:tested
+          USER root
+          RUN python -m pip install --no-cache-dir pytest==9.2.0 && python -m pip check
+          USER 10001:10001
+          EOF
+
+      # Every runtime and engine test, with the real bpy, CadQuery and mesh
+      # libraries, as the pod would run them. A test that skips did not
+      # run, so a skip fails the step.
+      - name: Run every test in images/geometry/tests inside the image
+        run: |
+          docker run --rm \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,size=2g,mode=1777 \
+            --user 10001:10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 6g \
+            --cpus 4 \
+            --pids-limit 1024 \
+            --mount "type=bind,src=$PWD/images/geometry/tests,dst=/app/tests,readonly" \
+            geometry:tests sh -ec '
+              python -m pytest -q -p no:cacheprovider -rs tests > /tmp/pytest.txt || { cat /tmp/pytest.txt; exit 1; }
+              cat /tmp/pytest.txt
+              if grep -qi skipped /tmp/pytest.txt; then echo "a test skipped in the image"; exit 1; fi
+            '
+
+      # The real worker, started as the pod will be: its own user, a
+      # read-only root with /tmp as its only writable place, no
+      # capabilities, the pod's CPU and memory - and no network at all. The
+      # checks join its network namespace and reach it on loopback.
+      - name: Start the worker with no network
+        run: |
+          docker run --detach --name geometry-worker \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,size=2g,mode=1777 \
+            --user 10001:10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 6g \
+            --cpus 4 \
+            --pids-limit 1024 \
+            geometry:tested
+
+      - name: Check the worker over HTTP
+        run: |
+          docker run --rm \
+            --network container:geometry-worker \
+            --read-only \
+            --mount "type=bind,src=$PWD/images/geometry/ci,dst=/ci,readonly" \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            "$PYTHON_IMAGE" \
+            python /ci/worker_checks.py http://127.0.0.1:8080 \
+              --startup-timeout 120 --timeout 60 --job-timeout 600
+
+      # The worker logs metadata only, never a request's params or files.
+      - name: Show the worker's log and state
+        if: always()
+        run: |
+          docker logs geometry-worker || true
+          docker inspect --format 'running={{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' geometry-worker || true
+
+      # The publish job can only get the image after the checks pass. It
+      # pushes this image rather than building a different one.
+      - name: Save the tested image
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: docker save --output "$RUNNER_TEMP/geometry.tar" geometry:tested
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        with:
+          name: geometry-image
+          path: ${{ runner.temp }}/geometry.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: test
+    concurrency:
+      group: geometry-production-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the image version
+        id: version
+        run: |
+          version=$(sed -n 's/^ARG GEOMETRY_VERSION=//p' images/geometry/Dockerfile)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: geometry-image
+          path: ${{ runner.temp }}
+
+      - name: Check whether the production tag already exists
+        id: release_tag
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEOMETRY_VERSION: ${{ steps.version.outputs.version }}
+        run: python3 images/geometry/ci/check_ghcr_tag.py
+
+      # A critical CVE with a fix blocks a new tag. Scan the Docker archive
+      # from the test job, mounted explicitly from the runner's temp path.
+      - name: Scan for critical CVEs with a fix
+        if: steps.release_tag.outputs.absent == 'true'
+        run: |
+          docker run --rm \
+            --mount "type=bind,src=$RUNNER_TEMP/geometry.tar,dst=/scan/geometry.tar,readonly" \
+            mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+            image --input /scan/geometry.tar --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+
+      - uses: docker/login-action@v4
+        if: steps.release_tag.outputs.absent == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the tested image
+        if: steps.release_tag.outputs.absent == 'true'
+        env:
+          GEOMETRY_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/geometry:$GEOMETRY_VERSION"
+          docker load --input "$RUNNER_TEMP/geometry.tar"
+          docker tag geometry:tested "$image"
+          docker push "$image"
