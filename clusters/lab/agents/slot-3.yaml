@@ -22,7 +22,8 @@ spec:
   storageClassName: ceph-block
   resources:
     requests:
-      storage: 20Gi
+      # Expand this PVC in place, not the Ceph OSDs. The PVC cannot be shrunk.
+      storage: 30Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
