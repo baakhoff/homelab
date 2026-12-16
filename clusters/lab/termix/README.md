@@ -221,13 +221,88 @@ lab-mcp gives the local agent no shell anywhere, and Termix would be one
 on every server. How a host is doing is already there: `metrics` reads
 Prometheus, which watches every one of these machines.
 
+## Memory
+
+Termix 26.11.3 leaks memory: the container grows until the 3 GiB limit in
+`deployment.yaml` kills it, and every open session goes with it
+([upstream #1981](https://github.com/Termix-SSH/Termix/issues/1981)).
+26.12.0 frees finished plugin streams and requests whose browser went
+away. 26.12.1, in a container nearly out of memory, stops plugins nobody
+uses before starting another. Its other change, stopping only a plugin's
+process at the limit instead of the whole server, likely does not apply
+here: on cgroup v2 the kubelet kills all of a container's processes
+together by default, and `hosts/nodes/k3s-config.yaml` does not change
+that (the nodes' cgroup version has not been checked). #1981 was reopened
+for 26.12.1, so this is a mitigation to watch, not a proven fix. The limit
+stays 3 GiB.
+
+26.12.0 also added `KILL` to the capabilities in upstream's compose file.
+The container's first process is a root launcher that runs core and each
+plugin as users of their own, and signalling another user's process needs
+`KILL`. Without it 26.11.3 could not pass a stop on to core, which then
+skipped its final save of the database; 26.12.1 falls back to sending the
+signal as that process's own user, and with `KILL` sends it directly. It
+reaches only this container's processes (no host PID namespace) and Pod
+Security `baseline` allows it. Nothing else changes: no `NET_ADMIN`, no
+host access.
+
+### Moving from 26.11.3
+
+**Before the merge.**
+
+- `Recreate` stops the old pod before the new one starts: every terminal,
+  transfer and tunnel drops, and the page is down until the new pod is
+  ready. Pick a quiet moment.
+- The pod being stopped is 26.11.3 without `KILL`, so its stop will likely
+  skip the final save and end in a kill after Kubernetes' default 30-second
+  grace period. 26.11.3 can hold a change in memory for up to five minutes
+  before writing it: make no changes in Termix in the last five minutes.
+  Even with `KILL`, a clean save is not guaranteed.
+- Check that last night's snapshot of `termix/termix-data` exists, from the
+  snapshot list rather than a finished Job (`clusters/lab/backup/README.md`,
+  "Verification"). It is the undo.
+
+**After the merge.** The claim `termix-data` stays as it is and the new pod
+mounts it; 26.12.1 may migrate the database at its first start.
+
+```bash
+kubectl -n termix rollout status deploy/termix --timeout=10m
+```
+
+It prints `successfully rolled out`. Then:
+
+```bash
+kubectl -n termix get pod -l app.kubernetes.io/name=termix -o jsonpath='{range .items[*]}{.metadata.name} {.spec.containers[0].image} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount} last={.status.containerStatuses[0].lastState.terminated.reason}{"\n"}{end}'
+```
+
+One pod, `termix:26.12.1`, `ready=true`, `restarts=0`, `last=` empty. In
+the browser: sign in through Pocket ID, open a terminal and the file manager
+on one host and look at its stats. In the Plugins tab the plugins run and
+the telemetry plugin is still off; the Kubernetes plugin, if installed,
+lists pods. 26.12.0 tightened what plugins may read and run: a plugin asking
+for a permission after the move is that change.
+
+**Over the next day or more**, in Grafana's Explore on Prometheus,
+`container_memory_working_set_bytes{namespace="termix", container="termix"}`:
+a line that keeps climbing towards 3 GiB is the leak still there; one that
+falls back as plugins go idle is the mitigation working. The `get pod`
+command above should still print `restarts=0`; `last=OOMKilled` means it
+reached the limit again.
+
+**Rolling back** is not only a revert. 26.12.1 may have migrated the
+database and updated plugins on the volume, which 26.11.3 may not read. The
+undo is the revert plus a restore of `termix-data` from the snapshot taken
+before the merge (`clusters/lab/backup/README.md`, "Restoring"), losing
+what changed since. A restore of this volume has not been tested.
+
 ## Things to know
 
 - **Locked out?** If Pocket ID is down there is no other way in: the
   password form is off. `ALLOW_PASSWORD_LOGIN: "true"` in
   `deployment.yaml` brings it back for an account that has a password.
 - **Upgrades:** Renovate opens a PR for each release; Termix migrates its
-  database when the new version starts. The nightly backup is the undo.
+  database when the new version starts. The nightly backup is the undo; a
+  restore of this volume has not been tested (Memory, "Rolling back").
 - **Restart:** `kubectl -n termix delete pod -l app.kubernetes.io/name=termix`
 
 ## Backup
