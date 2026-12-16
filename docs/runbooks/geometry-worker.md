@@ -118,7 +118,16 @@ next:
    offering the tools; restart the Hermes gateway so the agent drops them.
 3. `replicas: 0` in `clusters/lab/geometry/deployment.yaml`. The pod is
    deleted; a job still running ends as lost. Nothing else is lost: the
-   worker keeps nothing.
+   worker keeps nothing. Off means no pod at all, a terminating one
+   included, so wait for that:
+
+   ```bash
+   kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --timeout=2m
+   ```
+
+   It returns within seconds: the grace period is 15 seconds. If it times
+   out, a pod is held by a node that stopped answering; see "When a
+   replacement is ambiguous".
 
 To turn it off for good, a fourth commit removes `clusters/lab/geometry/`,
 the geometry egress rule in `clusters/lab/lab-mcp/networkpolicy.yaml` and
@@ -135,17 +144,71 @@ A worker that misbehaves is stopped at once with:
 
 ```bash
 kubectl -n geometry scale deploy/geometry --replicas=0
+kubectl -n geometry wait --for=delete pod -l app.kubernetes.io/name=geometry --timeout=2m
 ```
 
-Flux puts `replicas` back to what git says within ten minutes, so follow it
-straight away with commits 2 and 3 of "Turning it off". Until then the tools
-answer that the worker cannot be reached.
+The pod gets SIGTERM and, 15 seconds later at most, is killed with the job
+it was running. Flux puts `replicas` back to what git says within ten
+minutes, so follow it straight away with commits 2 and 3 of "Turning it
+off". Until then the tools answer that the worker cannot be reached.
+
+## When a replacement is ambiguous
+
+`Recreate` orders rollouts only. A pod that is deleted, drained by kured,
+evicted under memory pressure or lost with its node is replaced at once,
+while the old one is still terminating, so for a while there can be two
+(clusters/lab/geometry/README.md, "Stopping and replacement"). Each runs
+at most one job; neither knows the other's.
+
+Signs: more than one geometry pod, a pod in `Terminating` or `Unknown`, or a
+tool reporting that the worker does not know a job it was following.
+
+1. Look at the pods and their nodes:
+
+   ```bash
+   kubectl -n geometry get pods -o wide
+   kubectl get nodes
+   ```
+
+2. **The old pod is `Terminating` on a `Ready` node.** A normal handover;
+   it is gone within the 15-second grace period. Nothing to do. If it stays
+   for minutes on a node that is `Ready`, the kubelet is stuck on it:
+   `kubectl -n geometry describe pod <old pod>` says why.
+3. **The old pod is `Terminating` or `Unknown` on a `NotReady` node.** The
+   node is lost, and the pod on a `Ready` node is the worker. The old one is
+   not ready, so it gets no new jobs. If the node may come back, leave it:
+   its kubelet kills the pod when it returns. Only once the node is known to
+   be off, remove the record:
+
+   ```bash
+   kubectl -n geometry delete pod <old pod> --grace-period=0 --force
+   ```
+
+   That deletes the API object, not the process. On a node that is in
+   fact still running, the old worker would run on until the node rejoins;
+   it reaches nothing and keeps nothing, but holds that node's memory. So
+   never force it while the node may be up.
+4. **Still unsure, or exactly one is wanted now:** go through zero. Run the
+   emergency stop above and wait until no geometry pod is left, removing
+   one held by a node only as in step 3. Then put back the one replica git
+   says, at once or within ten minutes:
+
+   ```bash
+   flux reconcile kustomization flux-system --with-source
+   ```
+
+5. **The jobs.** Count every job that was running across the replacement as
+   lost, whatever its last state said. A job has no effect outside its pod,
+   so running it again is safe. A package save to Manyfold that was cut off
+   is the exception: check it with `models_package_verify` before repeating
+   it.
 
 ## Verification checklist
 
 Switched off (after the first merge, and after turning it off):
 
 - [ ] `kubectl -n geometry get deploy geometry` shows `0/0`.
+- [ ] `kubectl -n geometry get pods` finds no pod, not even a `Terminating` one.
 - [ ] `kubectl get priorityclass geometry` shows `-50`.
 - [ ] lab-mcp's pod has an empty `GEOMETRY_WORKER_URL`:
       `kubectl -n lab-mcp get deploy lab-mcp -o jsonpath='{.spec.template.spec.containers[0].env}'`.
@@ -154,6 +217,8 @@ Switched off (after the first merge, and after turning it off):
 Switched on:
 
 - [ ] `kubectl -n geometry rollout status deploy/geometry --timeout=10m` succeeds.
+- [ ] `kubectl -n geometry get pods -o wide` shows exactly one pod, on a
+      `Ready` node, and none `Terminating`.
 - [ ] The pod's priority reads `geometry -50`, and its restart count is 0.
 - [ ] `curl -fsS http://127.0.0.1:8080/health` answers through the
       port-forward.

@@ -35,9 +35,9 @@ The worker is held in the way Sculta's is:
 - **Nothing to take:** no service-account token, no Secret, no volume but a
   4 GiB `emptyDir` at `/tmp`, a read-only root, no capabilities, Pod
   Security restricted, its own uid.
-- **One job at a time** in a short-lived child process under a small
-  supervisor, which enforces time limits by killing the child's process
-  group.
+- **One job at a time per pod** in a short-lived child process under a
+  small supervisor, which enforces time limits by killing the child's
+  process group.
 
 What is new is how it shares the nodes:
 
@@ -49,8 +49,18 @@ What is new is how it shares the nodes:
   every service at 0, above the agent pods at -100, which stay the first to
   go (0006). Under memory pressure a running job is evicted before any
   service, and the worker never moves another pod to make room.
-- **One replica at most, replaced rather than doubled** (`Recreate`), so two
-  6 GiB pods never coexist.
+- **One replica, and `Recreate` for rollouts**, so changing the image or
+  the spec never runs old and new side by side. That is all `Recreate`
+  fences. A pod deleted, drained, evicted or lost with its node is replaced
+  by its ReplicaSet at once, while the old one is still terminating, so
+  "one job at a time" holds per pod, not for the Service. The overlap is
+  kept short rather than prevented: a 15-second grace period, after which
+  the runtime kills the container and the job with it. A pod held by a
+  node that stopped answering stays until the node returns or the owner
+  removes it, by the runbook's steps for an ambiguous replacement. Strict
+  at-most-one would take a StatefulSet's identity, and with it waiting for
+  a lost node before any replacement; a worker that keeps nothing and
+  reaches nothing does not need that, and should not wait for it.
 - **Shipped off, turned on by the owner.** The Deployment has zero replicas
   and lab-mcp's `GEOMETRY_WORKER_URL` is empty. Turning it on is two
   commits, worker first, then the address; turning it off is the reverse
@@ -69,6 +79,13 @@ What is new is how it shares the nodes:
 - No backup and no storage to look after.
 - A rollout or an emergency stop leaves the tools without a worker until
   the new pod is ready; a job running at that moment is lost.
+- Any other replacement can briefly give two workers, each with its own
+  job and its own 6 GiB ceiling: up to 15 seconds after a delete, drain or
+  eviction, longer when a node is lost. Each supervisor's memory check
+  still applies on its own node. A job on the replaced pod is lost and its
+  id unknown to the new one; since a job has no effect outside its pod,
+  running it again is safe, and only a cut-off package save to Manyfold is
+  checked by reading it back before it is repeated.
 - The image is large, x86-64 only, and slow to pull the first time on each
   node.
 - Each switch is a commit, so turning it on or off takes a merge and a Flux

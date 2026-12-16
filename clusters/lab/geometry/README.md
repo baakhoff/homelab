@@ -52,11 +52,16 @@ pod's 48-hour rule. No backup entry, no PVC.
 
 ## Limits
 
-- **One job at a time.** A second one is refused (409) until the first
-  ends. The supervisor kills a job that runs past its time limit or is
-  cancelled, with its whole process group.
-- **4 cores and 6 GiB for the pod**, supervisor and job together. A job
-  that goes past the memory limit is killed with the pod; nothing is lost.
+- **One job at a time, per pod.** A second one sent to the same pod is
+  refused (409) until the first ends. The supervisor kills a job that runs
+  past its time limit or is cancelled, with its whole process group. This
+  is each supervisor's promise about its own pod, not the Service's: while
+  a replaced pod is still terminating, two pods can each run one job
+  ("Stopping and replacement" below).
+- **4 cores and 6 GiB per pod**, supervisor and job together. A job that
+  goes past the memory limit is killed inside the container, which the
+  kubelet restarts if the supervisor went with it; the job is lost, nothing
+  else is.
 - **Nothing reserved.** The pod asks for 50m and 128 MiB, what the idle
   supervisor needs, so it holds no room on a node while it waits. Before a
   job starts the supervisor checks that the node and the container have the
@@ -65,11 +70,46 @@ pod's 48-hour rule. No backup entry, no PVC.
   below every service and above the agent pods. Under memory pressure a
   running job is evicted before any service; the scheduler waits for room
   rather than moving another pod.
-- **One replica at most, replaced rather than doubled** (`Recreate`): during
-  a rollout the tools answer that the worker cannot be reached, for as long
-  as the new pod takes to become ready.
+- **One replica, never set higher.** `Recreate` keeps a rollout from
+  doubling the worker, and nothing more (below). During a rollout the tools
+  answer that the worker cannot be reached, for as long as the new pod
+  takes to become ready.
 - The request and file limits are the worker's protocol
   ([images/geometry](../../../images/geometry)).
+
+## Stopping and replacement
+
+**Stopping.** The supervisor is PID 1 in its container and gets SIGTERM;
+it should end the running job's process group and exit. The grace period is
+15 seconds, kept short on purpose: the job is lost on shutdown either way,
+so the period only bounds how long a stopping pod lingers. Past it the
+runtime kills the container, and every process in it with PID 1, the job's
+included. Nothing outlives the pod, and nothing in it was kept.
+
+**What `Recreate` does not fence.** It orders rollouts only: when the
+Deployment's template changes, the old pod is gone before a new one is
+created. Every other replacement is the ReplicaSet's, and it creates the new
+pod at once, while the old one is still terminating:
+
+| How the pod goes | The overlap |
+|---|---|
+| a rollout (an image or spec change) | none: `Recreate` waits |
+| `kubectl delete pod`, a kured drain, an eviction under node pressure | up to the 15-second grace period |
+| a container restart (liveness, out of memory) | none: same pod, restarted in place |
+| its node stops answering | about five minutes until the replacement is made, then for as long as the old pod shows `Terminating` or `Unknown`: until the node returns or the owner removes it |
+
+While two pods exist, each runs its own one job under its own 4 cores and
+6 GiB, and each supervisor's memory check still refuses a job its node
+cannot hold. The old pod is marked not ready when it starts terminating,
+and once the replacement is ready new jobs go only to it. A job that was
+running on the old pod is lost, and its id means nothing to the new one:
+lab-mcp gets a 404 or no answer for it. A job has no effect outside the pod
+that ran it, so running it again is safe. The one write that happens
+elsewhere is lab-mcp's package save to Manyfold: check it with
+`models_package_verify` before repeating a save that was cut off.
+
+What to do when it is not clear which pod is the worker: the runbook,
+"When a replacement is ambiguous".
 
 ## Its logs
 
@@ -85,5 +125,5 @@ kubectl -n geometry logs deploy/geometry --tail=50
 
 In [docs/runbooks/geometry-worker.md](../../../docs/runbooks/geometry-worker.md):
 what must exist first, the two commits that turn it on and the order they
-go in, the three that turn it off, an emergency stop, and the checks after
-each step.
+go in, the three that turn it off, an emergency stop, what to do when a
+replacement is ambiguous, and the checks after each step.

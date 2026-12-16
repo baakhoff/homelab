@@ -10,12 +10,20 @@ spec:
   # Off until the owner turns it on: zero pods, so nothing is pulled,
   # scheduled or reserved. Turning it on is a commit that makes this 1, then
   # one that gives lab-mcp the worker's address, in that order
-  # (docs/runbooks/geometry-worker.md). It is never more than 1: the
-  # supervisor runs one job at a time and a job's state lives in its pod.
+  # (docs/runbooks/geometry-worker.md). It is never set above 1. One job at
+  # a time is a promise of each supervisor about its own pod, not of the
+  # Service: a job and its result live only in the pod that ran it.
   replicas: 0
-  # The old pod stops before the new one starts, so two of them never hold
-  # 6 GiB at once. lab-mcp sees a short gap during a rollout and answers that
-  # the worker cannot be reached; a job running at that moment ends as lost.
+  # Recreate orders rollouts only: when the template changes, the old pod is
+  # gone before a new one is created, so a rollout never doubles the worker.
+  # It fences nothing else. A pod that is deleted, evicted (a kured drain,
+  # node pressure) or lost with its node is replaced by the ReplicaSet at
+  # once, while the old one is still terminating. Two pods can then exist
+  # side by side, each with its own one job and its own 6 GiB ceiling: for
+  # up to the grace period below, or, on a node that stopped answering,
+  # until that node returns or the owner removes the pod (the runbook, "When
+  # a replacement is ambiguous"). A job running on the old pod is lost
+  # either way, and its id means nothing to the new one.
   strategy:
     type: Recreate
   selector:
@@ -31,6 +39,15 @@ spec:
       automountServiceAccountToken: false
       # Below every service and never preempting (priorityclass.yaml).
       priorityClassName: geometry
+      # Stopping: SIGTERM goes to the supervisor, which is PID 1 here and
+      # should end the running job's process group and exit. A job is lost
+      # on shutdown anyway, so there is nothing to wait for; the period only
+      # bounds how long a stopping pod overlaps its replacement. A supervisor
+      # that ignores SIGTERM (PID 1 has no default handler for it) costs the
+      # whole period and no more: past it the runtime kills the container,
+      # and with PID 1 gone every process in it, the job's included, is
+      # killed too. Nothing outlives the pod.
+      terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
         # The image's USER.
@@ -90,9 +107,11 @@ spec:
             requests:
               cpu: 50m
               memory: 128Mi
-            # The ceiling for supervisor and job together. A job past it is
-            # throttled (CPU) or killed with the pod (memory); nothing is
-            # lost, because nothing is kept here.
+            # The ceiling for supervisor and job together, per pod. A job
+            # past it is throttled (CPU), or killed by the kernel inside the
+            # container (memory) - the job alone, or the whole container,
+            # which the kubelet then restarts in place. The job is lost,
+            # nothing else is, because nothing is kept here.
             limits:
               cpu: "4"
               memory: 6Gi
