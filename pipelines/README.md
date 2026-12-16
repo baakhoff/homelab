@@ -40,6 +40,7 @@ minute, so a merged change is live a minute later.
     tests/           tests for sensitive.py: `uv run --with pytest pytest pipelines/tests`
     .airflowignore   keeps Airflow's search for DAG files to dags/
     dbt/
+      README.md      geometry telemetry contract, retention and offline checks
       models/ods/    raw parsed into typed tables, one system at a time
       models/ads/    joins and aggregates across systems
       models/dm/     the tables questions and dashboards read
@@ -54,14 +55,15 @@ minute, so a merged change is live a minute later.
                                                      warehouse:  ods -> ads -> dm
 
 `raw` is the record of what arrived: the payload exactly as produced, never
-edited. Every table above it is rebuilt from it by dbt, so a model can be
-fixed and re-run at any time and the history comes out right.
+edited. dbt transforms it into the layers above. Some incremental models
+retain history beyond their immediate source's TTL and cannot be rebuilt
+from that source alone.
 
 ## The models
 
 | Layer | Models |
 |---|---|
-| `ods` | `firefly_accounts`, `firefly_transactions` (one row per split), `firefly_budgets`, `firefly_categories`, `vikunja_tasks`, `vikunja_projects`, `mealie_recipes`, `mealie_mealplans`, `mealie_shopping_items`, `paperless_documents`, `paperless_tags`, `paperless_correspondents`, `paperless_document_types`, `sparkyfitness_food_entries`, `sparkyfitness_exercise`, `sparkyfitness_measurements`, `sparkyfitness_water`, `sparkyfitness_sleep`, `dawarich_points`, `dawarich_visits`, `dawarich_places`, `outline_documents`, `outline_collections`, `immich_usage`, `immich_users`, `immich_photos`, `immich_assets`, `immich_sort_runs`, `plex_libraries`, `plex_plays`, `telegram_chats`, `telegram_messages`, `proton_messages`, `proton_attachments`, `vk_messages`, `vk_conversations`, `vk_audio`, `vk_items`, `google_gmail_messages`, `google_gmail_bodies`, `google_gmail_labels`, `google_fit_daily`, `google_fit_sessions`, `google_keep_notes`, `google_chat_messages`, `google_pay_transactions`, `google_maps_places`, `google_saved_items`, `google_takeout_records`, `google_calendars`, `google_calendar_events`, `google_contacts`, `google_contact_groups`, `google_tasks`, `google_drive_files`, `google_activity`, `google_chrome_history`, `garmin_daily`, `garmin_sleep`, `garmin_activities`, `garmin_weigh_ins`, `garmin_fit_sessions`, `garmin_fit_records`, `garmin_records`, `garmin_firmware_history`, `steam_games`, `steam_playtime_daily`, `steam_achievements`, `steam_friends`, `steam_records`, `bambu_prints`, `bambu_print_filaments`, `bambu_printers`, `karakeep_bookmarks`, `karakeep_highlights`, `karakeep_tags`, `bmm_profiles`, `bmm_accounts`, `bmm_posts`, `bmm_post_targets`, `bmm_audit`, `bmm_tokens`, `forgejo_repos`, `forgejo_commits`, `searxng_searches`, `sculta_runs`, `ha_states`, `logs`, `k8s_events`, `manyfold_models`, `manyfold_model_files`, `manyfold_creators`, `manyfold_collections` |
+| `ods` | `firefly_accounts`, `firefly_transactions` (one row per split), `firefly_budgets`, `firefly_categories`, `vikunja_tasks`, `vikunja_projects`, `mealie_recipes`, `mealie_mealplans`, `mealie_shopping_items`, `paperless_documents`, `paperless_tags`, `paperless_correspondents`, `paperless_document_types`, `sparkyfitness_food_entries`, `sparkyfitness_exercise`, `sparkyfitness_measurements`, `sparkyfitness_water`, `sparkyfitness_sleep`, `dawarich_points`, `dawarich_visits`, `dawarich_places`, `outline_documents`, `outline_collections`, `immich_usage`, `immich_users`, `immich_photos`, `immich_assets`, `immich_sort_runs`, `plex_libraries`, `plex_plays`, `telegram_chats`, `telegram_messages`, `proton_messages`, `proton_attachments`, `vk_messages`, `vk_conversations`, `vk_audio`, `vk_items`, `google_gmail_messages`, `google_gmail_bodies`, `google_fit_daily`, `google_fit_sessions`, `google_keep_notes`, `google_chat_messages`, `google_pay_transactions`, `google_maps_places`, `google_saved_items`, `google_takeout_records`, `google_calendars`, `google_calendar_events`, `google_contacts`, `google_contact_groups`, `google_tasks`, `google_drive_files`, `google_activity`, `google_chrome_history`, `garmin_daily`, `garmin_sleep`, `garmin_activities`, `garmin_weigh_ins`, `garmin_fit_sessions`, `garmin_fit_records`, `garmin_records`, `garmin_firmware_history`, `steam_games`, `steam_playtime_daily`, `steam_achievements`, `steam_friends`, `steam_records`, `bambu_prints`, `bambu_print_filaments`, `bambu_printers`, `karakeep_bookmarks`, `karakeep_highlights`, `karakeep_tags`, `bmm_profiles`, `bmm_accounts`, `bmm_post_targets`, `bmm_audit`, `bmm_tokens`, `forgejo_repos`, `forgejo_commits`, `searxng_searches`, `sculta_runs`, `geometry_runs`, `ha_states`, `logs`, `k8s_events`, `manyfold_models`, `manyfold_model_files`, `manyfold_creators`, `manyfold_collections` |
 | `ads` | `finance_daily`, `ha_numeric_hourly`, `ha_activity_daily`, `logs_hourly`, `k8s_events_daily`, `tasks_daily`, `documents_daily`, `meals_daily`, `nutrition_daily`, `location_daily`, `telegram_daily`, `google_daily`, `people`, `chat_media` |
 | `dm` | `finance_monthly`, `home_sensors_daily`, `cluster_daily`, `household_daily` |
 
@@ -105,6 +107,11 @@ Seven patterns cover the sources:
   from replacing the archive on `--full-refresh`. If the table is lost or
   dropped, runs that have expired from `ods.logs` cannot be rebuilt from
   it; recover them from a warehouse backup that contains the archive.
+  [`ods.geometry_runs`](dbt/README.md#geometry-tool-telemetry-odsgeometry_runs)
+  also keeps one row per call, with operational metadata only. Its incremental
+  source window starts 48 hours before its stored ingestion watermark; it
+  deduplicates against the entire archive. See the model guide for backfills,
+  schema changes, and offline checks.
 
 Money stays in its own currency everywhere: nothing sums dinars and euros
 into one number (`dm.household_daily` carries a currency -> amount map).

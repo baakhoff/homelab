@@ -20,7 +20,20 @@
 {% macro uint64(raw) -%}
   case when match({{ raw }}, '^[0-9]{1,19}$') then toUInt64OrNull({{ raw }}) end
 {%- endmacro %}
-with lines as (
+with candidates as (
+  select ts, ingested_at, body
+  from {{ ref('logs') }}
+  prewhere namespace = 'lab-mcp'
+    and container = 'lab-mcp'
+    {% if is_incremental() %}
+    -- Inclusive and anchored to the target, not wall time. An empty target has no cutoff.
+    and ingested_at >= coalesce(
+      (select subtractHours(maxOrNull(ingested_at), 48) from {{ this }}), ingested_at
+    )
+    {% endif %}
+    -- core.log emits the event first with json.dumps's default separators.
+    and startsWith(body, '{"event": "lab-mcp",')
+), lines as (
   select
     ts,
     ingested_at,
@@ -28,10 +41,8 @@ with lines as (
     JSONExtractRaw(body, 'ok') as ok_json,
     JSONExtractRaw(body, 'ms') as ms_json,
     JSONExtractRaw(body, 'run') as run
-  from {{ ref('logs') }}
-  where namespace = 'lab-mcp'
-    and container = 'lab-mcp'
-    and JSONExtractString(body, 'event') = 'lab-mcp'
+  from candidates
+  where JSONExtractString(body, 'event') = 'lab-mcp'
     and JSONExtractString(body, 'tool') in ('{{ tools | join("', '") }}')
 ), fields as (
   select
@@ -58,7 +69,7 @@ with lines as (
     and ok_json in ('true', 'false')
     and duration_ms is not null
     {% if is_incremental() %}
-    -- Do not watermark on ingested_at: a newly visible row can tie or precede it.
+    -- Replay of an old ID can arrive inside the lookback. Check the entire archive.
     and run_id not in (select run_id from {{ this }})
     {% endif %}
 )
@@ -77,7 +88,7 @@ select
   ) then raw_failure_kind end as failure_kind,
   case when match(raw_worker_status, '^[1-5][0-9]{2}$') then toUInt16OrNull(raw_worker_status) end as worker_status,
   -- The client's short-code pattern also accepts a private slug or basename.
-  -- Keep only recognized literals, never arbitrary worker-supplied text.
+  -- Unknown codes are intentionally discarded, even when they match the short-code pattern.
   case when raw_worker_error in ('not_found', 'busy', 'admission', 'invalid_params', 'too_large', 'internal')
     then raw_worker_error end as worker_error,
   {% for key, column in counters -%}
