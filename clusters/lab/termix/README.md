@@ -221,13 +221,114 @@ lab-mcp gives the local agent no shell anywhere, and Termix would be one
 on every server. How a host is doing is already there: `metrics` reads
 Prometheus, which watches every one of these machines.
 
+## Memory
+
+On 26.11.3 the container's memory grows until it reaches the 3 GiB limit
+in `deployment.yaml` and is OOM-killed, taking every open session with it.
+[Upstream #1981](https://github.com/Termix-SSH/Termix/issues/1981) reports
+the same growth in 26.11.3; what holds the memory here is not known.
+26.12.0 frees finished plugin streams and requests whose browser went
+away. 26.12.1, in a container nearly out of memory, stops plugins nobody
+uses before starting another. Its other change, stopping only a plugin's
+process at the limit instead of the whole server, may not help here: on
+cgroup v2 Kubernetes can kill all of a container's processes together,
+and what these nodes do has not been checked. #1981 was reopened for
+26.12.1, so this is a mitigation to watch, not a proven fix. The limit
+stays 3 GiB.
+
+26.12.0's notes say that with every capability dropped, stopping the
+container skipped the final save; upstream's compose file adds `KILL` for
+it. The container's first process is a root launcher that runs core and
+each plugin as users of their own, and signalling another user's process
+needs `KILL`. 26.12.1 falls back to sending the signal as that process's
+own user; with `KILL` it sends it directly. It reaches only this
+container's processes (no host PID namespace) and Pod Security `baseline`
+allows it. Nothing else changes: no `NET_ADMIN`, no host access.
+
+### Moving from 26.11.3
+
+**Before the merge.**
+
+- `Recreate` stops the old pod before the new one starts: every terminal,
+  transfer and tunnel drops, and the page is down until the new pod is
+  ready. Pick a quiet moment.
+- The pod being stopped is 26.11.3 without `KILL`: its stop will likely
+  skip the final save and end in a kill when the grace period runs out
+  (none is set, so Kubernetes' default). 26.11.3 writes some changes only
+  at a periodic save, every five minutes. As a precaution, make no changes
+  in Termix for five minutes before the merge; it lowers the risk and
+  guarantees nothing.
+- From the snapshot list (`clusters/lab/backup/README.md`,
+  "Verification"), note the ID of the newest `/data/termix/termix-data`
+  snapshot. It is the rollback point: what changes after it is lost on a
+  rollback.
+
+**After the merge.** The claim `termix-data` stays and the new pod mounts
+it; at its first start 26.12.1 changes the database's schema (its SQLite
+migrations 0080 and 0081).
+
+```bash
+kubectl -n termix rollout status deploy/termix --timeout=10m
+```
+
+It prints `successfully rolled out`. Then:
+
+```bash
+kubectl -n termix get pod -l app.kubernetes.io/name=termix -o jsonpath='{range .items[*]}{.metadata.name} {.spec.containers[0].image} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount} last={.status.containerStatuses[0].lastState.terminated.reason}{"\n"}{end}'
+```
+
+One pod, image exactly `ghcr.io/termix-ssh/termix:26.12.1`, `ready=true`,
+`restarts=0`, `last=` empty. `ready` only says the port answers, and nginx
+starts before the backend, so the browser is the test: sign in through
+Pocket ID, open a terminal and the file manager on one host and look at its
+stats. In the Plugins tab the plugins run and the telemetry plugin is still
+off; the Kubernetes plugin, if installed, lists pods. 26.12.0 tightened
+what plugins may read and run: a plugin asking for a permission after the
+move is that change.
+
+**Over the next day or more**, in Grafana's Explore on Prometheus,
+`container_memory_working_set_bytes{namespace="termix", container="termix"}`:
+a line that keeps climbing towards 3 GiB means the growth goes on; one that
+falls back as plugins go idle suggests the mitigation works. The `get pod`
+command should still print `restarts=0`; `last=OOMKilled` means the
+container hit its limit again. Neither says what holds the memory.
+
+**Rolling back** needs a restore, not only a revert: 26.11.3 does not know
+26.12.1's schema. Keep `termix-data` untouched and in `pvc.yaml`: Flux
+prunes, and `ceph-block` deletes the data of a removed claim.
+
+1. Add a fresh claim beside it in `pvc.yaml` (say `termix-data-restored`,
+   `ceph-block`, 2Gi), nothing else, and merge that.
+2. Restore the noted ID into it as in the backup README's "Restoring",
+   step 2, but with
+   `restore <ID>:/data/termix/termix-data --target /restore`, never
+   `latest` (by then 26.12.1's data). The files then sit at the claim's
+   root, where Termix reads them, not under `data/termix/termix-data/`:
+   `db.sqlite.encrypted` must be at the top. Count them as in its step 3
+   with `d=/restore`, then delete the Job.
+3. Keys: the copy opens only with the `DATABASE_KEY` and `ENCRYPTION_KEY`
+   it was saved with, so `git log -- clusters/lab/termix/secret.sops.yaml`
+   must show no change since the snapshot.
+4. One change, so 26.11.3 never starts on the migrated claim: the image
+   back to `26.11.3` without `KILL`, `claimName` on the fresh claim, and
+   the fresh claim instead of `termix/termix-data` in `BACKUP_TARGETS`
+   (`clusters/lab/backup/cronjob-backup.yaml`) and the backup README's
+   table.
+5. Then open a terminal on a host with a saved key or password (the keys
+   work), and after the next nightly run check the snapshot list for the
+   fresh claim's path.
+
+Changes made after the snapshot are lost. A restore of this volume has not
+been tested.
+
 ## Things to know
 
 - **Locked out?** If Pocket ID is down there is no other way in: the
   password form is off. `ALLOW_PASSWORD_LOGIN: "true"` in
   `deployment.yaml` brings it back for an account that has a password.
 - **Upgrades:** Renovate opens a PR for each release; Termix migrates its
-  database when the new version starts. The nightly backup is the undo.
+  database when the new version starts. The nightly backup is the undo; a
+  restore of this volume has not been tested (Memory, "Rolling back").
 - **Restart:** `kubectl -n termix delete pod -l app.kubernetes.io/name=termix`
 
 ## Backup

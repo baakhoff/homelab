@@ -32,15 +32,17 @@ spec:
           # The standard image: the terminal, files, stats, Docker, tunnels
           # and single sign-on. `-full` adds some fifty plugins this does not
           # need.
-          image: ghcr.io/termix-ssh/termix:26.11.3
+          image: ghcr.io/termix-ssh/termix:26.12.1
           # Upstream's own settings (docker/docker-compose.yml): root at the
           # start for the hand-over to its user, with only the capabilities
-          # that needs.
+          # that needs. KILL since 26.12.0: the root launcher signals core
+          # and the plugins, which run as other users, so a stop reaches
+          # them. Only this container's processes - no host PID namespace.
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
-              add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+              add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
           env:
             - name: PORT
               value: "8080"
@@ -122,7 +124,7 @@ spec:
           # own (up to 256 MiB each, upstream's default). Right after the
           # first sign-in 18 plugins ran at once, 1.4 GB together, against a
           # first limit of 1.5 GiB; Termix stops a plugin unused for ten
-          # minutes, so most of the time it is far below this.
+          # minutes. 26.11.3 still grew to this limit (README, "Memory").
           resources:
             requests:
               cpu: 50m
