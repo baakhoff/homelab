@@ -5,77 +5,62 @@ metadata:
   namespace: agents
 spec:
   hard:
-    # Raised from node01's numbers, which is what that copy's comment said to
-    # do once the three-node cluster existed. Raised again for eight pods when
-    # the general slots landed, to nine for slot-4, and back to eight when the
-    # BiD pod went.
+    # Raised from node01's numbers once the three-node cluster existed, grown
+    # with each pod that landed (eight agent pods and the backup's slot at
+    # most), and cut to two agent pods when the other six agent homes were
+    # retired: their work moved off the cluster, and slot-2 and slot-3 are
+    # what is left.
     #
-    # The arithmetic is deliberately EIGHT times the per-pod shape in
-    # homelab.yaml - 250m and 512Mi requested, 3Gi limit - so eight pods can run
-    # at once and the quota is what stops a ninth, rather than a node quietly
-    # filling up. There is no headroom in that on purpose: a pod that wants more
-    # than the per-pod shape should have to come here and say so.
+    # The arithmetic is EXACTLY what the two pods and the nightly backup's
+    # restic pod ask for, so they all run at once and the quota is what stops
+    # a fourth pod, rather than a node quietly filling up. There is no
+    # headroom in that on purpose: a new pod should have to come here and say
+    # so (docs/runbooks/agent-pods.md).
     #
-    # slot-3 came here and said so. It carries a second container, the Xray
-    # sidecar that proxies its one VPN-only remote, and a NATIVE sidecar's
-    # requests are ADDED to the pod's total rather than max()'d like an ordinary
-    # initContainer's - so the quota has to know about it or the pod is rejected
-    # at admission. Hence 50m / 64Mi / 256Mi on top of eight times the shape:
-    #   cpu     8 x 250m  + 50m   = 2050m
-    #   memory  8 x 512Mi + 64Mi  = 4160Mi
-    #   limits  8 x 3Gi   + 256Mi = 24832Mi
-    # `pods` is unchanged: a sidecar is another container, not another pod.
+    # slot-2: one container, 250m and 512Mi requested, 6Gi limit - not the
+    # old 3Gi shape, after five OOM kills at 3Gi in one afternoon (its file
+    # records the measurement).
     #
-    # slot-4 came here too. Its limit is 6Gi rather than 3Gi, after four
-    # OOM kills at 3Gi in one day - its file records the measurement - so
-    # limits.memory carries 3Gi (3072Mi) more on top of the line above:
-    #   limits  24832Mi + 3072Mi = 27904Mi
-    # Requests are unchanged: the limit is for build spikes, and idle use is
-    # under the per-pod request.
+    # slot-3: the same container after an OOM kill at 3Gi on 2026-11-04, plus
+    # the Xray sidecar that proxies its one VPN-only remote: 50m, 64Mi, 256Mi
+    # limit. A NATIVE sidecar's requests are ADDED to the pod's total rather
+    # than max()'d like an ordinary initContainer's, so the quota has to count
+    # it or the pod is rejected at admission. The pod has no ordinary
+    # initContainer that could make the max() larger.
     #
-    # The nightly backup came here last. Its restic pod runs in this namespace
-    # (beside the volume it reads, clusters/lab/backup/) one volume at a time,
-    # and with the agent pods using every slot above it was rejected at
-    # admission. One pod's room for it, at the restic Job's own shape - 100m
-    # and 256Mi requested, 1Gi limit:
-    #   pods    8 + 1               = 9
-    #   cpu     2050m   + 100m      = 2150m
-    #   memory  4160Mi  + 256Mi     = 4416Mi
-    #   limits  27904Mi + 1024Mi    = 28928Mi
-    # It is a slot for the backup, not a ninth agent: a ninth agent pod would
-    # take it, and that night's backup of the agents would fail at admission.
+    # The nightly backup: its restic pod runs in this namespace, beside the
+    # volume it reads (clusters/lab/backup/), one volume at a time, at the
+    # Job's own shape - 100m and 256Mi requested, 1Gi limit. It is a slot for
+    # the backup, not a third agent: an agent pod would take it, and that
+    # night's backup of the agents would fail at admission.
     #
-    # slot-2 followed slot-4 to 6Gi, after five OOM kills at 3Gi in one
-    # afternoon - its file records the measurement - so 3Gi more again:
-    #   limits  28928Mi + 3072Mi    = 32000Mi
+    #   pods    1     + 1              + 1     = 3
+    #   cpu     250m  + (250m + 50m)   + 100m  = 650m
+    #   memory  512Mi + (512Mi + 64Mi) + 256Mi = 1344Mi
+    #   limits  6Gi   + (6Gi + 256Mi)  + 1Gi   = 13568Mi
     #
-    # slot-3 followed, after an OOM kill at 3Gi on 2026-11-04. Its Xray
-    # sidecar's 256Mi stays as counted above:
-    #   limits  32000Mi + 3072Mi    = 35072Mi
+    # No storage line: a volume's size, slot-3's included, is not counted
+    # here, so growing a claim needs no change to this file.
     #
-    # scratch followed, after 47 OOM kills in a row at 3Gi on 2026-11-24 -
-    # its file records the loop:
-    #   limits  35072Mi + 3072Mi    = 38144Mi
-    #
-    # requests.cpu was previously "3" against a stated six times 250m, which is
-    # 1.5 - the comment and the number disagreed. Corrected here rather than
-    # scaled up, so the arithmetic above is the arithmetic in the file.
-    #
-    # limits.memory exceeds what the nodes can actually back: ~28Gi across three
-    # machines that also carry etcd, the Ceph OSDs and the mons. That
-    # overcommit is safe HERE and would not be anywhere else in this cluster,
-    # because agent pods are the only workload at negative priority - under
-    # memory pressure the kubelet evicts them first, and preemptionPolicy:
-    # Never means they never push anything else off a node to get scheduled in
-    # the first place. The quota bounds the blast radius; the priority decides
-    # who pays when the bound is optimistic.
+    # The limits are far above the requests: they are for build spikes, and
+    # idle use is under the requests. Priority makes that a risk the agents
+    # mostly carry themselves, not one they are guaranteed to carry alone.
+    # They run at -100 (priorityclass.yaml), the lowest in this repository;
+    # the geometry worker is below zero too, at -50. Under memory pressure
+    # the kubelet ranks first the pods using more memory than they request,
+    # then by priority: an agent over its requests goes before other pods over
+    # theirs, but an agent within its requests does not go first, and the
+    # kernel's OOM killer does not read priority at all. preemptionPolicy:
+    # Never means they never push anything else off a node to get scheduled.
+    # The quota bounds the blast radius; nothing here decides for certain who
+    # pays when a node cannot back a spike.
     #
     # A quota on a resource also forces every container in the namespace to
     # DECLARE that resource - a project file without requests and limits is
     # rejected at admission rather than scheduled unbounded. limits.cpu is
     # deliberately absent so containers need no CPU limit: throttling an
     # agent's build causes more mystery latency than it prevents.
-    requests.cpu: "2150m"
-    requests.memory: 4416Mi
-    limits.memory: 38144Mi
-    pods: "9"
+    requests.cpu: "650m"
+    requests.memory: 1344Mi
+    limits.memory: 13568Mi
+    pods: "3"

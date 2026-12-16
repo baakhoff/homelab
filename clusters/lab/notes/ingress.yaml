@@ -7,8 +7,9 @@
 # The price is that Outline's desktop and mobile apps cannot get through it;
 # the web app is the way in.
 #
-# The brand agent and Airflow do not come through here: they use the
-# in-cluster address with an API key (networkpolicy.yaml).
+# lab-mcp, the brand project's scheduled jobs and Airflow do not come
+# through here: they use the in-cluster address with an API key
+# (networkpolicy.yaml).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

@@ -9,17 +9,17 @@ credential.
 
     [an agent's tools] --HTTP--> [firefly-broker] --HTTP--> [Firefly /api/v1]
 
-Its callers are the `brand` agent pod (`clusters/lab/agents/brand.yaml`) and
-the tools server (`clusters/lab/lab-mcp/`).
+Its callers are the tools server (`clusters/lab/lab-mcp/`), the brand
+project's scheduled jobs (`clusters/lab/brand-jobs/`) and Airflow's
+scheduler.
 
 ## How it is reached
 
 `http://firefly-broker.firefly-broker.svc.cluster.local/v1/...` - from
-the brand pod and the tools server, and from nowhere else:
-`networkpolicy.yaml` here admits only their pods (the tools server's egress
-half is `clusters/lab/lab-mcp/networkpolicy.yaml`), and `clusters/lab/agents/networkpolicy-brand.yaml` is the matching
-egress door out of the agents namespace, which otherwise reaches nothing in
-the lab. Another agent needs a rule in both. `/v1/...` maps onto Firefly's `/api/v1/...`; the broker
+those callers, and from nowhere else: `networkpolicy.yaml` here admits only
+their pods, and each has the matching egress door in its own namespace's
+policy (the tools server's is `clusters/lab/lab-mcp/networkpolicy.yaml`).
+No agent pod gets in. `/v1/...` maps onto Firefly's `/api/v1/...`; the broker
 replaces the caller's Authorization header with the token, strips the login
 headers Firefly trusts, and forwards Firefly's response unmodified.
 
@@ -32,7 +32,7 @@ all, the broker sends JSON:API's `application/vnd.api+json`.
 
 The door: `GET`, `POST`, `PUT` and `DELETE` reach Firefly; everything else
 answers 403 from `limit_except` in the ConfigMap. Deletion is open on
-purpose - the brand pod manages the books, not just adds to them - so a
+purpose - its callers manage the books, not just add to them - so a
 delete through here is as final as one in Firefly's UI. Firefly has no
 recycle bin; the undo is the nightly backup of its volume
 (`clusters/lab/firefly/README.md`, "Backup"), so a delete loses at most a
@@ -78,7 +78,10 @@ Created once, by hand, from Firefly's own UI:
 Rotation: revoke the old token on the same page, create a new one and
 repeat step 2. Quarterly is the plan; any doubt, rotate now.
 
-## Verify, from the brand pod
+## Verify, from a caller
+
+From a pod `networkpolicy.yaml` admits. This was run from the brand agent
+pod, which is retired; no agent pod is admitted now.
 
 ```bash
 BASE=http://firefly-broker.firefly-broker.svc.cluster.local

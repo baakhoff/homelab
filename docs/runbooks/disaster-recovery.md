@@ -8,9 +8,8 @@ on them are gone — from a phone, in a hotel, on someone else's laptop. It
 contains no secrets, only an order of operations.
 
 **Do this from the workstation.** The agent pods run *in* the cluster being
-recovered, including the one that edits this repository, so none of them is
-available when it matters. See
-[agent pods](agent-pods.md#the-pod-that-edits-this-repo-runs-in-this-cluster).
+recovered, so none of them is available when it matters. See
+[agent pods](agent-pods.md#an-agent-pod-cannot-help-recover-its-own-cluster).
 
 ---
 

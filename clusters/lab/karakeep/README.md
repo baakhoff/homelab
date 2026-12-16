@@ -85,8 +85,8 @@ key the DAG uses (step 4). The page copies, screenshots and videos stay in
 Karakeep. Secrets in the text are masked on the way in, as for every source
 (`pipelines/sensitive.md`).
 
-**Who can read it:** anyone who can read `ods`, which includes the brand
-agent's `brand` user.
+**Who can read it:** anyone who can read `ods`, which includes the `brand`
+user of the brand project's scheduled jobs.
 
 ## Setup, in this order
 
@@ -182,16 +182,13 @@ new DAG until someone does - and trigger it, and after it the `warehouse`
 DAG. Until the key exists, that DAG's runs fail and nothing else is
 affected.
 
-**5. The brand agent's key.** In your own Karakeep account, Settings → API
-Keys → New, named `brand`. Karakeep's keys are not scoped: this one reads,
-saves, tags and deletes everything in your account, as you can. The pages
-saved there are text from outside the house, and brand has the open
-internet, so a page written to steer an AI could steer brand - the same
-trade as its Immich key. Put it in brand's `~/.config/brand/secrets.env` as
-`KARAKEEP_API_KEY`, with `KARAKEEP_URL=http://karakeep.karakeep.svc.cluster.local/api/v1`,
-then restart brand so it reads them:
-`kubectl -n agents delete pod -l app.kubernetes.io/name=brand`. Deleting
-the key in Karakeep takes the access back.
+**5. No longer needed: the brand agent's key.** The brand agent pod read
+and saved links with a key named `brand`, made in your own Karakeep account
+(Settings → API Keys). The pod is retired and its door here is closed
+(`networkpolicy.yaml`). Unless you gave that key to something else, delete
+it in Karakeep: its keys are not scoped, so a forgotten one can still read,
+save, tag and delete everything in your account, through the gate's API
+paths.
 
 ## Things to know
 

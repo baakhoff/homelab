@@ -9,13 +9,16 @@ HTTPS calls to Anthropic and polls for work.
 
 **Why server mode.** A pod has no terminal. `claude remote-control` is the mode
 built for that: it serves sessions to the app and does nothing else. One server
-serves many concurrent sessions, each in its own git worktree of the project.
+serves many concurrent sessions. In a pod with a repository each gets its own
+git worktree of it; a general slot has none, so its sessions share one
+directory ([Known limits](#known-limits)).
 
 **Why one pod per project.** Each one gets its own limits, its own replica
 count (0 = parked), and the scheduler places it on whichever node has room. So
 they are bounded together by the cluster, not by one node, and a node reboot
 takes down a share of them rather than all. A spread preference
-(`topologySpreadConstraints`, explained in `homelab.yaml`) keeps them from
+(`topologySpreadConstraints`, explained in the annotated template, see
+[Add a project or a slot](#add-a-project-or-a-slot)) keeps them from
 gathering on one node: their requests are small beside what they use, and on
 2026-10-30 seven of the eight sat on node04 at 88% of its memory. It applies
 when a pod is placed, so `kubectl -n agents get pods -o wide` after a node
@@ -32,6 +35,11 @@ the full trade.
 
 Manifests: `clusters/lab/agents/`. Image:
 `images/claude-agent/`.
+
+**Two pods run now: the general slots `slot-2` and `slot-3`.** The other six
+agent homes - `homelab`, `brand`, `epicurus`, `scratch`, `slot-1` and the
+parked `slot-4` - were retired, and their work moved off the cluster. What
+that removed and how to check it is in [Retire a pod](#retire-a-pod).
 
 **A pod's home directory is an RBD image, not a directory on a node.** The
 volumes take `ceph-block`, replicated across all three nodes and mapped by
@@ -50,17 +58,21 @@ writers on one filesystem.
 
 ## Add a project or a slot
 
-1. Copy the cluster's own `agents/homelab.yaml` and change the name — it appears
-   in four places (PVC, Deployment, and two label blocks) plus `PROJECT` — and
-   the resources. For a named project set `REPO_URL`; for a general slot delete
-   that env entry. A private repo cloned at startup needs a `GH_TOKEN` env from
+1. Copy `agents/slot-2.yaml` (`slot-3.yaml` for a pod with a sidecar) and
+   change the name — it appears in four places (PVC, Deployment, and two label
+   blocks) plus `PROJECT` and `claimName` — and the resources. Every field is
+   explained in the annotated template, `homelab.yaml`, retired with its pod:
+   `git show 0958c79:clusters/lab/agents/homelab.yaml`. For a named project add
+   `REPO_URL` as that file does; a general slot has none. A private repo
+   cloned at startup needs a `GH_TOKEN` env from
    a SOPS-encrypted Secret, a fine-grained token scoped to that repo; a slot
    does not, because `gh auth login` inside the pod covers every repo the
    account can see. If that clone fails the pod still comes up and says why in
    its log — it has to, because the fix is `kubectl exec` into a running
    container. Authenticate, restart the pod, and the clone is retried.
-2. Check the namespace quota first. `agents/resourcequota.yaml` sets `pods`, and
-   a pod over that number is rejected **at admission** — a Deployment that never
+2. Raise the namespace quota in the same change. `agents/resourcequota.yaml`
+   has room for exactly `slot-2`, `slot-3` and the nightly backup's restic pod,
+   and a pod over it is rejected **at admission** — a Deployment that never
    scales up plus a quota event, which reads like a scheduling problem and is
    not one.
 3. Open a PR, merge. Flux creates the volume and the pod. The pod clones the
@@ -74,7 +86,7 @@ confirmation all need a person. All of it lands on the volume, so it survives
 restarts and parking.
 
 ```bash
-kubectl -n agents exec -it deploy/homelab -- bash
+kubectl -n agents exec -it deploy/slot-2 -- bash
 ```
 
 Inside the pod, in order:
@@ -89,7 +101,7 @@ long-lived token from `claude setup-token` can only make model requests and
 cannot open Remote Control sessions.
 
 ```
-cd ~/work/homelab && claude
+cd ~/work/slot-2 && claude
 ```
 
 Accept the workspace trust dialog, then `/exit`.
@@ -127,12 +139,14 @@ Within a minute the entrypoint starts the server. Its log shows the session
 URL:
 
 ```bash
-kubectl -n agents logs deploy/homelab -f
+kubectl -n agents logs deploy/slot-2 -f
 ```
 
-What a healthy server prints: a `Connected · homelab` line, the capacity
-(`1/32` with one session), a note that new sessions get an isolated worktree,
-and a claude.ai/code link.
+What a healthy server prints: a `Connected · slot-2` line, the capacity
+(`1/32` with one session) and a claude.ai/code link. A pod with a repository
+also notes that new sessions get an isolated worktree; a general slot such as
+slot-2 runs without `--spawn worktree` (`images/claude-agent/entrypoint.sh`),
+so it has no such line and its sessions share `~/work`.
 
 Open claude.ai/code or the app: the session is listed under the project name
 with a green dot. For permission prompts on your phone, run `/config` in a
@@ -227,7 +241,7 @@ by a person — not in this repository, which is public.
 ## Park and wake
 
 ```bash
-kubectl -n agents scale deploy/homelab --replicas=0
+kubectl -n agents scale deploy/slot-2 --replicas=0
 ```
 
 and back to `1`, or use the scale control in Headlamp. An idle server costs
@@ -240,6 +254,142 @@ should stay down, change `replicas` in its file and merge. Suspending the
 Kustomization also works and is worse: it stops applying the whole cluster, and
 it does so silently.
 
+## Retire a pod
+
+Deleting a pod's manifest is final. Flux prunes the Deployment and the claim,
+and `ceph-block` deletes the volume behind a deleted claim
+(`reclaimPolicy: Delete`): the login, the checkouts, every session's
+transcript and unpushed work go with it. Reverting the change brings back the
+manifest and a new, empty claim, not the data. The backup's snapshots are
+then the only copy.
+
+Before the merge:
+
+1. Push or copy out anything that matters from the pod.
+2. Merge in a quiet window: well before the nightly backup starts (02:00,
+   Europe/Copenhagen) and never while it runs -
+   `kubectl -n backup get cronjob backup` should show `ACTIVE` `0`. A run
+   already going keeps the old list and fails on the claim it no longer
+   finds.
+3. Check that no run left anything behind:
+   `kubectl -n agents get jobs,pvc,volumesnapshots` should list no `bk-…`
+   name. The backup clears its leftovers only for names still in its list,
+   so one left for a retired volume would stay for good.
+4. Record the snapshot a restore would use. The
+   [Verification](../../clusters/lab/backup/README.md#verification) command
+   with `"args":["snapshots","--latest","1","--path","/data/agents/<name>"]`
+   prints its ID and time, which should be from the last night; with
+   `"args":["stats","<id>"]` it must print a file count and a size above
+   zero, which proves the snapshot's tree reads. A completed backup Job
+   proves neither. Keep the ID and time with the change.
+5. In the same change, take the name out of `BACKUP_TARGETS` in
+   `clusters/lab/backup/cronjob-backup.yaml` and lower
+   `agents/resourcequota.yaml`; a name left in the list fails that night's
+   backup.
+
+After it, from the workstation:
+
+```bash
+kubectl -n agents get deploy,pvc
+kubectl get pv | grep 'agents/'
+kubectl -n agents describe resourcequota agents
+```
+
+expects only the pods that are left, no volume of the retired one, and the
+quota's `Used` within its `Hard`. A retired volume still listed, `Released`
+or `Terminating`, is something to ask about; do not delete it by hand.
+
+The snapshots last only as long as the repository's rules keep them. Under
+the current forget policy (`cronjob-prune.yaml`, suspended for now) a
+dropped volume keeps its newest snapshots, because nothing newer joins their
+group. That is policy, not protection: a changed policy, a `forget` aimed at
+the path, or a lost repository takes them.
+
+### Getting files back
+
+This has never been done on an agent volume.
+[Restoring](../../clusters/lab/backup/README.md#restoring) was rehearsed on
+Grafana's volume, as root. `agents` admits only `restricted` pods, so both
+pods below run as uid and gid 1000, the owner of everything on an agent
+volume. The quota leaves room for one such pod, the backup's: run them one at
+a time, outside the nightly backup, each within 100m and 256Mi requested and
+a 1Gi limit, or admission refuses it. They reach the repository through the
+namespace's `egress-dns-and-internet`, as the nightly restic pods there do;
+no policy changes. Restore only into a claim made for it, never into one a
+pod has mounted.
+
+1. A claim `restore-<name>` in `agents`: `ceph-block`, `ReadWriteOnce`, at
+   least the retired claim's size
+   (`git show 0958c79:clusters/lab/agents/<name>.yaml`). Its bytes come out
+   of the same Ceph pool the retirement freed.
+2. This Job, with the ID recorded above, never `latest`.
+   `<id>:/data/agents/<name>` puts the volume's contents at the claim's root
+   rather than under `data/agents/<name>/`, and `fsGroup` makes the fresh
+   volume writable for uid 1000:
+
+   ```yaml
+   apiVersion: batch/v1
+   kind: Job
+   metadata:
+     name: restore-<name>
+     namespace: agents
+   spec:
+     backoffLimit: 0
+     template:
+       spec:
+         restartPolicy: Never
+         securityContext:
+           runAsNonRoot: true
+           runAsUser: 1000
+           runAsGroup: 1000
+           fsGroup: 1000
+           seccompProfile:
+             type: RuntimeDefault
+         containers:
+           - name: restic
+             image: restic/restic:0.19.1
+             args: ["restore", "<id>:/data/agents/<name>", "--target", "/restore"]
+             envFrom:
+               - secretRef:
+                   name: restic-repo
+             env:
+               - name: RESTIC_CACHE_DIR
+                 value: /tmp/restic-cache
+             securityContext:
+               allowPrivilegeEscalation: false
+               capabilities:
+                 drop: [ALL]
+             resources:
+               requests: {cpu: 100m, memory: 256Mi}
+               limits: {memory: 1Gi}
+             volumeMounts:
+               - name: target
+                 mountPath: /restore
+         volumes:
+           - name: target
+             persistentVolumeClaim:
+               claimName: restore-<name>
+   ```
+
+3. Once the Job has completed, a bare Pod with the same `securityContext`,
+   resources and claim, the mount `readOnly: true`, and
+   `command: ["sleep", "3600"]`. In it, `ls -A /restore` shows the dotfiles
+   too (`.claude`, which holds the session transcripts) beside `work`;
+   `find /restore -mindepth 1 -path /restore/lost+found -prune -o ! -user 1000 -print`
+   prints nothing; and `find /restore -type f | wc -l` and `du -sb /restore`
+   come close to the `stats` figures. Copy out what you need with
+   `kubectl cp`.
+4. Delete the pod, the Job and, when you are done, the claim: it holds the
+   retired pod's Claude login, no backup covers it, and Flux never removes
+   it.
+
+Bringing a retired pod back is a change of its own, not a revert: the
+manifest, its room in `resourcequota.yaml`, and its name back in
+`BACKUP_TARGETS`. Flux creates an empty claim, and the backup refuses an
+empty volume whose path already has snapshots (backup README,
+Verification), so restore into that claim, with the Deployment at
+`replicas: 0`, before its first night.
+
 ## Restart a pod
 
 The image tag is the Claude Code version and is mutable, so a change to the
@@ -250,7 +400,7 @@ running keeps the image it started with, so the pod has to be replaced.
 Replace it by deleting the pod, not with `rollout restart`:
 
 ```bash
-kubectl -n agents delete pod -l app.kubernetes.io/name=brand
+kubectl -n agents delete pod -l app.kubernetes.io/name=slot-2
 ```
 
 **`kubectl rollout restart` costs two restarts here, not one.** It works by
@@ -269,7 +419,7 @@ new one is scheduled, and the scheduler is free to place it on a different node
 — where the attach blocks on `FailedAttachVolume`, *"already exclusively
 attached to one node, waiting on detach"*, until the old node's
 `VolumeAttachment` clears. That is correct behaviour and it resolves itself in
-tens of seconds. Restarting all eight pods at once means eight of those at once,
+tens of seconds. Restarting both pods at once means two of those at once,
 and the namespace is briefly unavailable.
 
 What survives a restart is what is on the volume, which is all of `/home/node`:
@@ -310,8 +460,8 @@ The server log says which state the pod is in, and the states need different
 fixes, so read it before restarting anything:
 
 ```bash
-kubectl -n agents logs deploy/slot-4 --tail=20
-kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'last state\|restart count'
+kubectl -n agents logs deploy/slot-2 --tail=20
+kubectl -n agents describe pod -l app.kubernetes.io/name=slot-2 | grep -iA3 'last state\|restart count'
 ```
 
 - **`not logged in: run this ...` every minute.** The pod's Claude login has
@@ -339,7 +489,7 @@ kubectl -n agents describe pod -l app.kubernetes.io/name=slot-4 | grep -iA3 'las
   that outgrows the limit takes down the server and every open session, and a
   session comes back only when the server resumes it, with its in-flight work
   lost. Raise the limit in the slot's file and account for it in
-  `resourcequota.yaml`; `slot-4.yaml` is the worked example.
+  `resourcequota.yaml`; `slot-2.yaml` is the worked example.
 - **`Connected · <name>`, no kills.** The session is alive and busy or waiting.
   `kubectl exec` in and run `ps -eo pid,etime,args --sort=-rss` — a `sleep`
   under a `bash -c` is the session pacing itself, a command running for a long
@@ -355,13 +505,13 @@ pod](#restart-a-pod). It kills every open session in the slot.
 Verify the network boundary instead of trusting it. From the pod, the internet:
 
 ```bash
-kubectl -n agents exec deploy/homelab -- curl -sS -m 5 -o /dev/null -w '%{http_code}\n' https://api.github.com/
+kubectl -n agents exec deploy/slot-2 -- curl -sS -m 5 -o /dev/null -w '%{http_code}\n' https://api.github.com/
 ```
 
 expects `200`. And the Kubernetes API:
 
 ```bash
-kubectl -n agents exec deploy/homelab -- curl -sS -m 5 https://kubernetes.default.svc/; echo "exit $?"
+kubectl -n agents exec deploy/slot-2 -- curl -sS -m 5 https://kubernetes.default.svc/; echo "exit $?"
 ```
 
 expects the connection to fail before any TLS handshake: either refused at
@@ -370,17 +520,8 @@ controller: k3s's rejects denied packets, so it is exit 7 here. A certificate
 error, exit code 60, means the API server answered, so the policy is not
 being enforced.
 
-Run it against any pod except `brand`. The brand pod is meant to reach the
-API, and its check is the opposite: it can act in its own namespace and
-nowhere else.
-
-```bash
-kubectl -n agents exec deploy/brand -- kubectl auth can-i create cronjobs
-kubectl -n agents exec deploy/brand -- kubectl auth can-i list pods -n agents
-```
-
-expects `yes`, then `no`. A `yes` to the second means the Role in
-`clusters/lab/brand-jobs/rbac.yaml` has grown past its namespace.
+Run it against either pod: no agent pod is meant to reach the API. The one
+that was, `brand`, is retired, with its ServiceAccount and rights.
 
 ## When the login expires
 
@@ -393,7 +534,7 @@ reports its date to Prometheus (`images/claude-agent/login-metrics`), and
 this lists them all:
 
 ```bash
-for p in brand epicurus homelab scratch slot-1 slot-2 slot-3; do printf '%-10s ' $p; kubectl -n agents exec deploy/$p -c claude -- jq -r '.claudeAiOauth.refreshTokenExpiresAt / 1000 | todate' /home/node/.claude/.credentials.json; done
+for p in slot-2 slot-3; do printf '%-10s ' $p; kubectl -n agents exec deploy/$p -c claude -- jq -r '.claudeAiOauth.refreshTokenExpiresAt / 1000 | todate' /home/node/.claude/.credentials.json; done
 ```
 
 Renew with the login alone; the marker file stays and nothing else from the
@@ -401,7 +542,7 @@ bootstrap is repeated. Doing every pod that is close in one sitting keeps
 them running out together the next month:
 
 ```bash
-kubectl -n agents exec -it deploy/homelab -c claude -- claude auth login
+kubectl -n agents exec -it deploy/slot-2 -c claude -- claude auth login
 ```
 
 Once a login has ended, the pod stays up and waits: its log says
@@ -427,12 +568,13 @@ the NetworkPolicy keeps it off the LAN and the tailnet, anything on the public
 internet is still reachable from inside. A key's blast radius is whatever it
 unlocks.
 
-## The pod that edits this repo runs in this cluster
+## An agent pod cannot help recover its own cluster
 
-The `homelab` pod is a Claude Code server working on the repository that defines
-the cluster it runs in. That is circular, and it fails in the one case where it
-would be most useful: if the cluster is down, so is the agent that could help
-reason about why.
+The `homelab` pod, now retired, was a Claude Code server working on the
+repository that defines the cluster it ran in. That is circular, and it fails
+in the one case where it would be most useful: if the cluster is down, so is
+the agent that could help reason about why. The same holds for any agent pod
+given this repository again.
 
 [ADR 0006](../decisions/0006-claude-code-remote-control-pods.md) argued for
 moving agents *off* the workstation and did not consider this, so it is recorded
@@ -458,18 +600,17 @@ the problem in miniature.
   its working directory to branch from. Two concurrent sessions in one slot
   share a directory and can edit the same files. Giving the slot a `REPO_URL`
   restores the isolation.
-- No cluster access, no LAN, no tailnet from inside, by policy. One
-  exception: the `brand` pod reaches the Firefly API broker, Vikunja's API,
-  ClickHouse, Outline, Immich, Karakeep and Manyfold
-  (`clusters/lab/agents/networkpolicy-brand.yaml`), and the Kubernetes
-  API, where it manages its own CronJobs in the `brand-jobs` namespace and
-  nothing else (`clusters/lab/brand-jobs/README.md`).
+- No cluster access, no LAN, no tailnet from inside, by policy, and no lab
+  service but SearXNG. The one exception, the `brand` pod, is retired; the
+  CronJobs it made run on in `brand-jobs` (`clusters/lab/brand-jobs/README.md`).
 - Deleting a project's manifest prunes its volume: the checkout, the login and
   any uncommitted work go with it. Commit or push first.
 - The volumes are in the nightly backup
   ([`clusters/lab/backup/`](../../clusters/lab/backup/README.md)), every one,
-  last in the run. They were left out at first as "a clone, a login, or a
-  cache", which overlooked what only they hold: every Claude Code session's
-  full transcript, and work not yet pushed. The restic pod there runs as uid
-  1000 under the `restricted` profile this namespace enforces, and the
-  quota keeps one pod's room for it (`resourcequota.yaml`).
+  after the rest of the list in `cronjob-backup.yaml`; targets added through
+  the ConfigMap `backup-extra` run after them. They were left out at first
+  as "a clone, a login, or a cache", which overlooked what only they hold:
+  every Claude Code session's full transcript, and work not yet pushed. The
+  restic pod there runs as uid 1000 under the `restricted` profile this
+  namespace enforces, and the quota keeps one pod's room for it
+  (`resourcequota.yaml`).

@@ -1,11 +1,10 @@
 # Who may talk to the broker, and what it may talk to.
 #
-# In: the brand agent pod, its scheduled jobs in brand-jobs, and Airflow's
-# scheduler, and nothing else. The broker holds a token with
-# the household owner's rights, so every other pod is refused even though
-# the name resolves cluster-wide. brand's egress half of this door is
-# clusters/lab/agents/networkpolicy-brand.yaml; another agent given access
-# needs a rule in both places.
+# In: lab-mcp, the brand project's scheduled jobs in brand-jobs, and
+# Airflow's scheduler, and nothing else. The broker holds a token with the
+# household owner's rights, so every other pod is refused even though the
+# name resolves cluster-wide. A caller given access needs a rule here and an
+# egress rule in its own namespace.
 #
 # Out: cluster DNS and Firefly's pod, nothing else - not the internet, not
 # another lab namespace. Policies are evaluated after Service DNAT, so the
@@ -32,18 +31,8 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agents
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: brand
-      ports:
-        - protocol: TCP
-          port: 8080
-    # brand's scheduled jobs (clusters/lab/brand-jobs/), every pod in that
-    # namespace: the same caller as brand, running on a timer.
+    # The brand project's scheduled jobs (clusters/lab/brand-jobs/), every
+    # pod in that namespace.
     - from:
         - namespaceSelector:
             matchLabels:

@@ -1,13 +1,12 @@
 # Who may talk to the board, and what it may talk to.
 #
-# In: the gate (the humans' door), the brand agent pod and its scheduled
-# jobs in brand-jobs, which call the
-# Service directly at this port with an API token, and Airflow's scheduler,
-# which snapshots the API with its own token, and n8n, whose workflows call
-# the API with theirs. Nothing else: not the other lab pods, not the LAN.
-# n8n has no NetworkPolicy of its own, so this rule is its whole door. brand's egress half of its door is
-# clusters/lab/agents/networkpolicy-brand.yaml; another agent given access
-# needs a rule in both places - the same note the firefly-broker policy
+# In: the gate (the humans' door), lab-mcp, the brand project's scheduled
+# jobs in brand-jobs, which call the Service directly at this port with an
+# API token, and Airflow's scheduler, which snapshots the API with its own
+# token, and n8n, whose workflows call the API with theirs. Nothing else: not
+# the other lab pods, not the LAN. n8n has no NetworkPolicy of its own, so
+# this rule is its whole door. A caller given access needs a rule here and an
+# egress rule in its own namespace - the same note the firefly-broker policy
 # carries.
 #
 # Out: cluster DNS, and nothing else - yet. When the OpenID Connect phase
@@ -49,19 +48,8 @@ spec:
       ports:
         - protocol: TCP
           port: 3456
-    # The brand agent pod, through the Service, with its own API token.
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agents
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: brand
-      ports:
-        - protocol: TCP
-          port: 3456
-    # brand's scheduled jobs (clusters/lab/brand-jobs/), every pod in that
-    # namespace, with whatever token the job carries.
+    # The brand project's scheduled jobs (clusters/lab/brand-jobs/), every
+    # pod in that namespace, with whatever token the job carries.
     - from:
         - namespaceSelector:
             matchLabels:

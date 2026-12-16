@@ -166,19 +166,22 @@ pod's own variable gives each Java process the broker's 512m heap, and a
 second one beside the broker can push the pod past its 1Gi limit - and the
 kernel then kills the broker, not the tool.
 
-## The brand agent's user
+## The brand user
 
-The brand agent (`clusters/lab/agents/brand.yaml`) reads the warehouse as
-the `brand` user: `SELECT` on `ods`, `ads` and `dm` - the modelled layers,
-so it can help manage what they describe - and nothing else, not `raw`.
-Over HTTP on 8123, with a settings profile capping each query at 1 GB, 60
+The brand project's scheduled jobs (`clusters/lab/brand-jobs/`, the weekly
+wiki import) read the warehouse as the `brand` user: `SELECT` on `ods`,
+`ads` and `dm` - the modelled layers - and nothing else, not `raw`. The
+brand agent pod used it too, until it was retired; no agent pod is admitted
+now. Over HTTP on 8123, with a settings profile capping each query at 1 GB, 60
 seconds, two threads and a million result rows, two queries at a time. The schema job creates it;
-the two network policies (`networkpolicy.yaml` here, `networkpolicy-brand.yaml`
-in agents) open the path. Another layer is one `GRANT` line in the schema
-job; taking one away is a `REVOKE ... FROM brand` in /play as well.
+the two network policies (`networkpolicy.yaml` here and in
+`clusters/lab/brand-jobs/`) open the path. Another layer is one `GRANT` line
+in the schema job; taking one away is a `REVOKE ... FROM brand` in /play as
+well.
 
 One password, generated on the workstation, from the repo root, into the
-Secret here and into a file on brand's pod - never on screen:
+Secret here - never on screen. This is how it was first made, when the
+brand agent pod held the other copy:
 
 ```bash
 BPW=$(openssl rand -hex 24)
@@ -192,8 +195,10 @@ printf '%s' "$BPW" | kubectl -n agents exec -i deploy/brand -c claude -- \
 unset BPW
 ```
 
-The file is on brand's home volume, so it outlives a restart. Rotating is
-the same block again, then the schema job (Setup, step 2).
+That pod and its volume are gone, so the `kubectl -n agents exec` line no
+longer applies. The jobs' copy is in `brand-jobs`, where a job's credentials live,
+never in this repository; rotating means the Secret here, then the schema
+job (Setup, step 2), then that copy.
 
 ## lab-mcp's user
 
