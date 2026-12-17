@@ -24,7 +24,7 @@ Each document is exactly
 | `title` | Control characters removed, whitespace collapsed, at most 256 characters. |
 | `text` | The whole indexed content: the title line, a blank line, then the body. Control characters other than tab and line breaks removed. At most 1 MiB of UTF-8; a larger document fails the scan. |
 | `url` | A path relative to the source's own web address, built only from a checked id, or empty. Never a host, query or signed link. |
-| `updated_at` | The source's ISO 8601 timestamp (at most 40 characters), or empty. |
+| `updated_at` | The source's timestamp as written, or empty when the source has none: an ISO 8601 date, optionally with a time to the minute, second or up to 9 fraction digits and a `Z`, `±HH:MM` or `±HHMM` zone, naming a real moment, at most 40 characters. The store applies the same rule, so a dry run refuses what a sync would. An empty string or any other value from the source is a source error. |
 
 `get(id)` re-reads the document live. It returns `None` without a request for an id that
 cannot exist in that source, and `None` when the source answers 403 or 404 or the

@@ -16,11 +16,12 @@ import math
 import os
 import re
 import sys
-from datetime import datetime
 from html.parser import HTMLParser
 from typing import NoReturn
 
 import httpx
+
+from knowledge.passages import valid_timestamp
 
 MAX_ITEMS = 20_000  # documents per source and scan, the sync job's own cap
 MAX_SCAN_BYTES = 128 * 1024 * 1024  # memory held by one scan's documents (dicts and strings)
@@ -96,13 +97,10 @@ def _line(value: str) -> str:
 
 
 def _stamp(value: str | None) -> str:
+    """A display timestamp under the shared rule; upstream null means none, but "" is malformed."""
     if value is None:
         return ""
-    if len(value) > 40:
-        _fail()
-    try:
-        datetime.fromisoformat(value)
-    except ValueError:
+    if value == "" or not valid_timestamp(value):
         _fail()
     return value
 

@@ -636,6 +636,41 @@ def test_paperless_scan_refuses_malformed_or_oversized_items(lab, item):
         lab.adapter("paperless").scan()
 
 
+# Each accepted by datetime.fromisoformat, each refused by the store; "" is malformed upstream.
+STORE_REFUSED_STAMPS = ["2026-12-01T10:00:00+00:99", "2026-12-01T10:00:00+01", "20261201", "2026-W48-2",
+                        "2026-12-01T10:00:00,5+01:00", "2026-12-01t10:00:00+01:00", ""]
+
+
+@pytest.mark.parametrize("modified", STORE_REFUSED_STAMPS)
+def test_paperless_refuses_a_timestamp_the_store_would_refuse(lab, modified):
+    item = paperless_doc(7, modified=modified)
+    lab.route("GET", "/api/documents/", lambda call: reply({"count": 1, "next": None, "results": [item]}))
+    lab.route("GET", "/api/documents/7/", lambda call: reply(item))
+    adapter = lab.adapter("paperless")
+    with pytest.raises(S.SourceError):
+        adapter.scan()
+    with pytest.raises(S.SourceError):
+        adapter.get("7")
+
+
+@pytest.mark.parametrize("modified", ["2026-12-01", "2026-12-01 10:00", "2026-12-01T10:00:00-0530",
+                                      "2026-12-01T10:00:00.123456789+01:00", "2026-12-01T10:00:00Z"])
+def test_paperless_keeps_a_valid_timestamp_as_written(lab, modified):
+    item = paperless_doc(7, modified=modified)
+    lab.route("GET", "/api/documents/", lambda call: reply({"count": 1, "next": None, "results": [item]}))
+    lab.route("GET", "/api/documents/7/", lambda call: reply(item))
+    adapter = lab.adapter("paperless")
+    (scanned,) = adapter.scan()
+    assert scanned["updated_at"] == modified == adapter.get("7")["updated_at"]
+
+
+@pytest.mark.parametrize("updated", ["2026-12-01T10:00:00.000+00:99", "2026-12-01T10:00:00,5Z", ""])
+def test_outline_refuses_an_update_time_the_store_would_refuse(lab, updated):
+    lab.route("POST", "/api/documents.list", outline_list([outline_doc(7, updatedAt=updated)]))
+    with pytest.raises(S.SourceError):
+        lab.adapter("outline").scan()
+
+
 @pytest.mark.parametrize("status", [401, 403, 404, 500])
 def test_paperless_scan_refuses_denial_and_errors(lab, status):
     lab.route("GET", "/api/documents/", lambda call: reply({"detail": "x"}, status))

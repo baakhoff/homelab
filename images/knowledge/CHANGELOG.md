@@ -19,7 +19,10 @@ default.
   returned or reranked: revoked, changed or newly excluded records drop out
   at once, and hits carry the live record's metadata.
 - `python -m knowledge.sync` rebuilds each enabled source's index from live
-  records; a failing or over-cap source keeps its last snapshot.
+  records. A source that fails or passes a cap before publish keeps its
+  last snapshot; after a publish PostgreSQL did not acknowledge, either
+  snapshot may be active; when only the cleanup after an acknowledged
+  publish fails, the new snapshot stays active.
   `--dry-run` only scans and prints per-source volumes.
 - Passages follow Markdown structure with the title and heading path, at
   most 1,600 characters with overlap, in any language. Links lose

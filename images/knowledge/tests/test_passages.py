@@ -4,13 +4,15 @@ Sync indexes what prepare() returns and the API regenerates it from the
 live document, so both tests below and the API's verification depend on it
 being a pure function of the six adapter fields.
 """
+import itertools
+import random
 import re
 
 import pytest
 
 from knowledge import passages
 from knowledge.passages import MAX_PASSAGE_CHARS, check_document, chunk, clean, prepare
-from knowledge.storage import store
+from knowledge.storage import StoreInvalid, store
 
 
 def doc(**fields):
@@ -50,6 +52,37 @@ def test_extra_or_missing_keys_are_refused():
 
 def test_empty_url_and_timestamp_are_allowed():
     check_document(doc(url="", updated_at="", title=""), "outline")
+
+
+# Forms datetime.fromisoformat takes but the store refuses; the store's rule is the one rule.
+STORE_REFUSES = [
+    "2026-12-01T10:00:00+00:99", "2026-12-01T10:00:00+01", "2026-12-01T10:00:00+01:00:30", "20261201",
+    "2026-W48-2", "2026-12-01T10", "2026-12-01T1000", "2026-12-01T10:00:00,5Z", "2026-12-01t10:00:00",
+    "2026-12-01T10:00:00.1234567890Z",
+]
+EVERY_BOUNDARY_ACCEPTS = [
+    "", "2026-12-01", "2026-12-01 10:00", "2026-12-01T10:00:00Z", "2026-12-01T10:00:00-0530",
+    "2026-12-01T10:00:00.123456789+01:00", "2026-12-31T23:59:59+23:59", "2028-02-29",
+    "2026-12-17T21:39:44Z",  # the shape of the store's UTC synced_at
+]
+
+
+@pytest.mark.parametrize("stamp", STORE_REFUSES + EVERY_BOUNDARY_ACCEPTS)
+def test_the_contract_and_the_store_accept_the_same_timestamps(stamp):
+    sample = doc(updated_at=stamp)
+    try:
+        check_document(sample, "outline")
+    except passages.ContractError:
+        checked = False
+    else:
+        checked = True
+    try:
+        prepared = store.prepare("outline", {**sample, "chunks": ["Body text."]})
+    except StoreInvalid:
+        stored = False
+    else:
+        stored = prepared is not None and prepared.row[3] == stamp
+    assert (checked, stored, passages.valid_timestamp(stamp)) == (stamp in EVERY_BOUNDARY_ACCEPTS,) * 3
 
 
 def test_the_refusal_never_carries_document_content():
@@ -212,6 +245,100 @@ def test_data_uri_cleaning_keeps_prose_and_respects_inline_delimiters():
         "Data: field labels, metadata:spec, https://files.example/data:text/plain,example"
     )
     assert clean("Read [it](data:text/plain,one%20two) then continue.") == "Read [it]() then continue."
+
+
+# -- Markdown images: one line, leftmost first, linear work ------------------
+
+# The rule the image scan keeps: the single-line pattern this module used to apply.
+IMAGE_RULE = re.compile(r"!\[([^\]\n]*)\]\([^)\n]*\)")
+
+
+def by_rule(text):
+    return IMAGE_RULE.sub(r"\1", text)
+
+
+class Counted(str):
+    """A str that counts the characters its find() calls pass over before an answer."""
+
+    calls: int
+    scanned: int
+
+    def find(self, sub, start=0, end=None):
+        found = super().find(sub, start, end)
+        self.calls += 1
+        self.scanned += (found if found >= 0 else len(self) if end is None else end) - start
+        return found
+
+    def __new__(cls, value):
+        text = super().__new__(cls, value)
+        text.calls = text.scanned = 0
+        return text
+
+
+def test_the_image_scan_matches_the_rule_on_every_short_text():
+    texts = ("".join(p) for n in range(7) for p in itertools.product("![]()\nx", repeat=n))
+    assert [t for t in texts if passages._strip_images(t) != by_rule(t)] == []
+
+
+def test_the_image_scan_matches_the_rule_on_longer_mixed_text():
+    rng = random.Random(476)
+    pieces = ["!", "[", "]", "(", ")", "\n", "x", " ", "\u00e9", "![", "](", "![a](b)", "![a]", "]("]
+    texts = ["".join(rng.choice(pieces) for _ in range(rng.randrange(48))) for _ in range(3000)]
+    assert [t for t in texts if passages._strip_images(t) != by_rule(t)] == []
+
+
+@pytest.mark.parametrize(("unit", "tail", "expected"), [
+    pytest.param("![", "", lambda text: text, id="openers-without-bracket"),
+    pytest.param("![a](", "", lambda text: text, id="targets-without-close"),
+    pytest.param("![a]", "", lambda text: text, id="alts-without-target"),
+    pytest.param("![a](x", "", lambda text: text, id="unterminated-targets"),
+    pytest.param("![\n", "", lambda text: text, id="openers-on-many-lines"),
+    pytest.param("![", "](x)", lambda text: text[2:-4], id="one-image-of-openers"),
+    pytest.param("![a](x)", "", lambda text: "a" * (len(text) // 7), id="adjacent-images"),
+])
+def test_the_image_scan_passes_over_each_character_a_bounded_number_of_times(unit, tail, expected):
+    for repeat in (1024, 4096):
+        text = Counted(unit * repeat + tail)
+        assert passages._strip_images(text) == expected(str(text))
+        assert text.calls > 0  # the scan searched this very text, so the count is its work
+        assert text.scanned <= 4 * len(text)
+
+
+def test_clean_strips_images_with_the_bounded_scan(monkeypatch):
+    scan, work = passages._strip_images, []
+
+    def counted(text):
+        text = Counted(text)
+        out = scan(text)
+        work.append((text.calls, text.scanned, len(text)))
+        return out
+    monkeypatch.setattr(passages, "_strip_images", counted)
+    assert clean("![a](x) " + "![" * 2048) == "a " + "![" * 2048
+    (calls, scanned, size), = work
+    assert calls > 0 and scanned <= 4 * size
+
+
+@pytest.mark.parametrize(("text", "cleaned"), [
+    ("![Rack](/a.png)![Shelf](/b.png)", "RackShelf"),
+    ("![a](x) and ![b](y)", "a and b"),
+    ("![](/a.png) caption", "caption"),
+    ("![![inner](a)](b)", "![inner](b)"),  # leftmost match; its output is not scanned again
+    ("!![a](b)", "!a"),
+    ("![alt](/a.png", "![alt](/a.png"),
+    ("![alt]/a.png)", "![alt]/a.png)"),
+    ("![alt] (/a.png)", "![alt] (/a.png)"),
+    ("![alt\n](/a.png)", "![alt\n](/a.png)"),
+    ("![alt](/a\n.png)", "![alt](/a\n.png)"),
+    ("![a](https://user:pw@files.example/p?sig=1) [b](https://wiki.example/q?t=2)", "a [b](https://wiki.example/q)"),
+    ("![x](data:image/png;base64,iVBORw0KGgo=) after", "x after"),
+])
+def test_images_become_their_alt_text_only_when_complete_on_one_line(text, cleaned):
+    assert clean(text) == cleaned
+
+
+def test_images_in_title_and_body_are_cleaned_alike():
+    prepared = prepare(doc(title="![Logo](/l.png) Manual", text="![a](/x.png)![b](/y.png) text"))
+    assert (prepared.title, prepared.passages) == ("Logo Manual", ["Logo Manual\n\nab text"])
 
 
 def test_control_characters_go_and_unicode_is_composed():

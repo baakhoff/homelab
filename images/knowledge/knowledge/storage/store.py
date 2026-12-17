@@ -1,6 +1,5 @@
 """Store: the published per-source snapshot in PostgreSQL plus its vectors in Qdrant."""
 
-import datetime
 import hashlib
 import json
 import os
@@ -9,7 +8,7 @@ import urllib.parse
 import uuid
 from typing import NamedTuple
 
-from knowledge.passages import clean_title
+from knowledge.passages import clean_title, valid_timestamp
 from knowledge.storage import catalog, sparse
 from knowledge.storage.common import (
     DIMENSION,
@@ -27,8 +26,6 @@ MAX_CHUNK = 1600
 MAX_URL = 2048
 _ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _URL = re.compile(r"/[A-Za-z0-9/._~-]*")
-_ISO = re.compile(r"(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d):(\d\d)(?::(\d\d)(?:\.\d{1,9})?)?(?:Z|[+-](\d\d):?(\d\d))?)?",
-                  re.ASCII)
 _PORT = re.compile(r"[0-9]{1,5}")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
 _NAME = re.compile(r"[A-Za-z0-9_]{1,63}")
@@ -86,23 +83,6 @@ def _safe_url(url: str) -> bool:
                          and not {".", ".."} & set(url.split("/")))
 
 
-def _timestamp(value: str) -> bool:
-    """Empty, or an ISO 8601 date or timestamp that names a real moment (no 24:00, leap seconds, 0000)."""
-    if value == "":
-        return True
-    match = _ISO.fullmatch(value) if len(value) <= 40 else None
-    if match is None:
-        return False
-    year, month, day, hour, minute, second, zone_hours, zone_minutes = match.groups()
-    try:
-        datetime.date(int(year), int(month), int(day))
-        if hour is not None:
-            datetime.time(int(hour), int(minute), int(second or 0))
-    except ValueError:
-        return False
-    return zone_hours is None or (int(zone_hours) < 24 and int(zone_minutes) < 60)
-
-
 def prepare(source: str, doc: dict) -> Prepared | None:
     """Validate one adapter document plus `chunks`; None when it has no chunks to index."""
     if not isinstance(doc, dict) or set(doc) != {*FIELDS, "chunks"} or doc["source"] != source:
@@ -111,7 +91,7 @@ def prepare(source: str, doc: dict) -> Prepared | None:
     doc_id, title, url, updated_at, chunks = doc["id"], doc["title"], doc["url"], doc["updated_at"], doc["chunks"]
     _utf8(title)
     _utf8(doc["text"])
-    if (not _ID.fullmatch(doc_id) or len(title) > 256 or not _safe_url(url) or not _timestamp(updated_at)
+    if (not _ID.fullmatch(doc_id) or len(title) > 256 or not _safe_url(url) or not valid_timestamp(updated_at)
             or not isinstance(chunks, list)):
         raise StoreInvalid("invalid document")
     # Keep the fingerprint over the original adapter fields, not the display title.

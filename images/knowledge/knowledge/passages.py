@@ -6,11 +6,11 @@ everything here is a deterministic function of the six adapter fields.
 """
 from __future__ import annotations
 
+import datetime
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from datetime import datetime
 
 KEYS = frozenset({"source", "id", "title", "text", "url", "updated_at"})
 MAX_TEXT_BYTES = 1024 * 1024
@@ -37,7 +37,10 @@ _BOUNDARIES = tuple(re.compile(p) for p in (
 ))
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_IMAGE = re.compile(r"!\[([^\]\n]*)\]\([^)\n]*\)")
+# Display timestamps, the one rule at every boundary: a date, optionally a time to the minute,
+# the second or a fraction of up to 9 digits, and a zone (Z, +HH:MM or +HHMM, or the same with -).
+_TIMESTAMP = re.compile(
+    r"(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d):(\d\d)(?::(\d\d)(?:\.\d{1,9})?)?(?:Z|[+-](\d\d):?(\d\d))?)?", re.ASCII)
 # Recognize an inline URI, not a label like "data: rows" or a URL path component.
 _DATA_TOKEN = r"[A-Za-z0-9!#$%&*+.^_`|~-]+"
 _DATA_CHARS = r"[^\s<>\"'()\[\]{}]"
@@ -93,15 +96,24 @@ def safe_url(url: str) -> bool:
 
 
 def valid_timestamp(value: str) -> bool:
+    """Empty, or an ISO 8601 date or timestamp naming a real moment (no 24:00, leap second or year 0).
+
+    Adapters, the document contract and the store all apply this rule, so a dry run refuses
+    exactly what a sync would. Values are checked, never rewritten.
+    """
     if value == "":
         return True
-    if len(value) > MAX_UPDATED_AT_CHARS:
+    match = _TIMESTAMP.fullmatch(value) if len(value) <= MAX_UPDATED_AT_CHARS else None
+    if match is None:
         return False
+    year, month, day, hour, minute, second, zone_hours, zone_minutes = match.groups()
     try:
-        datetime.fromisoformat(value)
+        datetime.date(int(year), int(month), int(day))
+        if hour is not None:
+            datetime.time(int(hour), int(minute), int(second or 0))
     except ValueError:
         return False
-    return True
+    return zone_hours is None or (int(zone_hours) < 24 and int(zone_minutes) < 60)
 
 
 def check_document(doc: object, source: str) -> None:
@@ -127,8 +139,42 @@ def clean(text: str) -> str:
     """Normalise text for indexing and strip what should never be indexed."""
     text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
     text = _DATA_URI.sub("", _CONTROL.sub("", text))
-    text = _LINK.sub(r"\1\2", _IMAGE.sub(r"\1", text))
+    text = _LINK.sub(r"\1\2", _strip_images(text))
     return "\n".join(line.rstrip() for line in text.split("\n")).strip()
+
+
+def _strip_images(text: str) -> str:
+    """Replace each Markdown image ![alt](target) on one line by its alt text.
+
+    The matches are those of the pattern !\\[([^\\]\\n]*)\\]\\([^)\\n]*\\), leftmost first and
+    without overlap, as re.sub finds them: an image starts at "![", its alt ends at the first "]"
+    after that and its target at the first ")" after the "](", both before the line ends. A
+    backtracking regex rescans the rest of the line from every "![" that does not end in an
+    image. Here the next newline, "]" and ")" are kept and searched for again only once passed,
+    so every search starts where the last one of its kind stopped: linear work.
+    """
+    out, done, start = [], 0, 0
+    newline = close = target = -1
+
+    def after(char: str, position: int) -> int:
+        found = text.find(char, position)
+        return len(text) if found < 0 else found
+
+    while (start := text.find("![", start)) >= 0:
+        if newline < start:
+            newline = after("\n", start)
+        if close < start + 2:
+            close = after("]", start + 2)
+        if close < newline and text.startswith("(", close + 1):
+            if target < close + 2:
+                target = after(")", close + 2)
+            if target < newline:
+                out += (text[done:start], text[start + 2:close])
+                done = start = target + 1
+                continue
+        start += 1
+    out.append(text[done:])
+    return "".join(out)
 
 
 def _bounded_title(cleaned: str) -> str:

@@ -704,6 +704,38 @@ def test_the_dry_run_needs_neither_provider_nor_store(world, monkeypatch, capsys
         ("vikunja", "/api/v1/tasks")}
 
 
+@pytest.mark.parametrize(("modified", "valid"), [
+    pytest.param("2026-12-01T10:00:00+00:99", False, id="offset-out-of-range"),
+    pytest.param("2026-12-01 10:00", True, id="valid-control"),
+])
+def test_the_dry_run_and_the_sync_judge_a_timestamp_alike(lab, capsys, caplog, modified, valid):
+    world, deps, _ = lab
+    assert run_sync(deps) == 0
+    with serving(deps) as client:
+        before = status(client)
+    bill = world.paperless(3, "Water bill", "Water bill for November.", modified=modified)
+    capsys.readouterr()
+    dry = run_sync(deps, "--dry-run")
+    scanned = {r["source"]: r["outcome"] for r in map(json.loads, capsys.readouterr().out.splitlines())}
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    full = run_sync(deps)
+    synced = sync_events(caplog)
+
+    expected = "ok" if valid else "failed"
+    assert (dry, full) == ((0, 0) if valid else (1, 1))
+    assert scanned == {s: e["outcome"] for s, e in synced.items() if s != "all"} == {
+        "outline": "ok", "paperless": expected, "karakeep": "ok", "vikunja": "ok"}
+    assert synced["paperless"].get("stage") == (None if valid else "source")  # refused at the source, not the store
+    assert modified not in caplog.text and "Water bill" not in caplog.text
+    with serving(deps) as client:
+        after = status(client)
+        assert (after["paperless"] == before["paperless"]) is not valid  # a refused source publishes nothing
+        assert after["paperless"]["documents"] == before["paperless"]["documents"] + valid
+        found = {h["id"] for h in hits(ask(client, "search", "water bill", sources=["paperless"], limit=10))}
+        assert (bill in found) is valid
+
+
 # -- sizes across the modules ---------------------------------------------------------
 
 def test_the_limits_of_neighbouring_modules_agree():
