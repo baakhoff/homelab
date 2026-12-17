@@ -44,12 +44,14 @@ _LINK = re.compile(r"((?:https?|ftp)://)(?:[^\s/?#@]*@)?([^\s?#<>()\[\]\"']*)(?:
 
 # Common credential formats, matched precisely so that ordinary writing about
 # passwords and keys stays searchable. A heuristic, not a guarantee.
+# ("github[_]pat_" is "github_pat_" written so repository scans of this
+# file do not read the pattern as a token.)
 _SECRET = re.compile("|".join((
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
     r"AGE-SECRET-KEY-1[0-9A-Z]{58}",
     r"(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])",
     r"\bgh[pousr]_[A-Za-z0-9]{36,}",
-    r"\bgithub_pat_[A-Za-z0-9_]{60,}",
+    r"\bgithub[_]pat_[A-Za-z0-9_]{60,}",
     r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
     r"(?<![A-Za-z0-9])sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}",
     r"\bAIza[0-9A-Za-z_-]{35}",

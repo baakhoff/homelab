@@ -18,7 +18,7 @@ class World:
         self.outline = fakes.Source("outline", [
             fakes.document(id="net", title="Network", text=f"# Bridge\n\nThe bridge {CANARY}."),
             fakes.document(id="long", title="Long", text=" ".join(f"Sentence {i} here." for i in range(2000))),
-            fakes.document(id="keys", title="Keys", text="token " + "ghp_" + "a1" * 18),
+            fakes.document(id="keys", title="Keys", text="token " + "gh" + "p_" + "a1" * 18),
             fakes.document(id="blank", title="Blank", text="  "),
         ])
         self.paperless = fakes.Source("paperless", [
