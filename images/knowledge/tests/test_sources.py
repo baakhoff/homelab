@@ -446,6 +446,22 @@ def test_outline_get_raises_on_missing_or_malformed_visibility(lab, field, value
         lab.adapter("outline").get(outline_doc(1)["id"])
 
 
+@pytest.mark.parametrize("field", ["publishedAt", "archivedAt", "deletedAt"])
+@pytest.mark.parametrize("offset", ["+00:99", "-00:60", "+24:00", "-24:00"])
+@pytest.mark.parametrize("detail", [False, True], ids=["scan", "detail"])
+def test_outline_rejects_invalid_visibility_offsets(lab, field, offset, detail):
+    doc = outline_with(field, "2026-11-14T13:22:45" + offset)
+    lab.route("POST", "/api/documents.list", outline_list([doc]))
+    lab.route("POST", "/api/documents.info", lambda call: reply({"data": doc}))
+    adapter = lab.adapter("outline")
+    with pytest.raises(S.SourceError) as error:
+        if detail:
+            adapter.get(doc["id"])
+        else:
+            adapter.scan()
+    assert_fixed_refusal(error, "outline", "answered an invalid or oversized record")
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -471,6 +487,8 @@ def test_outline_documents_of_deleted_collections_are_not_live(lab, change):
         {},
         {"publishedAt": "2026-11-01T10:00:00Z"},
         {"publishedAt": "2026-11-01T11:00:00.123456+01:00"},
+        {"publishedAt": "2026-11-01T10:00:00+05:45"},
+        {"publishedAt": "2026-11-01T10:00:00-03:30"},
         {"publishedAt": "2026-11-01T10:00:00.123456789Z", "template": False},
     ],
 )
@@ -797,6 +815,21 @@ def test_vikunja_task_whose_project_is_gone_or_hidden_is_missing(lab, answer):
     lab.route("GET", "/api/v1/tasks/7", lambda call: reply(vikunja_task(7)))
     lab.route("GET", "/api/v1/projects/3", lambda call: answer)
     assert lab.adapter("vikunja").get("7") is None
+
+
+@pytest.mark.parametrize("status", [200, 403, 404], ids=["archived", "forbidden", "gone"])
+@pytest.mark.parametrize("wrong_id", [True, False], ids=["wrong-task", "missing-description"])
+def test_vikunja_rejects_invalid_task_before_project_lookup(lab, status, wrong_id):
+    task = vikunja_task(8 if wrong_id else 7)
+    if not wrong_id:
+        del task["description"]
+    lab.route("GET", "/api/v1/tasks/7", lambda call: reply(task))
+    lab.route("GET", "/api/v1/projects/3", lambda call: reply(vikunja_project(3, is_archived=True), status))
+    with pytest.raises(S.SourceError) as error:
+        lab.adapter("vikunja").get("7")
+    assert [c["path"] for c in lab.calls] == ["/api/v1/tasks/7"]
+    message = "answered another document" if wrong_id else "answered an invalid or oversized record"
+    assert_fixed_refusal(error, "vikunja", message)
 
 
 @pytest.mark.parametrize(

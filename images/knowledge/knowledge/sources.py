@@ -36,10 +36,13 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _OUTLINE_URL_ID = re.compile(r"[A-Za-z0-9]{10,15}")
 _CURSOR = re.compile(r"[A-Za-z0-9._:+-]{1,200}")
 _PAGES = re.compile(r"[0-9]{1,6}")
-_MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+_MOMENT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _DIGITS = re.compile(r"[0-9]{1,15}")
-_JSON_STRING = re.compile(r'"(?:[^"\\]++|\\.)*+"?', re.S)  # possessive: one linear pass, never retried
+_JSON_STRING = re.compile(r'"(?:[^"\\]++|\\.)*+"?', re.DOTALL)  # possessive: one linear pass, never retried
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
 
@@ -467,30 +470,37 @@ class Vikunja(_Adapter):
             yield from answer
             number += 1
 
-    def _one(self, client, id):
-        """The task, only while its project is still readable and unarchived.
-
-        Vikunja serves a task by id even when its project is archived (the task
-        list leaves those out), so the project is read live too. Vikunja 2.8.0
-        writes is_archived down to every descendant project, so the project's
-        own flag is the whole archive state.
-        """
-        answer = self._call(client, "GET", f"/api/v1/tasks/{id}", missing=True)
-        if answer is None:
+    def get(self, id: str) -> dict | None:
+        if not isinstance(id, str) or not self.ids.fullmatch(id):
             return None
-        try:
-            project = _number(answer[0], "project_id")
-        except _Invalid:
-            self._invalid()
+        with self._client() as client:
+            answer = self._call(client, "GET", f"/api/v1/tasks/{id}", missing=True)
+            if answer is None:
+                return None
+            task = answer[0]
+            try:
+                doc = self._document(task)
+            except _Invalid:
+                self._invalid()
+            if doc["id"] != id:
+                raise SourceError(f"{self.name} answered another document") from None
+            return doc if self._project_is_live(client, task["project_id"]) else None
+
+    def _project_is_live(self, client, project: int) -> bool:
+        """Vikunja serves tasks by id even in archived projects, unlike its task list.
+
+        Vikunja 2.8.0 propagates is_archived to descendants, so the project's
+        own flag also covers archived ancestors.
+        """
         found = self._call(client, "GET", f"/api/v1/projects/{project}", missing=True)
         if found is None:
-            return None
+            return False
         live = found[0]
         if not (isinstance(live, dict) and type(live.get("id")) is int and live["id"] == project):
             self._invalid()
         if type(live.get("is_archived")) is not bool:
             self._invalid()
-        return None if live["is_archived"] else answer[0]
+        return not live["is_archived"]
 
     def _document(self, item):
         id = _number(item, "id")
