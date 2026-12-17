@@ -1,0 +1,15 @@
+# The API, for lab-mcp only (networkpolicy.yaml): no Ingress, no Pocket ID
+# gate, because there is no web page. lab-mcp sends the bearer token
+# KNOWLEDGE_TOKEN with every request but GET /healthz.
+apiVersion: v1
+kind: Service
+metadata:
+  name: knowledge
+  namespace: knowledge
+spec:
+  selector:
+    app.kubernetes.io/name: knowledge
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080

@@ -1,0 +1,125 @@
+# The knowledge base's vector store: one 3072-dimension vector per passage,
+# reached only by the API and the sync (networkpolicy.yaml), with an API key
+# on every request but the health endpoints. Not in the backup: it is rebuilt
+# from the sources together with Postgres (docs/runbooks/knowledge.md,
+# Restore).
+#
+# Hardened from upstream's defaults at v1.16.3 (README.md here, Pinned
+# upstream behaviour): no web dashboard, no CORS, no telemetry, warnings and
+# errors only in the log, the REST port alone in the Service. The user and
+# groups are the ones upstream's Helm chart runs the same image as.
+apiVersion: v1
+kind: Service
+metadata:
+  name: qdrant
+  namespace: knowledge
+spec:
+  selector:
+    app.kubernetes.io/name: qdrant
+  ports:
+    - name: http
+      port: 6333
+      targetPort: 6333
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: qdrant
+  namespace: knowledge
+spec:
+  serviceName: qdrant
+  # 0 until docs/runbooks/knowledge.md step 1, together with Postgres.
+  replicas: 0
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: qdrant
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: qdrant
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 2000
+        fsGroup: 3000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: qdrant
+          image: docker.io/qdrant/qdrant:v1.16.3@sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 6333
+          env:
+            - name: QDRANT__SERVICE__API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: QDRANT_API_KEY
+            - name: QDRANT__SERVICE__ENABLE_CORS
+              value: "false"
+            - name: QDRANT__SERVICE__ENABLE_STATIC_CONTENT
+              value: "false"
+            - name: QDRANT__TELEMETRY_DISABLED
+              value: "true"
+            - name: QDRANT__LOG_LEVEL
+              value: WARN
+            - name: QDRANT__STORAGE__STORAGE_PATH
+              value: /qdrant/storage
+            - name: QDRANT__STORAGE__SNAPSHOTS_PATH
+              value: /qdrant/snapshots
+            - name: QDRANT_INIT_FILE_PATH
+              value: /qdrant/init/.qdrant-initialized
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 6333
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 6333
+            periodSeconds: 30
+            failureThreshold: 6
+          volumeMounts:
+            - name: storage
+              mountPath: /qdrant/storage
+            - name: snapshots
+              mountPath: /qdrant/snapshots
+            - name: init
+              mountPath: /qdrant/init
+      volumes:
+        - name: snapshots
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: init
+          emptyDir:
+            sizeLimit: 1Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: storage
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: ceph-block
+        resources:
+          requests:
+            storage: 10Gi

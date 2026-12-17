@@ -1,0 +1,15 @@
+# The knowledge base: one search over Outline, Paperless, Karakeep and Vikunja
+# for lab-mcp's tools (README.md here, docs/runbooks/knowledge.md, ADR 0012).
+#
+# baseline, not restricted: the nightly backup's restic pod runs as root in
+# the namespace of the volume it reads (clusters/lab/backup/driver-script.yaml),
+# and Postgres's files are uid 70, mode 0700, so only root can read them. Every
+# pod defined here meets restricted on its own, which
+# tests/knowledge-manifests checks pod by pod.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: knowledge
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest

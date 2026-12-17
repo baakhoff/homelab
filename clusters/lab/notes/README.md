@@ -36,6 +36,7 @@ browser's menu.
 | `pvc.yaml` | the images and attachments added to documents |
 | `ingress.yaml` | `notes.lab.baakhoff.com`, behind the gate |
 | `networkpolicy.yaml` | in: ingress-nginx, lab-mcp, the brand project's scheduled jobs and Airflow's scheduler to Outline; only Outline to Postgres |
+| `networkpolicy-knowledge.yaml` | in: the knowledge base's API and sync to Outline, with a read-only key of their own, once its runbook turns them on (`clusters/lab/knowledge/README.md`) |
 | `secret.sops.yaml` | made by you, step 1 |
 
 ## Setup, in this order

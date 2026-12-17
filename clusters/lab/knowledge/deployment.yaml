@@ -1,0 +1,134 @@
+# The knowledge base's API (FastAPI on 8080): GET /v1/status, POST /v1/search
+# and POST /v1/retrieve behind a bearer token, GET /healthz without one. It
+# checks every hit against the live source before returning it, so it holds
+# the source keys as well as the sync does.
+#
+# replicas: 0 until docs/runbooks/knowledge.md step 5. Recreate: one replica,
+# never two, and never a surge pod the quota did not plan for.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: knowledge
+  namespace: knowledge
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: knowledge
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: knowledge
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: knowledge
+          image: ghcr.io/baakhoff/knowledge:0.1.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PGHOST
+              value: postgres.knowledge.svc.cluster.local
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: knowledge
+            - name: PGUSER
+              value: knowledge
+            - name: QDRANT_URL
+              value: http://qdrant.knowledge.svc.cluster.local:6333
+            - name: TMPDIR
+              value: /tmp
+            - name: HOME
+              value: /tmp
+            # The two gates (docs/runbooks/knowledge.md). Both files carry the
+            # same values; change them together, in one commit.
+            - name: KNOWLEDGE_ZDR_VERIFIED
+              value: "false"
+            - name: KNOWLEDGE_SOURCES
+              value: ""
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: PGPASSWORD
+            - name: QDRANT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: QDRANT_API_KEY
+            - name: OPENROUTER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: OPENROUTER_API_KEY
+            # One read-only key per source, each added with its source.
+            - name: OUTLINE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: OUTLINE_API_KEY
+                  optional: true
+            - name: PAPERLESS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: PAPERLESS_API_TOKEN
+                  optional: true
+            - name: KARAKEEP_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: KARAKEEP_API_KEY
+                  optional: true
+            - name: VIKUNJA_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: VIKUNJA_API_TOKEN
+                  optional: true
+            # Shared with lab-mcp and nothing else; the sync never sees it.
+            - name: KNOWLEDGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: KNOWLEDGE_TOKEN
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30
+            failureThreshold: 4
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

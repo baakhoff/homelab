@@ -1,0 +1,22 @@
+# The ceiling for everything that can run here at once: the API, the
+# scheduled sync plus one started by hand, both stores, and the nightly
+# backup's restic pod with the clone of Postgres's claim it reads. Nothing is
+# exposed outside the cluster, so no NodePort, LoadBalancer or Ingress fits.
+# KubeQuotaAlmostFull and KubeQuotaExceeded (kube-prometheus-stack) watch it.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: knowledge
+  namespace: knowledge
+spec:
+  hard:
+    pods: "6"
+    requests.cpu: "1"
+    requests.memory: 2Gi
+    limits.memory: 7Gi
+    persistentvolumeclaims: "3"
+    requests.storage: 20Gi
+    services: "3"
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+    count/ingresses.networking.k8s.io: "0"
