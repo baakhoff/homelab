@@ -2,9 +2,13 @@
 
 Qdrant multiplies these by IDF at query time (the collection's `modifier: idf`), so a document
 vector carries only the saturated term frequency and a query vector carries weight 1 per term.
+IDF is counted over the whole collection, not over the published snapshots: points of other
+sources, of failed attempts and of generations awaiting cleanup all count, so the same snapshot
+can rank differently over time. Search filters which points are returned, not how they are scored.
 Terms: Unicode words, case and diacritics folded; a 5-letter prefix stem for longer alphabetic
 words (inflected forms meet in any language); CJK bigrams; and each identifier-like run
-(`INV-2024-0042`, `pg_dump`, `v1.16.3`) kept whole as `~<run>` so an exact match ranks first.
+(`INV-2024-0042`, `pg_dump`, `v1.16.3`) kept whole as `~<run>`, so an exact match gets a higher
+BM25 score. That is one input to rank fusion, not a guarantee of first place in the results.
 """
 
 import hashlib

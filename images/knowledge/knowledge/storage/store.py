@@ -1,8 +1,8 @@
 """Store: the published per-source snapshot in PostgreSQL plus its vectors in Qdrant."""
 
+import datetime
 import hashlib
 import json
-import math
 import os
 import re
 import urllib.parse
@@ -10,15 +10,24 @@ import uuid
 from typing import NamedTuple
 
 from knowledge.storage import catalog, sparse
-from knowledge.storage.common import DIMENSION, EMBEDDING_MODEL, FIELDS, StoreError, StoreInvalid
+from knowledge.storage.common import (
+    DIMENSION,
+    EMBEDDING_MODEL,
+    FIELDS,
+    StoreBusy,
+    StoreError,
+    StoreInvalid,
+    unit_vector,
+)
 from knowledge.storage.vectors import Vectors
 
-MAX_TEXT_BYTES = 16 * 1024 * 1024  # `text` is only hashed; the bound keeps hashing finite
+MAX_TEXT_BYTES = 1 << 20  # the adapter cap on `text` (1 MiB UTF-8), checked before hashing
 MAX_CHUNK = 1600
 MAX_URL = 2048
 _ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _URL = re.compile(r"/[A-Za-z0-9/._~-]*")
-_ISO = re.compile(r"\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?)?(?:Z|[+-]\d\d:?\d\d)?", re.ASCII)
+_ISO = re.compile(r"(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d):(\d\d)(?::(\d\d)(?:\.\d{1,9})?)?(?:Z|[+-](\d\d):?(\d\d))?)?",
+                  re.ASCII)
 _PORT = re.compile(r"[0-9]{1,5}")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
 _NAME = re.compile(r"[A-Za-z0-9_]{1,63}")
@@ -29,19 +38,28 @@ MAX_QUERY = 512
 EMBED_BATCH = 16
 BATCH_POINTS = 128
 BATCH_DOCUMENTS = 64
+READ_ATTEMPTS = 3
 
 
 def fingerprint(doc: dict) -> str:
-    """SHA-256 over the six adapter fields (never the chunks)."""
+    """SHA-256 over the six adapter fields (never the chunks); `text` over 1 MiB is refused unhashed."""
     if not isinstance(doc, dict) or not all(isinstance(doc.get(k), str) for k in FIELDS):
+        raise StoreInvalid("invalid document")
+    text = doc["text"]
+    if len(text) > MAX_TEXT_BYTES or len(text.encode("utf-8", "surrogatepass")) > MAX_TEXT_BYTES:
         raise StoreInvalid("invalid document")
     return hashlib.sha256(json.dumps([doc[k] for k in FIELDS]).encode("ascii")).hexdigest()
 
 
-def point_id(model: str, source: str, doc_id: str, title: str, chunk: str) -> uuid.UUID:
-    """Content address of one embedded passage: same inputs, same vector, same point."""
+def passage_key(model: str, source: str, doc_id: str, title: str, chunk: str) -> uuid.UUID:
+    """Content address of one embedded passage: same inputs, same vector. Decides reuse."""
     key = json.dumps([model, source, doc_id, title, chunk]).encode("ascii")
     return uuid.UUID(bytes=hashlib.sha256(key).digest()[:16])
+
+
+def point_id(key: uuid.UUID, generation: int) -> uuid.UUID:
+    """The Qdrant point holding passage `key` in one generation; no two generations share a point."""
+    return uuid.UUID(bytes=hashlib.sha256(f"{key}:{generation}".encode("ascii")).digest()[:16])
 
 
 def embed_input(title: str, chunk: str) -> str:
@@ -51,7 +69,7 @@ def embed_input(title: str, chunk: str) -> str:
 class Prepared(NamedTuple):
     row: tuple  # (id, title, url, updated_at, fingerprint)
     title: str
-    points: list  # [(point UUID, chunk)], distinct, in first-seen order
+    points: list  # [(passage key, chunk)], distinct, in first-seen order
 
 
 def _utf8(value: str) -> int:
@@ -67,6 +85,23 @@ def _safe_url(url: str) -> bool:
                          and not {".", ".."} & set(url.split("/")))
 
 
+def _timestamp(value: str) -> bool:
+    """Empty, or an ISO 8601 date or timestamp that names a real moment (no 24:00, leap seconds, 0000)."""
+    if value == "":
+        return True
+    match = _ISO.fullmatch(value) if len(value) <= 40 else None
+    if match is None:
+        return False
+    year, month, day, hour, minute, second, zone_hours, zone_minutes = match.groups()
+    try:
+        datetime.date(int(year), int(month), int(day))
+        if hour is not None:
+            datetime.time(int(hour), int(minute), int(second or 0))
+    except ValueError:
+        return False
+    return zone_hours is None or (int(zone_hours) < 24 and int(zone_minutes) < 60)
+
+
 def prepare(source: str, doc: dict) -> Prepared | None:
     """Validate one adapter document plus `chunks`; None when it has no chunks to index."""
     if not isinstance(doc, dict) or set(doc) != {*FIELDS, "chunks"} or doc["source"] != source:
@@ -74,16 +109,16 @@ def prepare(source: str, doc: dict) -> Prepared | None:
     fp = fingerprint(doc)
     doc_id, title, url, updated_at, chunks = doc["id"], doc["title"], doc["url"], doc["updated_at"], doc["chunks"]
     _utf8(title)
-    if (not _ID.fullmatch(doc_id) or len(title) > 256 or not _safe_url(url)
-            or not (updated_at == "" or len(updated_at) <= 40 and _ISO.fullmatch(updated_at))
-            or _utf8(doc["text"]) > MAX_TEXT_BYTES or not isinstance(chunks, list)):
+    _utf8(doc["text"])
+    if (not _ID.fullmatch(doc_id) or len(title) > 256 or not _safe_url(url) or not _timestamp(updated_at)
+            or not isinstance(chunks, list)):
         raise StoreInvalid("invalid document")
     points = {}
     for chunk in chunks:
         if not isinstance(chunk, str) or not chunk.strip() or len(chunk) > MAX_CHUNK:
             raise StoreInvalid("invalid document")
         _utf8(chunk)
-        points.setdefault(point_id(EMBEDDING_MODEL, source, doc_id, title, chunk), chunk)
+        points.setdefault(passage_key(EMBEDDING_MODEL, source, doc_id, title, chunk), chunk)
     if not points:
         return None
     return Prepared((doc_id, title, url, updated_at, fp), title, list(points.items()))
@@ -165,13 +200,20 @@ class Store:
         self._checked = True
 
     def replace(self, source: str, documents, embed) -> None:
-        """Publish `documents` as the complete snapshot of `source`, embedding only new passages."""
+        """Publish `documents` as the complete snapshot of `source`, embedding only new passages.
+
+        The attempt writes only points of its own, never reused, generation; vectors of unchanged
+        passages are copied from the active generation or the previous attempt. After the flip it
+        deletes only older generations, so a writer that lost its lock cannot touch a newer one.
+        """
         _check_sources([source])
         if not callable(embed):
             raise StoreInvalid("invalid embed function")
         db, vectors = self._open()
         with db.writer(source):
             generation, active = db.begin(source)
+            donors = sorted({active, generation - 1} - {0})
+            vectors.drop_generation(source, generation)
             batch, size, expected = [], 0, 0
             for doc in documents:
                 item = prepare(source, doc)
@@ -181,66 +223,75 @@ class Store:
                 size += len(item.points)
                 expected += len(item.points)
                 if size >= BATCH_POINTS or len(batch) >= BATCH_DOCUMENTS:
-                    self._write(source, generation, active, batch, embed)
+                    self._write(source, generation, donors, batch, embed)
                     batch, size = [], 0
             if batch:
-                self._write(source, generation, active, batch, embed)
+                self._write(source, generation, donors, batch, embed)
             if vectors.count(source, generation) != expected:
                 raise StoreError("vector store is incomplete")
             db.publish(source, generation)
-            vectors.delete_stale(source, generation)
+            vectors.drop_older(source, generation)
 
-    def _write(self, source, generation, active, batch, embed):
-        db, vectors = self._catalog, self._vectors
-        db.add(source, generation, [item.row for item in batch],
-               [(point, item.row[0]) for item in batch for point, _ in item.points])
-        wanted = {point: (item.row[0], chunk) for item in batch for point, chunk in item.points}
-        titles = {point: item.title for item in batch for point, _ in item.points}
-        published = set(db.lookup({source: active}, list(wanted))) if active else set()
-        reusable = vectors.existing(source, wanted)
-
-        def generations(point):
-            return sorted({generation, active} if point in published else {generation})
-
-        missing = [point for point in wanted if point not in reusable]
+    def _write(self, source, generation, donors, batch, embed):
+        wanted = {key: (item.row[0], item.title, chunk) for item in batch for key, chunk in item.points}
+        self._catalog.add(source, generation, [item.row for item in batch],
+                          [(point_id(key, generation), doc_id) for key, (doc_id, _, _) in wanted.items()])
+        reused = self._reusable(source, donors, wanted)
+        self._upsert(source, generation, wanted, [(key, reused[key]) for key in wanted if key in reused])
+        missing = [key for key in wanted if key not in reused]
         for start in range(0, len(missing), EMBED_BATCH):
             part = missing[start:start + EMBED_BATCH]
-            texts = [embed_input(titles[p], wanted[p][1]) for p in part]
-            dense = _embeddings(embed(texts), len(part))
-            vectors.upsert([(p, d, sparse.encode(t), {"source": source, "doc": wanted[p][0], "text": wanted[p][1],
-                                                     "gens": generations(p)})
-                            for p, d, t in zip(part, dense, texts, strict=True)])
-        vectors.set_generations([p for p in reusable if p in published], sorted({generation, active}))
-        vectors.set_generations([p for p in reusable if p not in published], [generation])
+            dense = _embeddings(embed([embed_input(wanted[k][1], wanted[k][2]) for k in part]), len(part))
+            self._upsert(source, generation, wanted, list(zip(part, dense, strict=True)))
+
+    def _reusable(self, source, donors, wanted) -> dict:
+        """{passage key: unit vector} for passages stored intact in a donor generation."""
+        if not donors:
+            return {}
+        asked = {point_id(key, g): key for key in wanted for g in donors}
+        reused = {}
+        for point, (payload, dense) in self._vectors.fetch(list(asked)).items():
+            key = asked.get(point)
+            if key is None or key in reused:
+                continue
+            doc_id, _, chunk = wanted[key]
+            vector = unit_vector(dense)
+            if payload == {"source": source, "doc": doc_id, "text": chunk} and vector is not None:
+                reused[key] = vector
+        return reused
+
+    def _upsert(self, source, generation, wanted, pairs):
+        for start in range(0, len(pairs), EMBED_BATCH):
+            self._vectors.upsert([
+                (point_id(key, generation), dense, sparse.encode(embed_input(title, chunk)),
+                 {"source": source, "gen": generation, "doc": doc_id, "text": chunk})
+                for key, dense in pairs[start:start + EMBED_BATCH]
+                for doc_id, title, chunk in (wanted[key],)])
 
     def search(self, sources: list, query: str, vector: list, limit: int) -> list:
+        """Hits from the published snapshots. A query that crosses a publish is run again on the new
+        snapshot, at most READ_ATTEMPTS times; then StoreBusy."""
         sources = _check_sources(sources)
         if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY:
             raise StoreInvalid("invalid query")
-        dense = _vector(vector, StoreInvalid("invalid query vector"))
+        dense = unit_vector(vector)
+        if dense is None:
+            raise StoreInvalid("invalid query vector")
         if type(limit) is not int or not 1 <= limit <= 60:
             raise StoreInvalid("invalid limit")
         db, vectors = self._open()
-        with db.snapshot():
+        terms = sparse.encode(query, query=True)
+        for _ in range(READ_ATTEMPTS):
             active = db.active(sources)
             if not active:
                 return []
-            found = vectors.query(active, dense, sparse.encode(query, query=True), limit)
-            rows = db.lookup(active, [point for point, _, _ in found])
-        hits = []
-        for point, score, payload in found:
-            row = rows.get(point)
-            text = payload.get("text")
-            if row is None or not isinstance(text, str) or not text.strip() or len(text) > MAX_CHUNK:
-                continue
-            src, doc_id, title, url, updated_at, fp = row
-            if (payload.get("source"), payload.get("doc")) != (src, doc_id) or src not in active or \
-                    point_id(EMBEDDING_MODEL, src, doc_id, title, text) != point:
-                continue
-            hits.append({"source": src, "id": doc_id, "title": title, "text": text, "url": url,
-                         "updated_at": updated_at, "score": score, "fingerprint": fp})
-        hits.sort(key=lambda hit: -hit["score"])
-        return hits
+            found = vectors.query(active, dense, terms, limit)
+            with db.snapshot():
+                if db.active(sources) != active:
+                    continue  # generations only grow: unchanged numbers mean nothing was published
+                rows = db.lookup(active, [point for point, _, _ in found])
+            return _hits(active, found, rows)
+        raise StoreBusy("search kept crossing publishes")
 
     def status(self, sources: list) -> list:
         sources = _check_sources(sources)
@@ -254,6 +305,24 @@ class Store:
         return result
 
 
+def _hits(active: dict, found: list, rows: dict) -> list:
+    """Hits whose point, payload and passage text all agree with the published catalog."""
+    hits = []
+    for point, score, payload in found:
+        row = rows.get(point)
+        text = payload.get("text")
+        if row is None or not isinstance(text, str) or not text.strip() or len(text) > MAX_CHUNK:
+            continue
+        src, doc_id, title, url, updated_at, fp = row
+        if (payload.get("source"), payload.get("doc")) != (src, doc_id) or src not in active or \
+                point_id(passage_key(EMBEDDING_MODEL, src, doc_id, title, text), active[src]) != point:
+            continue
+        hits.append({"source": src, "id": doc_id, "title": title, "text": text, "url": url,
+                     "updated_at": updated_at, "score": score, "fingerprint": fp})
+    hits.sort(key=lambda hit: -hit["score"])
+    return hits
+
+
 def _check_sources(sources) -> list:
     if (not isinstance(sources, list) or not 1 <= len(sources) <= MAX_SOURCES
             or not all(isinstance(s, str) and _SOURCE.fullmatch(s) for s in sources)
@@ -262,14 +331,10 @@ def _check_sources(sources) -> list:
     return list(sources)
 
 
-def _vector(value, error) -> list:
-    if (not isinstance(value, (list, tuple)) or len(value) != DIMENSION
-            or not all(type(x) in (int, float) and math.isfinite(x) for x in value)):
-        raise error
-    return [float(x) for x in value]
-
-
 def _embeddings(result, count) -> list:
     if not isinstance(result, list) or len(result) != count:
         raise StoreError("invalid embedding")
-    return [_vector(v, StoreError("invalid embedding")) for v in result]
+    vectors = [unit_vector(v) for v in result]
+    if any(v is None for v in vectors):
+        raise StoreError("invalid embedding")
+    return vectors

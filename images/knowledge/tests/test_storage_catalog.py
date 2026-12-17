@@ -104,9 +104,8 @@ def test_check_refuses_a_missing_or_different_model(meta):
 
 def test_writer_lock_is_exclusive_and_always_released():
     busy = ScriptedConnection(answers={cat.LOCK: [(False,)]})
-    with pytest.raises(StoreBusy):
-        with cat.Catalog(busy).writer("outline"):
-            pass
+    with pytest.raises(StoreBusy), cat.Catalog(busy).writer("outline"):
+        pass
     assert cat.UNLOCK not in busy.queries()
     conn = ScriptedConnection()
     with pytest.raises(RuntimeError), cat.Catalog(conn).writer("outline"):

@@ -4,6 +4,7 @@ FakeQdrant is a real HTTP server on 127.0.0.1 speaking the subset of the Qdrant 
 store uses, strict about request shapes so a malformed request fails here as it would there.
 FakeCatalogDB is an in-memory stand-in for the PostgreSQL catalog with the same semantics; the same
 behaviour suite runs against real PostgreSQL and Qdrant in CI, which keeps the doubles honest.
+The fake breaks ties by point id; real Qdrant defines no tie order, so tests must not rely on one.
 """
 
 import contextlib
@@ -38,6 +39,14 @@ def _matches(flt, point):
 
 
 def _condition(cond, point):
+    if "key" in cond and "range" in cond:
+        value, bounds = point["payload"].get(cond["key"]), cond["range"]
+        if set(cond) != {"key", "range"} or not bounds or set(bounds) - {"lt", "gt", "lte", "gte"} or not all(
+                type(b) in (int, float) for b in bounds.values()):
+            raise BadRequest("range")
+        tests = {"lt": lambda v, b: v < b, "gt": lambda v, b: v > b, "lte": lambda v, b: v <= b,
+                 "gte": lambda v, b: v >= b}
+        return type(value) in (int, float) and all(tests[op](value, b) for op, b in bounds.items())
     if "key" in cond:
         value = point["payload"].get(cond["key"])
         values = value if isinstance(value, list) else [value]
@@ -59,7 +68,8 @@ class FakeQdrant:
         self.api_key = api_key
         self.collections = {}
         self.requests = []
-        self.fail = {}          # (method, path suffix) -> HTTP status to answer instead
+        self.fail = {}          # (method, path suffix) -> HTTP status, or body -> status|None, to answer instead
+        self.result = {}        # (method, path suffix) -> `result`, or body -> result|PASS, to answer with HTTP 200
         self.drop_upserts = False
         self.oversize = False
         self.redirect = False
@@ -121,8 +131,13 @@ class FakeQdrant:
             fields = body.get("with_payload")
             if set(body) - {"ids", "with_payload", "with_vector"}:
                 raise BadRequest("retrieve")
+            vectors = body.get("with_vector", False)
+            if not (vectors is False or (isinstance(vectors, list) and set(vectors) <= {"dense", "bm25"})):
+                raise BadRequest("with_vector")
             found = [coll["points"][str(uuid.UUID(i))] for i in body["ids"] if str(uuid.UUID(i)) in coll["points"]]
-            return 200, [{"id": p["id"], "payload": {k: p["payload"][k] for k in fields}} for p in found]
+            return 200, [{"id": p["id"], "payload": {k: p["payload"][k] for k in fields if k in p["payload"]},
+                          **({"vector": {n: p["vector"][n] for n in vectors if n in p["vector"]}} if vectors else {})}
+                         for p in found]
         if (method, rest) == ("POST", "/points/payload"):
             if set(body) - {"payload", "points", "filter"}:
                 raise BadRequest("payload")
@@ -213,6 +228,13 @@ class FakeQdrant:
         return sorted(scored, key=lambda item: (-item[0], item[1]))[:pre["limit"]]
 
 
+PASS = object()  # a `result` rule's answer for "serve this request normally"
+
+
+def _rule(rule, body):
+    return rule(body) if callable(rule) else rule
+
+
 class _Handler(BaseHTTPRequestHandler):
     fake: FakeQdrant
 
@@ -237,8 +259,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            elif (method, suffix) in fake.fail:
-                status, result = fake.fail[(method, suffix)], None
+            elif (method, suffix) in fake.fail and (status := _rule(fake.fail[(method, suffix)], body)):
+                result = None
+            elif (method, suffix) in fake.result and (answer := _rule(fake.result[(method, suffix)], body)) is not PASS:
+                status, result = 200, answer
             else:
                 try:
                     status, result = fake.handle(method, url.path, body)
@@ -282,20 +306,26 @@ class FakeCatalogDB:
 
 
 class FakeCatalog:
+    """One session. close() is also how tests lose it: the server drops its locks, later calls fail."""
+
     def __init__(self, db):
         self.db = db
+        self.closed = False
 
     def close(self):
         with self.db.mutex:
+            self.closed = True
             for source in [s for s, owner in self.db.locks.items() if owner is self]:
                 del self.db.locks[source]
 
     def _ready(self):
-        if self.db.meta is None:
+        if self.closed or self.db.meta is None:
             raise StoreError("database error")
 
     def setup(self, model, dimension):
         with self.db.mutex:
+            if self.closed:
+                raise StoreError("database error")
             if self.db.meta is None:
                 self.db.meta = (model, dimension)
         self.check(model, dimension)
@@ -317,7 +347,8 @@ class FakeCatalog:
             yield
         finally:
             with self.db.mutex:
-                self.db.locks.pop(source, None)
+                if self.db.locks.get(source) is self:
+                    del self.db.locks[source]
 
     def _drop(self, source, keep):
         for table in (self.db.documents, self.db.passages):
@@ -326,6 +357,7 @@ class FakeCatalog:
 
     def begin(self, source):
         with self.db.mutex:
+            self._ready()
             row = self.db.sources.setdefault(source, {"active": 0, "next": 0, "documents": 0, "passages": 0,
                                                       "synced_at": None})
             row["next"] += 1
@@ -334,6 +366,7 @@ class FakeCatalog:
 
     def add(self, source, generation, documents, passages):
         with self.db.mutex:
+            self._ready()
             keys = [(source, generation, d[0]) for d in documents]
             if len(set(keys)) != len(keys) or set(keys) & set(self.db.documents):
                 raise StoreInvalid("duplicate document")
@@ -344,6 +377,7 @@ class FakeCatalog:
 
     def publish(self, source, generation):
         with self.db.mutex:
+            self._ready()
             row = self.db.sources[source]
             if row["next"] != generation:
                 raise StoreError("snapshot was superseded")
@@ -361,16 +395,20 @@ class FakeCatalog:
             yield
 
     def active(self, sources):
-        return {s: self.db.sources[s]["active"] for s in sources
-                if s in self.db.sources and self.db.sources[s]["active"] > 0}
+        with self.db.mutex:
+            self._ready()
+            return {s: self.db.sources[s]["active"] for s in sources
+                    if s in self.db.sources and self.db.sources[s]["active"] > 0}
 
     def lookup(self, active, points):
         found = {}
-        for source, generation in active.items():
-            for point in points:
-                doc_id = self.db.passages.get((source, generation, point))
-                if doc_id is not None:
-                    found[point] = (source, *self.db.documents[(source, generation, doc_id)])
+        with self.db.mutex:
+            self._ready()
+            for source, generation in active.items():
+                for point in points:
+                    doc_id = self.db.passages.get((source, generation, point))
+                    if doc_id is not None:
+                        found[point] = (source, *self.db.documents[(source, generation, doc_id)])
         return found
 
     def status(self, sources):

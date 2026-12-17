@@ -3,13 +3,18 @@
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 
 import pytest
 
+import knowledge.storage.store as store_module
 from knowledge.storage import EMBEDDING_MODEL, Store, StoreError, StoreInvalid, fingerprint, sparse
-from knowledge.storage.store import embed_input, point_id, prepare, read_config
+from knowledge.storage.common import unit_vector
+from knowledge.storage.store import embed_input, passage_key, point_id, prepare, read_config
+
+MIB = 1 << 20
 
 DOC = {
     "source": "outline",
@@ -50,6 +55,26 @@ def test_fingerprint_is_unambiguous_across_field_boundaries():
 def test_fingerprint_rejects_missing_or_non_string_fields(doc):
     with pytest.raises(StoreInvalid):
         fingerprint(doc)
+
+
+class _NoHashing:
+    @staticmethod
+    def sha256(*args):
+        raise AssertionError("hashed an oversized text")
+
+
+@pytest.mark.parametrize("text", ["x" * (MIB + 1), "é" * (MIB // 2) + "x", "😀" * (MIB // 4) + "x", "x" * (4 * MIB)])
+def test_text_over_one_mib_is_rejected_before_hashing(monkeypatch, text):
+    monkeypatch.setattr(store_module, "hashlib", _NoHashing)
+    with pytest.raises(StoreInvalid):
+        fingerprint({**DOC, "text": text})
+    with pytest.raises(StoreInvalid):
+        prepare("outline", {**DOC, "text": text, "chunks": ["c"]})
+
+
+@pytest.mark.parametrize("text", ["x" * MIB, "é" * (MIB // 2), "😀" * (MIB // 4)])
+def test_text_of_exactly_one_mib_is_accepted(text):
+    assert re.fullmatch(r"[0-9a-f]{64}", fingerprint({**DOC, "text": text}))
 
 
 # --- sparse BM25 terms -------------------------------------------------------------------------
@@ -116,7 +141,8 @@ def test_prepare_returns_metadata_row_and_one_point_per_distinct_chunk():
     item = prepare("outline", GOOD)
     assert item.row == ("doc-1", "Boiler manual", "/doc/boiler-manual-abc123", "2026-12-01T10:00:00Z", fingerprint(DOC))
     assert [chunk for _, chunk in item.points] == ["Bleed the radiators.", "Check the pressure."]
-    assert item.points[0][0] == point_id(EMBEDDING_MODEL, "outline", "doc-1", "Boiler manual", "Bleed the radiators.")
+    expected = passage_key(EMBEDDING_MODEL, "outline", "doc-1", "Boiler manual", "Bleed the radiators.")
+    assert item.points[0][0] == expected
 
 
 def test_prepare_skips_documents_without_chunks():
@@ -133,7 +159,10 @@ def test_prepare_skips_documents_without_chunks():
     {"url": "/" + "a" * 2048},
     {"updated_at": "2" * 41}, {"updated_at": None}, {"updated_at": "yesterday"}, {"updated_at": "<b>2026</b>"},
     {"updated_at": "2026-12-01T10:00:00Z\n"}, {"updated_at": "\u0662\u0660\u0662\u0666-12-01"},
-    {"text": "x" * (16 * 1024 * 1024 + 1)}, {"text": "\ud800"},
+    {"updated_at": "2026-02-30"}, {"updated_at": "2026-13-01"}, {"updated_at": "2026-99-39T87:99:99Z"},
+    {"updated_at": "2026-12-01T24:00:00Z"}, {"updated_at": "2026-12-01T10:60Z"}, {"updated_at": "2026-12-01T10:00:60Z"},
+    {"updated_at": "2026-12-01T10:00:00+24:00"}, {"updated_at": "0000-01-01"}, {"updated_at": "2026-12-01Z"},
+    {"text": "x" * (MIB + 1)}, {"text": "\ud800"},
     {"chunks": "not a list"}, {"chunks": [""]}, {"chunks": ["   "]}, {"chunks": ["x" * 1601]}, {"chunks": [7]},
     {"chunks": ["\ud800"]},
 ])
@@ -149,25 +178,63 @@ def test_prepare_rejects_missing_keys():
 
 def test_prepare_accepts_contract_edges():
     edge = {**GOOD, "id": "A-z_0.9" + "x" * 121, "title": "", "url": "", "updated_at": "",
-            "text": "é" * (8 * 1024 * 1024), "chunks": ["y" * 1600]}
+            "text": "é" * (MIB // 2), "chunks": ["y" * 1600]}
     assert prepare("outline", edge).points[0][1] == "y" * 1600
 
 
 @pytest.mark.parametrize("value", ["2026-12-01", "2026-12-01T10:00Z", "2026-12-01T10:00:00.123456+01:00",
-                                   "2026-12-01 10:00:00", "2026-12-01T10:00:00.123456789-0530"])
+                                   "2026-12-01 10:00:00", "2026-12-01T10:00:00.123456789-0530", "2028-02-29",
+                                   "2026-12-31T23:59:59+14:00", "0001-01-01T00:00:00-23:59"])
 def test_prepare_accepts_iso_timestamps(value):
     assert prepare("outline", {**GOOD, "updated_at": value}).row[3] == value
 
 
-def test_point_ids_change_with_model_source_document_title_and_chunk():
+def test_passage_keys_change_with_model_source_document_title_and_chunk():
     base = ("m", "outline", "doc-1", "Title", "chunk")
-    ids = {point_id(*base)}
+    keys = {passage_key(*base)}
     for position in range(len(base)):
         changed = list(base)
         changed[position] += "x"
-        ids.add(point_id(*changed))
-    assert len(ids) == len(base) + 1
-    assert point_id(*base) == point_id(*base)
+        keys.add(passage_key(*changed))
+    assert len(keys) == len(base) + 1
+    assert passage_key(*base) == passage_key(*base)
+
+
+def test_point_ids_are_owned_by_one_generation():
+    key, other = passage_key("m", "outline", "d", "T", "chunk"), passage_key("m", "outline", "d", "T", "other")
+    ids = {point_id(k, g) for k in (key, other) for g in (1, 2, 3, 2**40)}
+    assert len(ids) == 8 and point_id(key, 2) == point_id(key, 2) and key not in ids
+
+
+# --- vectors -------------------------------------------------------------------------------------
+
+def _f32(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+@pytest.mark.parametrize("raw", [
+    [1e40] + [0.0] * 3071, [1e-50] + [0.0] * 3071, [1e308] * 3072, [5e-324] * 3072, [1] * 3072,
+    [3.0, -4.0] + [0.0] * 3070, [(-1) ** i * (i + 1) for i in range(3072)], tuple([0.25] * 3072),
+])
+def test_unit_vector_normalizes_in_binary64_then_narrows_to_binary32(raw):
+    vector = unit_vector(raw)
+    assert isinstance(vector, list) and len(vector) == 3072
+    assert all(type(x) is float and math.isfinite(x) and _f32(x) == x for x in vector)
+    assert math.isclose(math.fsum(x * x for x in vector), 1.0, rel_tol=1e-5)
+
+
+def test_unit_vector_keeps_direction():
+    assert unit_vector([3.0, -4.0] + [0.0] * 3070)[:3] == [_f32(0.6), _f32(-0.8), 0.0]
+    assert unit_vector([1e-50] + [0.0] * 3071)[:2] == [1.0, 0.0]
+
+
+@pytest.mark.parametrize("raw", [
+    [0.0] * 3072, [-0.0] * 3072, [10 ** 400] + [0.0] * 3071, [math.inf] + [0.0] * 3071, [math.nan] + [1.0] * 3071,
+    [True] * 3072, ["1"] * 3072, [0.1] * 3071, [0.1] * 3073, "x" * 3072, None, {i: 0.1 for i in range(3072)},
+    [[0.1]] * 3072,
+])
+def test_unit_vector_rejects_what_cannot_be_stored(raw):
+    assert unit_vector(raw) is None
 
 
 def test_embed_input_prefixes_title_within_provider_bounds():

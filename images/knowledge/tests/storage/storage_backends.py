@@ -1,21 +1,23 @@
 """Backends for the storage behaviour suite: loopback fakes always, real stores only in CI.
 
-The real backend runs only with KNOWLEDGE_TEST_STORES=true, and only when PGHOST and QDRANT_URL
-point at this machine (throwaway CI service containers). It drops the knowledge tables and the
-Qdrant collection before each test, so it refuses any other host.
+The real backend drops the knowledge tables and the Qdrant collection before each test, so it
+runs only against the disposable CI target agreed with the CI author (DISPOSABLE plus two random
+per-run secrets) and only when both KNOWLEDGE_TEST_STORES=true and KNOWLEDGE_TEST_DISPOSABLE=true.
+Anything else, including any inherited libpq setting (PGHOSTADDR, PGSERVICE, ...), raises before a
+connection is attempted. Every PostgreSQL connection it makes, its own and every Store's, re-checks
+the environment and pins the numeric address, so libpq cannot reach another host.
 """
 
 import hashlib
 import os
 import re
-import urllib.parse
 
 import httpx
 from storage_fakes import FakeCatalogDB, FakeQdrant
 
-from knowledge.storage import DIMENSION, Store
+from knowledge.storage import DIMENSION, Store, catalog
+from knowledge.storage.store import read_config
 
-LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 API_KEY = "synthetic-key"
 SYNTHETIC_ENV = {
     "PGHOST": "postgres.knowledge.svc.cluster.local",
@@ -26,9 +28,42 @@ SYNTHETIC_ENV = {
     "QDRANT_API_KEY": API_KEY,
 }
 
+FLAGS = ("KNOWLEDGE_TEST_STORES", "KNOWLEDGE_TEST_DISPOSABLE")
+DISPOSABLE = {
+    "PGHOST": "127.0.0.1",
+    "PGPORT": "5432",
+    "PGDATABASE": "knowledge_test",
+    "PGUSER": "knowledge_test",
+    "QDRANT_URL": "http://127.0.0.1:6333",
+}
+HOSTADDR = "127.0.0.1"
+SECRETS = ("PGPASSWORD", "QDRANT_API_KEY")
+MIN_SECRET = 16
+_SECRET = re.compile(r"[\x21-\x7e]+")
+_LIBPQ_ALLOWED = {"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"}
+_TARGET = {"host": DISPOSABLE["PGHOST"], "port": int(DISPOSABLE["PGPORT"]), "dbname": DISPOSABLE["PGDATABASE"],
+           "user": DISPOSABLE["PGUSER"]}
 
-def real_stores_enabled() -> bool:
-    return os.environ.get("KNOWLEDGE_TEST_STORES") == "true"
+
+def real_stores_requested(env=os.environ) -> bool:
+    """Either flag set asks for real stores; RealBackend then insists on the whole contract."""
+    return any(env.get(flag) for flag in FLAGS)
+
+
+def check_disposable_target(env=os.environ) -> None:
+    """Raise unless `env` names exactly the disposable CI target. Never connects; never echoes values."""
+    if any(env.get(flag) != "true" for flag in FLAGS):
+        raise RuntimeError("real store tests need KNOWLEDGE_TEST_STORES=true and KNOWLEDGE_TEST_DISPOSABLE=true")
+    for key, value in DISPOSABLE.items():
+        if env.get(key) != value:
+            raise RuntimeError(f"real store tests need the disposable CI target: {key}")
+    for key in SECRETS:
+        value = env.get(key, "")
+        if len(value) < MIN_SECRET or not _SECRET.fullmatch(value):
+            raise RuntimeError(f"real store tests need a random disposable {key}")
+    inherited = sorted(key for key in env if key.startswith("PG") and key not in _LIBPQ_ALLOWED)
+    if inherited:
+        raise RuntimeError("real store tests refuse inherited libpq settings: " + ", ".join(inherited))
 
 
 def embed_text(text: str) -> list[float]:
@@ -71,9 +106,15 @@ class _Backend:
         response.raise_for_status()
         return response.json()["result"]
 
-    def count(self, source):
-        body = {"filter": {"must": [{"key": "source", "match": {"value": source}}]}, "exact": True}
-        return self.qdrant("POST", "/points/count", body)["count"]
+    def count(self, source, generation=None):
+        must = [{"key": "source", "match": {"value": source}}]
+        if generation is not None:
+            must.append({"key": "gen", "match": {"value": generation}})
+        return self.qdrant("POST", "/points/count", {"filter": {"must": must}, "exact": True})["count"]
+
+    def generations(self, source, upto=8):
+        """{generation: points} for the source's first `upto` generation numbers."""
+        return {g: n for g in range(1, upto + 1) if (n := self.count(source, g))}
 
 
 class FakeBackend(_Backend):
@@ -93,6 +134,10 @@ class FakeBackend(_Backend):
     def set_model(self, model):
         self.db.meta = (model, self.db.meta[1])
 
+    def disconnect(self, store):
+        """Lose the store's database session: its locks go, its later catalog calls fail."""
+        store._catalog.close()
+
     def reset(self):
         self.qdrant_server.collections.clear()
         self.db.__init__()
@@ -103,22 +148,40 @@ class FakeBackend(_Backend):
 
 
 class RealBackend(_Backend):
-    def __init__(self):
+    def __init__(self, monkeypatch):
+        check_disposable_target()
         import psycopg
 
-        from knowledge.storage.store import read_config
-        self.pg, (url, key) = read_config(os.environ)
-        if self.pg["host"] not in LOOPBACK or urllib.parse.urlsplit(url).hostname not in LOOPBACK:
-            raise RuntimeError("real store tests run only against loopback CI services")
         self.psycopg = psycopg
+        pg, (url, key) = read_config(os.environ)
+        self.pg = self._pinned(pg)
+        monkeypatch.setattr(Store, "_connect", staticmethod(self._connect))
         self.http = httpx.Client(base_url=url, headers={"api-key": key}, trust_env=False, timeout=30)
 
+    @staticmethod
+    def _pinned(config):
+        if {k: config.get(k) for k in _TARGET} != _TARGET:
+            raise RuntimeError("real store tests need the disposable CI target: PGHOST")
+        return {**config, "hostaddr": HOSTADDR}
+
+    def _connect(self, config):
+        check_disposable_target()
+        return catalog.connect(self._pinned(config))
+
     def sql(self, query, params=()):
+        check_disposable_target()
         with self.psycopg.connect(**self.pg, autocommit=True) as conn:
-            conn.execute(query, params)
+            cursor = conn.execute(query, params)
+            return cursor.fetchall() if cursor.description else None
 
     def set_model(self, model):
         self.sql("UPDATE knowledge_meta SET model = %s", (model,))
+
+    def disconnect(self, store):
+        """Terminate the store's server session and wait until its advisory locks are released."""
+        pid = store._catalog._conn.info.backend_pid
+        if self.sql("SELECT pg_terminate_backend(%s, 10000)", (pid,)) != [(True,)]:
+            raise RuntimeError("could not terminate the test session")
 
     def reset(self):
         self.sql("DROP TABLE IF EXISTS knowledge_passages, knowledge_documents, knowledge_sources, knowledge_meta")
@@ -130,6 +193,10 @@ class RealBackend(_Backend):
 
 
 # --- helpers shared by the storage test modules -------------------------------------------------
+
+def ids(hits):
+    return [hit["id"] for hit in hits]
+
 
 def doc(source, doc_id, chunks, title=None, updated_at="2026-12-01T10:00:00Z"):
     return {"source": source, "id": doc_id, "title": f"Title {doc_id}" if title is None else title,

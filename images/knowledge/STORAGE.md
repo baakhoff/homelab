@@ -25,50 +25,85 @@ caller can compare it with the live document.
 | `knowledge_sources` | Per source: `active_generation`, `next_generation`, counts, `synced_at`. |
 | `knowledge_documents` | `(source, generation, id)` with title, url, updated_at, fingerprint. |
 | `knowledge_passages` | `(source, generation, point)` linking a Qdrant point to its document. |
-| Qdrant `knowledge` | Per passage: dense vector `dense` (3072, cosine, on disk, HNSW on disk) and sparse `bm25` (IDF modifier, index on disk); payload `source`, `doc`, `text`, `gens`; keyword index on `source`, integer index on `gens`. |
+| Qdrant `knowledge` | Per passage and generation: dense vector `dense` (3072, cosine, on disk, HNSW on disk) and sparse `bm25` (IDF modifier, index on disk); payload `source`, `gen`, `doc`, `text`; keyword index on `source`, integer index on `gen`. |
 
-Point ids are content addresses: a UUID from SHA-256 of (model, source, document id, title,
-passage). The same passage under the same title is the same point, so it is never embedded
-twice.
+Two identities:
+
+- The **passage key** is a content address: a UUID from SHA-256 of (model, source, document id,
+  title, passage). It decides reuse: the same key means the same embedding input, so it is never
+  embedded twice.
+- The **point id** is a UUID from SHA-256 of (passage key, generation). Every point belongs to
+  exactly one generation of one source, and no two generations share a point.
+
+Generation numbers come from `next_generation`, which is incremented and committed before an
+attempt writes anything, so a failed or abandoned attempt never shares its number with a later one.
 
 ## Writing a snapshot
 
-`replace()` takes a per-source advisory lock (a second writer gets `StoreBusy`), allocates a
-fresh generation and streams the documents in batches of at most 64 documents or 128 passages.
-Per batch it records metadata, reuses points that exist with exactly the expected payload,
-embeds only the rest (at most 16 texts per call) and tags every point of the batch with the new
-generation. Before publishing it checks that Qdrant holds exactly the expected number of points
-for the generation. Publishing flips `active_generation` and drops the other generations in one
-PostgreSQL transaction; then points outside the new generation are deleted from Qdrant.
+`replace()` takes a per-source session advisory lock (a second writer gets `StoreBusy`),
+allocates a fresh generation and streams the documents in batches of at most 64 documents or 128
+passages. Per batch it records the metadata, then fetches the same passages' points from the
+active generation and from the previous attempt (`generation - 1`, if it failed). A vector is
+copied into the new generation's point only if the stored payload matches exactly and the vector
+is valid; the rest are embedded (at most 16 texts per call). Every write waits for Qdrant to
+report it `completed`. Before publishing, Qdrant must hold exactly the expected number of points
+for the new generation. Publishing flips `active_generation` and drops the other generations'
+rows in one PostgreSQL transaction; then Qdrant points of older generations are deleted.
+
+An attempt writes and deletes only its own generation's points, and its cleanup deletes only
+generations below its own. A writer that loses its database session (and with it the lock) can
+therefore not change what a later writer publishes: its late writes land in its own, unpublished
+generation and its late cleanup cannot reach a newer one. A lost session fails the next catalog
+call, so the abandoned attempt never publishes.
 
 Any failure before the flip (invalid or duplicate document, a document from another source, a
-scan or provider exception, a short Qdrant write) leaves the published snapshot untouched and
-searchable. A rerun reuses every point already written. If the Qdrant cleanup after the flip
-fails, `replace()` raises; the stale points are invisible to search and the next run deletes
-them. An empty iterable publishes an empty snapshot: callers must only call `replace()` after a
-complete scan.
+scan or provider exception, a short or unconfirmed Qdrant write) leaves the published snapshot
+untouched and searchable. A rerun reuses the vectors the failed attempt finished. If the Qdrant
+cleanup after the flip fails, `replace()` raises; the stale points are invisible to search and
+the next successful run deletes them. An empty iterable publishes an empty snapshot: callers
+must only call `replace()` after a complete scan.
 
 ## Searching
 
-`search()` reads the active generations and the hits' metadata in one repeatable-read
-transaction. Qdrant runs a dense and a BM25 prefetch, each filtered to (source, active
-generation), fused with RRF (k = 60); a query without word terms uses the dense retriever alone.
+`search()` reads the active generations, runs the Qdrant query, then opens one repeatable-read
+transaction that reads the active generations again and the hits' metadata. Generation numbers
+only grow, so the same numbers mean no publish crossed the query. If one did, the whole search
+runs again on the new snapshot, at most 3 times; then it fails closed with `StoreBusy`.
+
+Qdrant runs a dense and a BM25 prefetch, each filtered to (source, active generation), fused with
+RRF (k = 60) under the same filter; a query without word terms uses the dense retriever alone.
 Every hit is then checked against PostgreSQL: the point must belong to the active generation of
 its source, the payload must name the same source and document, and the point id must match the
-passage text. Anything else is dropped.
+passage text and generation. Anything else is dropped. Query and document vectors are scaled to
+unit length in double precision, then rounded to single precision, which is what Qdrant stores.
 
 BM25 terms are Unicode words with case and diacritics folded, 5-letter prefixes of longer words
 (so inflected forms meet in any language), CJK bigrams, and identifier-like runs kept whole
 (`INV-2024-0042`, `pg_dump`, `v1.16.3`). Term ids are a stable BLAKE2b hash; Qdrant applies IDF.
 
+Ranking limits:
+
+- **IDF is collection-wide.** Qdrant counts document frequency over every point in the
+  collection: other sources, failed attempts and generations not yet cleaned up all count. The
+  filters decide which points are returned, not how they score, so the same published snapshot
+  can rank differently after another source syncs or a scan fails. Membership never changes.
+- **Ties have no defined order.** Qdrant sums RRF scores in single precision and defines no order
+  among equal scores; documents ranked (1st, 2nd) and (2nd, 1st) by the two retrievers tie, and
+  the result keeps Qdrant's order for them. An exact identifier match raises the BM25 rank, but a
+  document that is far down the dense ranking can still be fused below another one.
+
 ## Errors and limits
 
 All failures are `StoreError` (`StoreBusy`, `StoreInvalid`) with fixed, content-free messages
 and no chained cause. Exceptions from the documents iterable or from `embed` propagate
-unchanged. Qdrant responses are capped at 16 MiB and redirects are not followed; PostgreSQL
+unchanged. Qdrant responses are capped at 16 MiB, redirects are not followed, and every answer's
+shape is checked: anything unexpected is `StoreError("vector store error")`. PostgreSQL
 connections have a 10 s connect timeout and 300 s statement and idle-in-transaction timeouts.
-Document text may be up to 16 MiB (it is only hashed), ids follow the HTTP contract, urls must be
-safe relative paths or empty, and `updated_at` must be an ISO date or timestamp or empty.
+
+Document text may be up to 1 MiB of UTF-8; longer text is rejected before it is hashed. Ids
+follow the HTTP contract, urls must be safe relative paths or empty, and `updated_at` must be
+empty or an ISO 8601 date or timestamp naming a real calendar moment (no `2026-02-30`, `24:00`,
+`:60` seconds or `+24:00` offsets). Embeddings must be 3072 finite numbers, not all zero.
 
 ## Dependencies
 
@@ -86,36 +121,30 @@ From `images/knowledge`:
 
 ```sh
 python -m pytest tests/test_storage_unit.py tests/test_storage_catalog.py \
-  tests/test_storage_wire.py tests/test_storage_behaviour.py
+  tests/test_storage_wire.py tests/test_storage_behaviour.py tests/test_storage_harness.py
 ```
 
 Offline, the behaviour suite runs against a loopback HTTP fake of the Qdrant REST subset and an
-in-memory catalog; the catalog tests script the psycopg connection. With
-`KNOWLEDGE_TEST_STORES=true` the same behaviour suite also runs against real PostgreSQL and
-Qdrant. It drops the knowledge tables and the collection before every test, so it refuses any
-host but loopback. Use it only with throwaway CI service containers, for example:
+in-memory catalog; the catalog tests script the psycopg connection. The fake orders equal scores
+by point id; tests do not rely on that, because real Qdrant defines no order.
 
-```yaml
-services:
-  postgres:
-    image: postgres:18.7
-    env: {POSTGRES_USER: knowledge, POSTGRES_DB: knowledge, POSTGRES_PASSWORD: ci-only-not-a-secret}
-    ports: ["5432:5432"]
-    options: --health-cmd "pg_isready -U knowledge" --health-interval 2s --health-retries 30
-  qdrant:
-    image: qdrant/qdrant:v1.16.3
-    env: {QDRANT__SERVICE__API_KEY: ci-only-not-a-secret}
-    ports: ["6333:6333"]
-env:
-  KNOWLEDGE_TEST_STORES: "true"
-  PGHOST: 127.0.0.1
-  PGPORT: "5432"
-  PGDATABASE: knowledge
-  PGUSER: knowledge
-  PGPASSWORD: ci-only-not-a-secret
-  QDRANT_URL: http://127.0.0.1:6333
-  QDRANT_API_KEY: ci-only-not-a-secret
-```
+The same behaviour suite also runs against real PostgreSQL and Qdrant, but only against a
+disposable CI target, because it drops the knowledge tables and the collection before every
+test. Setting either flag below asks for it; then the harness refuses, before any connection,
+everything except exactly this environment:
 
-Wait for Qdrant before the tests, e.g.
-`curl -fsS --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:6333/readyz`.
+| Variable | Value |
+|---|---|
+| `KNOWLEDGE_TEST_STORES` | `true` |
+| `KNOWLEDGE_TEST_DISPOSABLE` | `true` |
+| `PGHOST` / `PGPORT` | `127.0.0.1` / `5432` |
+| `PGDATABASE` / `PGUSER` | `knowledge_test` / `knowledge_test` |
+| `QDRANT_URL` | `http://127.0.0.1:6333` |
+| `PGPASSWORD`, `QDRANT_API_KEY` | random per run, at least 16 printable characters, no spaces |
+
+No other `PG*` variable may be set (`PGHOSTADDR`, `PGSERVICE`, `PGPASSFILE`, `PGOPTIONS`, ...).
+Every test connection, the harness's own and each `Store`'s, checks the environment again and
+pins libpq to the numeric address `127.0.0.1`. Production configuration is unaffected.
+Generate both secrets in a step before the containers start (for example `openssl rand -hex 24`),
+start `postgres:18.7` with that user, database and password and `qdrant/qdrant:v1.16.3` with
+`QDRANT__SERVICE__API_KEY`, and wait until Qdrant's `/readyz` answers before running the tests.
