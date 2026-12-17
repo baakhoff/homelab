@@ -1,0 +1,284 @@
+# Builds images/knowledge - the lab's knowledge service: its HTTP API and
+# its index job (python -m knowledge.sync) - and tests it before publishing
+# it to GHCR, tagged with images/knowledge/VERSION. Pull requests only
+# build and test. Every test runs inside the image on an internal Docker
+# network that reaches nothing but throwaway PostgreSQL 18 and Qdrant
+# 1.16.3 containers (pinned by digest, random per-run credentials): no
+# internet, no provider, no source, no lab credential. The provider and the
+# sources are synthetic fixtures. The real server is then started with no
+# network and every gate off, and checked over loopback. A push to main
+# that changes images/knowledge, or a manual run on main, also scans and
+# may publish the tested image. Production tags are write-once.
+name: knowledge image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - images/knowledge/**
+      - .github/workflows/knowledge-image.yml
+  pull_request:
+    paths:
+      - images/knowledge/**
+      - .github/workflows/knowledge-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      POSTGRES_IMAGE: docker.io/library/postgres:18.4-trixie@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+      QDRANT_IMAGE: docker.io/qdrant/qdrant:v1.16.3@sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the image
+        run: |
+          version=$(cat images/knowledge/VERSION)
+          docker build --tag knowledge:tested \
+            --build-arg "KNOWLEDGE_VERSION=$version" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            images/knowledge
+
+      # The package is in the image; the tests and the CI checks are not.
+      - name: Check what the image holds
+        run: |
+          docker create --name knowledge-files knowledge:tested
+          docker export knowledge-files | tar -t | sed 's#^\./##; s#^/##' > "$RUNNER_TEMP/files"
+          docker rm knowledge-files
+          for f in app/knowledge/__main__.py app/knowledge/api.py app/knowledge/sync.py app/requirements.txt; do
+            grep -qx "$f" "$RUNNER_TEMP/files" || { echo "missing: $f"; exit 1; }
+          done
+          for d in app/tests/ app/ci/; do
+            if grep -q "^$d" "$RUNNER_TEMP/files"; then echo "built into the image: $d"; exit 1; fi
+          done
+
+      - name: Check how the image starts
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' knowledge:tested)" = 10001:10001
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' knowledge:tested)" = '["python","-m","knowledge"]'
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' knowledge:tested)" = null
+          test "$(docker image inspect --format '{{json .Config.ExposedPorts}}' knowledge:tested)" = '{"8080/tcp":{}}'
+          test "$(docker image inspect --format '{{range .Config.Env}}{{if eq . "HOME=/tmp"}}set{{end}}{{end}}' knowledge:tested)" = set
+
+      # pytest and PyYAML go into a local image on top of the tested one,
+      # made now: the tests then run with no internet to install anything
+      # with, and never touch the image that is published.
+      - name: Build a test image on top
+        run: |
+          docker build --tag knowledge:tests --file - images/knowledge <<'EOF'
+          FROM knowledge:tested
+          USER root
+          COPY requirements-test.txt /tmp/requirements-test.txt
+          RUN python -m pip install --no-cache-dir --root-user-action=ignore --only-binary=:all: -r /tmp/requirements-test.txt \
+           && rm /tmp/requirements-test.txt \
+           && python -m pip check
+          USER 10001:10001
+          EOF
+
+      # An internal network has no route out: the test containers reach
+      # each other and nothing else. The credentials are random, masked,
+      # and gone with the runner.
+      - name: Start PostgreSQL 18 and Qdrant 1.16.3 on an internal network
+        run: |
+          pg_password=$(openssl rand -hex 24)
+          qdrant_key=$(openssl rand -hex 24)
+          echo "::add-mask::$pg_password"
+          echo "::add-mask::$qdrant_key"
+          printf 'PGPASSWORD=%s\nQDRANT_API_KEY=%s\n' "$pg_password" "$qdrant_key" > "$RUNNER_TEMP/stores.env"
+          docker network create --internal knowledge-ci
+          docker run --detach --name postgres --network knowledge-ci \
+            --env POSTGRES_USER=knowledge --env POSTGRES_DB=knowledge --env "POSTGRES_PASSWORD=$pg_password" \
+            "$POSTGRES_IMAGE"
+          docker run --detach --name qdrant --network knowledge-ci \
+            --env "QDRANT__SERVICE__API_KEY=$qdrant_key" --env QDRANT__TELEMETRY_DISABLED=true \
+            "$QDRANT_IMAGE"
+          for _ in $(seq 60); do
+            docker exec postgres pg_isready --host 127.0.0.1 --username knowledge --dbname knowledge >/dev/null && break
+            sleep 1
+          done
+          docker exec postgres pg_isready --host 127.0.0.1 --username knowledge --dbname knowledge
+          docker run --rm --network knowledge-ci --read-only --user 10001:10001 knowledge:tested python -c '
+          import sys, time, httpx
+          for _ in range(60):
+              try:
+                  if httpx.get("http://qdrant:6333/readyz", timeout=2).status_code == 200:
+                      sys.exit(0)
+              except httpx.TransportError:
+                  pass
+              time.sleep(1)
+          sys.exit("qdrant did not become ready")'
+
+      # The CI checks' own tests and the Dockerfile and workflow tests.
+      - name: Run the tests of the CI checks inside the image
+        run: |
+          docker run --rm \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,size=256m,mode=1777 \
+            --user 10001:10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --workdir /src \
+            knowledge:tests sh -ec '
+              python -m pytest -q -p no:cacheprovider -rs images/knowledge/ci > /tmp/pytest.txt || { cat /tmp/pytest.txt; exit 1; }
+              cat /tmp/pytest.txt
+              if grep -qi skipped /tmp/pytest.txt; then echo "a test skipped in the image"; exit 1; fi
+            '
+
+      # Every test, as the pod would run it, with the stores' tests enabled
+      # against the containers above. A test that skips did not run, so a
+      # skip fails the step.
+      - name: Run every test inside the image
+        run: |
+          docker run --rm \
+            --network knowledge-ci \
+            --read-only \
+            --tmpfs /tmp:rw,size=512m,mode=1777 \
+            --user 10001:10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 2g \
+            --pids-limit 512 \
+            --env KNOWLEDGE_TEST_STORES=true \
+            --env PGHOST=postgres --env PGPORT=5432 --env PGDATABASE=knowledge --env PGUSER=knowledge \
+            --env QDRANT_URL=http://qdrant:6333 \
+            --env-file "$RUNNER_TEMP/stores.env" \
+            --mount "type=bind,src=$PWD/images/knowledge/tests,dst=/app/tests,readonly" \
+            --mount "type=bind,src=$PWD/images/knowledge/pytest.ini,dst=/app/pytest.ini,readonly" \
+            --mount "type=bind,src=$PWD/images/knowledge/requirements-test.txt,dst=/app/requirements-test.txt,readonly" \
+            knowledge:tests sh -ec '
+              python -m pytest -q -p no:cacheprovider -rs tests > /tmp/pytest.txt || { cat /tmp/pytest.txt; exit 1; }
+              cat /tmp/pytest.txt
+              if grep -qi skipped /tmp/pytest.txt; then echo "a test skipped in the image"; exit 1; fi
+            '
+
+      # The real server, started as the pod will be: its own user, a
+      # read-only root with /tmp as its only writable place, no
+      # capabilities, and no network at all. Only a throwaway token is set,
+      # so every gate is off. The checks join its network namespace.
+      - name: Start the server with no network
+        run: |
+          token=$(openssl rand -hex 24)
+          echo "::add-mask::$token"
+          printf 'KNOWLEDGE_TOKEN=%s\n' "$token" > "$RUNNER_TEMP/server.env"
+          docker run --detach --name knowledge-server \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,size=64m,mode=1777 \
+            --user 10001:10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 512m \
+            --env-file "$RUNNER_TEMP/server.env" \
+            knowledge:tested
+
+      - name: Check the server over HTTP
+        run: |
+          docker run --rm \
+            --network container:knowledge-server \
+            --read-only \
+            --user 10001:10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --env-file "$RUNNER_TEMP/server.env" \
+            --mount "type=bind,src=$PWD/images/knowledge/ci,dst=/ci,readonly" \
+            knowledge:tested \
+            python /ci/server_checks.py http://127.0.0.1:8080 --startup-timeout 60
+
+      # With no sources set, the sync job and its dry run read nothing and
+      # exit 3 (disabled).
+      - name: Check the sync job's gates
+        run: |
+          for args in "" "--dry-run"; do
+            code=0
+            docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL \
+              --security-opt no-new-privileges knowledge:tested python -m knowledge.sync $args || code=$?
+            test "$code" = 3 || { echo "sync $args exited $code, not 3"; exit 1; }
+          done
+
+      # The server logs fixed words and counters only.
+      - name: Show the server's log and state
+        if: always()
+        run: |
+          docker logs knowledge-server || true
+          docker inspect --format 'running={{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' knowledge-server || true
+
+      # The publish job can only get the image after the checks pass. It
+      # pushes this image rather than building a different one.
+      - name: Save the tested image
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: docker save --output "$RUNNER_TEMP/knowledge.tar" knowledge:tested
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        with:
+          name: knowledge-image
+          path: ${{ runner.temp }}/knowledge.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: test
+    concurrency:
+      group: knowledge-production-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the image version
+        id: version
+        run: |
+          version=$(cat images/knowledge/VERSION)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: knowledge-image
+          path: ${{ runner.temp }}
+
+      - name: Check whether the production tag already exists
+        id: release_tag
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KNOWLEDGE_VERSION: ${{ steps.version.outputs.version }}
+        run: python3 images/knowledge/ci/check_ghcr_tag.py
+
+      # A critical CVE with a fix blocks a new tag. Scan the Docker archive
+      # from the test job, mounted explicitly from the runner's temp path.
+      - name: Scan for critical CVEs with a fix
+        if: steps.release_tag.outputs.absent == 'true'
+        run: |
+          docker run --rm \
+            --mount "type=bind,src=$RUNNER_TEMP/knowledge.tar,dst=/scan/knowledge.tar,readonly" \
+            mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+            image --input /scan/knowledge.tar --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+
+      - uses: docker/login-action@v4
+        if: steps.release_tag.outputs.absent == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the tested image
+        if: steps.release_tag.outputs.absent == 'true'
+        env:
+          KNOWLEDGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/knowledge:$KNOWLEDGE_VERSION"
+          docker load --input "$RUNNER_TEMP/knowledge.tar"
+          docker tag knowledge:tested "$image"
+          docker push "$image"
