@@ -75,6 +75,7 @@ def test_paired_document_metrics_and_language_slices(tmp_path):
     '{"qid":"q1","latency_ms":true,"hits":[]}\n',
     '{"qid":"q1","latency_ms":NaN,"hits":[]}\n',
     '{"qid":"q1","latency_ms":1e999,"hits":[]}\n',
+    json.dumps(run("q1", 10**309)),
     '{"qid":"q1","latency_ms":-1,"hits":[]}\n',
     '{"qid":"q1","latency_ms":1,"hits":[{"source":"outline","id":"non/ascii"}]}\n',
     '{"qid":"q1","latency_ms":1,"hits":[{"source":"unknown","id":"a"}]}\n',
@@ -153,13 +154,16 @@ def test_bundled_synthetic_benchmark_runs_end_to_end(tmp_path):
     for row in labels:
         for ref_ in row["relevant"]:
             assert (ref_["source"], ref_["id"]) in corpus
+
+    def rankings(raw):
+        return {row["qid"]: row["hits"] for row in map(json.loads, raw.splitlines())}
+
     runs = []
     for mode in ("words", "trigrams"):
         args = [data / "corpus.jsonl", data / "questions.jsonl", "--mode", mode]
         result = cli("baseline.py", *args)
         second = cli("baseline.py", *args)
         assert result.returncode == second.returncode == 0, result.stderr
-        rankings = lambda raw: {r["qid"]: r["hits"] for r in map(json.loads, raw.splitlines())}
         hits = rankings(result.stdout)
         assert hits == rankings(second.stdout)
         assert hits["en-id"][0] == by_qid["en-id"]["relevant"][0]

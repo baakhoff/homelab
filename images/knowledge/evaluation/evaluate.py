@@ -5,6 +5,7 @@ import json
 import math
 import re
 from statistics import fmean
+from sys import float_info
 
 SOURCES = frozenset({"outline", "paperless", "karakeep", "vikunja"})
 IDENTIFIER = re.compile(r"[A-Za-z0-9._-]{1,128}")
@@ -65,7 +66,7 @@ def question(row):
 def ranked(row):
     fields(row, "qid", "latency_ms", "hits")
     elapsed = row["latency_ms"]
-    require(type(elapsed) in {int, float} and 0 <= elapsed < math.inf, "invalid latency")
+    require(type(elapsed) in {int, float} and 0 <= elapsed <= float_info.max, "invalid latency")
     return identifier(row["qid"]), (elapsed, references(row["hits"]))
 
 
