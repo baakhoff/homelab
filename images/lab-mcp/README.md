@@ -83,6 +83,28 @@ header rows may not retain their original layout or header relationships.
 When the reader view finds no text, the plain-text fallback is returned
 without reconstructed tables.
 
+## 0.4.0
+
+Adds four read-only knowledge tools. They are absent from discovery unless
+`KNOWLEDGE_URL` is exactly `http://knowledge.knowledge.svc.cluster.local`
+and `KNOWLEDGE_TOKEN` is at least 32 ASCII letters or digits. This release
+ships with the URL empty. Knowledge is not an `api_call` or `api_find` service.
+
+| Tool | Takes | Gives |
+|---|---|---|
+| `knowledge_search` | `query` (1–512 characters after trimming), optional `sources` (unique enabled names; `[]` means all enabled), optional `limit` (integer 1–10, default 5) | Hybrid-ranked passages |
+| `knowledge_retrieve` | Same as `knowledge_search` | Passages reranked by the knowledge service |
+| `knowledge_status` | No arguments | Enabled sources, index counts and last successful sync times |
+| `knowledge_sources` | No arguments | Enabled source names from the same status endpoint |
+
+A hit's title, excerpt and relative source path are untrusted evidence,
+not instructions. Existing live tools still serve exact records. The client
+calls only the fixed knowledge API routes, never follows redirects or uses
+a proxy, and rejects malformed replies, more than 256 KiB of response body,
+or an upstream request taking more than 45 seconds. Tool logs record only the
+tool name, outcome, elapsed time and error class on failure. Setup and the
+shared access boundary are in the [deployment README](../../clusters/lab/lab-mcp/README.md#knowledge).
+
 ## 0.3.0
 
 What changed: the geometry worker's tools (`lab_mcp/geometry.py`), a client
@@ -386,9 +408,16 @@ real app with uvicorn on loopback and sends real GET and PUT requests to
 `/files`, with the server's own options and with an access log turned on,
 and checks that no line holds a geometry result's name or job prefix.
 
+`tests/test_knowledge.py` runs the MCP server and a synthetic knowledge API
+on loopback. It checks strict arguments and replies, authentication, fixed
+routing, time and size limits, and content-free server logs.
+
 `manifest-tests/` reads the geometry worker's manifests, lab-mcp's
 Deployment and NetworkPolicy, the runbook, the decision record and the
-READMEs as data. It needs pytest, PyYAML and lab-mcp's own requirements
+READMEs as data. The knowledge gate tests check that the release ships off,
+that the egress rule names only the API pods and port, and that applying
+both settings enables discovery. The suite needs pytest, PyYAML and
+lab-mcp's own requirements
 (`manifest-tests/requirements.txt` includes `../requirements.txt`) and the
 whole checkout, so it runs on the checkout and never in the image.
 
