@@ -196,19 +196,21 @@ def test_control_characters_go_and_unicode_is_composed():
 
 # -- what is excluded -------------------------------------------------------
 
+# Synthetic credential shapes, assembled at run time so that no secret
+# scanner reading this file mistakes a fixture for a leak.
 @pytest.mark.parametrize("text", [
-    "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
-    "key AKIAABCDEFGHIJKLMNOP here",
-    "token ghp_" + "a1" * 18,
+    "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
+    "key " + "AKIA" + "ABCDEFGHIJKLMNOP" + " here",
+    "token " + "ghp_" + "a1" * 18,
     "github_pat_" + "A1_" * 22,
     "bot 1234567890:" + "A" * 35,
-    "header eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
-    "OPENROUTER_API_KEY=sk-or-v1-" + "0a" * 20,
-    "password: Tr0ub4dor&3xyz",
-    "db_password = 'hunter2hunter2X'",
-    "\u043f\u0430\u0440\u043e\u043b\u044c: Qwerty12345678",
+    "header " + ".".join(["ey" + "JhbGciOiJIUzI1NiJ9", "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0", "abcdefghijklmnop"]),
+    "OPENROUTER_API_KEY=" + "sk-or-v1-" + "0a" * 20,
+    "password" + ": " + "Tr0ub4dor&3xyz",
+    "db_password" + " = '" + "hunter2hunter2X'",
+    "\u043f\u0430\u0440\u043e\u043b\u044c: " + "Qwerty12345678",
     "AGE-SECRET-KEY-1" + "Q" * 58,
-    "xoxb-1234567890-abcdefghij",
+    "xox" + "b-1234567890-abcdefghij",
 ])
 def test_records_holding_common_secrets_are_excluded(text):
     result = prepare(doc(text=f"Intro.\n\n{text}\n\nOutro."))
