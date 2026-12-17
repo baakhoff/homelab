@@ -3,13 +3,15 @@
 Nothing here builds an image or reaches a registry. It checks what the
 README promises: one digest-pinned Python 3.13 base, exact pins installed
 as binary wheels, a non-root server on 8080 whose command the sync job can
-override, and a workflow that tests on pull requests against real
-PostgreSQL 18 and Qdrant 1.16.3 containers with no internet, and publishes
-only from main, only the image it tested, never over an existing tag.
+override, and a workflow that tests on pull requests against throwaway
+PostgreSQL 18 and Qdrant 1.16.3 containers that share one loopback and no
+network, and publishes only from main, only the image it tested, never over
+an existing tag.
 """
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,17 @@ IMAGE = ROOT / "images/knowledge"
 DOCKERFILE = IMAGE / "Dockerfile"
 WORKFLOW = ROOT / ".github/workflows/knowledge-image.yml"
 DIGEST = r"@sha256:[0-9a-f]{64}"
+POSTGRES = ("docker.io/library/postgres:18.7-alpine3.25"
+            "@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5")
+QDRANT = "docker.io/qdrant/qdrant:v1.16.3@sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46"
+# The store tests drop tables, so they run only against throwaway stores on
+# their own loopback, under a database and user named for tests.
+STORE_ENV = {"KNOWLEDGE_TEST_STORES": "true", "KNOWLEDGE_TEST_DISPOSABLE": "true", "PGHOST": "127.0.0.1",
+             "PGPORT": "5432", "PGDATABASE": "knowledge_test", "PGUSER": "knowledge_test",
+             "QDRANT_URL": "http://127.0.0.1:6333"}
+MOUNTED = ("tests", "pytest.ini", "requirements-test.txt", "evaluation")  # read only, never built in
+START, EVERY_TEST = "Start PostgreSQL 18 and Qdrant 1.16.3 on one loopback", "Run every test inside the image"
+SWITCHES = {"--rm", "--detach", "--read-only"}
 MAIN_GATE = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
 
 
@@ -36,6 +49,45 @@ def workflow():
 
 def steps(job):
     return {s.get("name", s.get("uses")): s for s in job["steps"]}
+
+
+def commands(script):
+    """A shell script as its simple commands: quotes resolved, split at newlines, ;, & and |."""
+    lexer = shlex.shlex(re.sub(r"\\\n", " ", script), posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace, lexer.whitespace_split = " \t", True
+    out, current = [], []
+    for token in lexer:
+        if token and set(token) <= set(";&|\n"):
+            out, current = out + [current] * bool(current), []
+        else:
+            current.append(token)
+    return out + [current] * bool(current)
+
+
+def docker_runs(job):
+    """Every `docker run` in a job: (step name, [(option, value)], image and command)."""
+    for step in job["steps"]:
+        for cmd in commands(step.get("run", "")):
+            if cmd[:2] != ["docker", "run"]:
+                continue
+            opts, i = [], 2
+            while cmd[i].startswith("-"):
+                value = "" if cmd[i] in SWITCHES else cmd[i + 1]
+                opts.append((cmd[i], value))
+                i += 1 if cmd[i] in SWITCHES else 2
+            yield step.get("name", ""), opts, cmd[i:]
+
+
+def option(opts, flag):
+    return [value for name, value in opts if name == flag]
+
+
+def env_of(opts):
+    return dict(value.split("=", 1) for value in option(opts, "--env"))
+
+
+def pairs(args):
+    return set(zip(args, args[1:]))
 
 
 # -- Dockerfile ----------------------------------------------------------------
@@ -67,7 +119,7 @@ def test_only_the_package_is_copied_in():
     copies = [ln for ln in instructions() if ln.startswith("COPY ")]
     assert copies == ["COPY requirements.txt .", "COPY knowledge knowledge"]
     ignored = (IMAGE / ".dockerignore").read_text().split()
-    assert {"tests", "ci", "**/__pycache__"} <= set(ignored)
+    assert {"tests", "ci", "evaluation", "**/__pycache__"} <= set(ignored)
 
 
 def test_version_and_changelog_agree():
@@ -97,17 +149,71 @@ def test_pull_requests_only_build_and_test(workflow):
     assert publish["permissions"] == {"contents": "read", "packages": "write"}
 
 
-def test_the_tests_run_in_the_image_against_real_stores_without_internet(workflow):
-    text = WORKFLOW.read_text()
-    assert "docker network create --internal" in text
-    assert re.search(rf"docker\.io/library/postgres:18\.\d+-trixie{DIGEST}", text)
-    assert re.search(rf"docker\.io/qdrant/qdrant:v1\.16\.3{DIGEST}", text)
-    run = steps(workflow["jobs"]["test"])["Run every test inside the image"]["run"]
-    for flag in ("--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--user 10001:10001",
-                 "--network knowledge-ci", "KNOWLEDGE_TEST_STORES=true"):
-        assert flag in run
-    assert "grep -qi skipped" in run
-    assert "OPENROUTER" not in text and "secrets." not in text.replace("secrets.GITHUB_TOKEN", "")
+def test_the_stores_are_the_clusters_pinned_images(workflow):
+    assert workflow["jobs"]["test"]["env"] == {"POSTGRES_IMAGE": POSTGRES, "QDRANT_IMAGE": QDRANT}
+
+
+def test_the_stores_share_one_loopback_and_nothing_else(workflow):
+    job = workflow["jobs"]["test"]
+    named = {option(opts, "--name")[0]: (opts, rest) for _, opts, rest in docker_runs(job) if option(opts, "--name")}
+    postgres, qdrant = named["postgres"], named["qdrant"]
+    assert option(postgres[0], "--network") == ["none"] and postgres[1] == ["$POSTGRES_IMAGE"]
+    assert env_of(postgres[0]) == {"POSTGRES_USER": "knowledge_test", "POSTGRES_DB": "knowledge_test",
+                                   "POSTGRES_PASSWORD": "$pg_password"}
+    assert option(qdrant[0], "--network") == ["container:postgres"] and qdrant[1] == ["$QDRANT_IMAGE"]
+    assert env_of(qdrant[0]) == {"QDRANT__SERVICE__API_KEY": "$qdrant_key", "QDRANT__TELEMETRY_DISABLED": "true"}
+    for _, opts, _ in docker_runs(job):
+        assert len(option(opts, "--network")) == 1
+        assert option(opts, "--network")[0] in ("none", "container:postgres", "container:knowledge-server")
+        assert not {"-p", "-P", "--publish", "--publish-all", "--add-host"} & {flag for flag, _ in opts}
+    assert "docker network" not in WORKFLOW.read_text()
+
+
+def test_the_stores_get_random_credentials_and_are_ready_first(workflow):
+    job = workflow["jobs"]["test"]
+    names = [s.get("name") for s in job["steps"]]
+    start = steps(job)[START]["run"]
+    assert names.index(START) < names.index(EVERY_TEST)
+    assert start.count("openssl rand -hex") == 2 and start.count("::add-mask::") == 2
+    assert "printf 'PGPASSWORD=%s\\nQDRANT_API_KEY=%s\\n'" in start
+    ready = [cmd for cmd in commands(start) if cmd[:4] == ["docker", "exec", "postgres", "pg_isready"]]
+    assert ready and all(pairs(cmd[4:]) >= {("--host", "127.0.0.1"), ("--port", "5432"),
+                                            ("--username", "knowledge_test"), ("--dbname", "knowledge_test")}
+                         for cmd in ready)
+    probes = [(opts, rest) for name, opts, rest in docker_runs(job) if name == START and not option(opts, "--name")]
+    assert len(probes) == 1 and option(probes[0][0], "--network") == ["container:postgres"]
+    assert "http://127.0.0.1:6333/readyz" in " ".join(probes[0][1])
+
+
+def test_every_test_runs_in_the_image_against_the_loopback_stores(workflow):
+    (name, opts, rest), = [run for run in docker_runs(workflow["jobs"]["test"]) if run[0] == EVERY_TEST]
+    assert option(opts, "--network") == ["container:postgres"]
+    assert env_of(opts) == STORE_ENV
+    assert option(opts, "--env-file") == ["$RUNNER_TEMP/stores.env"]
+    for flag in (("--read-only", ""), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges"),
+                 ("--user", "10001:10001")):
+        assert flag in opts
+    mounts = [dict(part.partition("=")[::2] for part in m.split(",")) for m in option(opts, "--mount")]
+    assert all(m.keys() == {"type", "src", "dst", "readonly"} and m["type"] == "bind" for m in mounts)
+    assert {m["src"].removeprefix("$PWD/images/knowledge/"): m["dst"] for m in mounts} == {
+        entry: f"/app/{entry}" for entry in MOUNTED}
+    assert rest[0] == "knowledge:tests" and "-rs tests" in rest[-1] and "grep -qi skipped" in rest[-1]
+    assert "OPENROUTER" not in WORKFLOW.read_text()
+    assert "secrets." not in WORKFLOW.read_text().replace("secrets.GITHUB_TOKEN", "")
+
+
+def test_the_tests_see_every_file_they_read():
+    """Each top-level entry is in the image, mounted for the tests, or build and docs only."""
+    built, other = {"knowledge", "requirements.txt"}, {"Dockerfile", ".dockerignore", "VERSION", "ci"}
+    entries = {p.name for p in IMAGE.iterdir() if p.name not in ("__pycache__", ".pytest_cache")}
+    unplaced = {e for e in entries if e not in built | set(MOUNTED) | other and not e.endswith(".md")}
+    assert not unplaced
+    assert set(MOUNTED) <= entries
+
+
+def test_the_image_holds_the_package_only(workflow):
+    check = steps(workflow["jobs"]["test"])["Check what the image holds"]["run"]
+    assert "for d in app/tests/ app/ci/ app/evaluation/; do" in check
 
 
 def test_the_real_server_is_checked_with_no_network(workflow):

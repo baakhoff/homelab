@@ -1,12 +1,12 @@
 # Builds images/knowledge - the lab's knowledge service: its HTTP API and
 # its index job (python -m knowledge.sync) - and tests it before publishing
 # it to GHCR, tagged with images/knowledge/VERSION. Pull requests only
-# build and test. Every test runs inside the image on an internal Docker
-# network that reaches nothing but throwaway PostgreSQL 18 and Qdrant
-# 1.16.3 containers (pinned by digest, random per-run credentials): no
-# internet, no provider, no source, no lab credential. The provider and the
-# sources are synthetic fixtures. The real server is then started with no
-# network and every gate off, and checked over loopback. A push to main
+# build and test. Every test runs inside the image, sharing one loopback
+# with throwaway PostgreSQL 18 and Qdrant 1.16.3 containers (the cluster's
+# images, pinned by digest, random per-run credentials) and no network at
+# all: no internet, no provider, no source, no lab credential. The provider
+# and the sources are synthetic fixtures. The real server is then started
+# with no network and every gate off, and checked over loopback. A push to main
 # that changes images/knowledge, or a manual run on main, also scans and
 # may publish the tested image. Production tags are write-once.
 name: knowledge image
@@ -31,7 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      POSTGRES_IMAGE: docker.io/library/postgres:18.4-trixie@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+      # The images clusters/lab/knowledge runs.
+      POSTGRES_IMAGE: docker.io/library/postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
       QDRANT_IMAGE: docker.io/qdrant/qdrant:v1.16.3@sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46
     steps:
       - uses: actions/checkout@v7
@@ -45,7 +46,8 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             images/knowledge
 
-      # The package is in the image; the tests and the CI checks are not.
+      # The package is in the image; the tests, the evaluation tools and the
+      # CI checks are not.
       - name: Check what the image holds
         run: |
           docker create --name knowledge-files knowledge:tested
@@ -54,7 +56,7 @@ jobs:
           for f in app/knowledge/__main__.py app/knowledge/api.py app/knowledge/sync.py app/requirements.txt; do
             grep -qx "$f" "$RUNNER_TEMP/files" || { echo "missing: $f"; exit 1; }
           done
-          for d in app/tests/ app/ci/; do
+          for d in app/tests/ app/ci/ app/evaluation/; do
             if grep -q "^$d" "$RUNNER_TEMP/files"; then echo "built into the image: $d"; exit 1; fi
           done
 
@@ -81,33 +83,36 @@ jobs:
           USER 10001:10001
           EOF
 
-      # An internal network has no route out: the test containers reach
-      # each other and nothing else. The credentials are random, masked,
-      # and gone with the runner.
-      - name: Start PostgreSQL 18 and Qdrant 1.16.3 on an internal network
+      # PostgreSQL runs with no network; Qdrant, the readiness probe and the
+      # tests join its network namespace, so the three share one loopback
+      # and nothing else: no route out, no published port. The store tests
+      # drop tables, so they insist on loopback, a disposable flag, and a
+      # database and user named knowledge_test. The credentials are random,
+      # masked, and gone with the runner.
+      - name: Start PostgreSQL 18 and Qdrant 1.16.3 on one loopback
         run: |
           pg_password=$(openssl rand -hex 24)
           qdrant_key=$(openssl rand -hex 24)
           echo "::add-mask::$pg_password"
           echo "::add-mask::$qdrant_key"
           printf 'PGPASSWORD=%s\nQDRANT_API_KEY=%s\n' "$pg_password" "$qdrant_key" > "$RUNNER_TEMP/stores.env"
-          docker network create --internal knowledge-ci
-          docker run --detach --name postgres --network knowledge-ci \
-            --env POSTGRES_USER=knowledge --env POSTGRES_DB=knowledge --env "POSTGRES_PASSWORD=$pg_password" \
+          docker run --detach --name postgres --network none \
+            --env POSTGRES_USER=knowledge_test --env POSTGRES_DB=knowledge_test --env "POSTGRES_PASSWORD=$pg_password" \
             "$POSTGRES_IMAGE"
-          docker run --detach --name qdrant --network knowledge-ci \
+          docker run --detach --name qdrant --network container:postgres \
             --env "QDRANT__SERVICE__API_KEY=$qdrant_key" --env QDRANT__TELEMETRY_DISABLED=true \
             "$QDRANT_IMAGE"
+          # Over TCP: the image's first-start server listens on its socket only.
           for _ in $(seq 60); do
-            docker exec postgres pg_isready --host 127.0.0.1 --username knowledge --dbname knowledge >/dev/null && break
+            docker exec postgres pg_isready --host 127.0.0.1 --port 5432 --username knowledge_test --dbname knowledge_test >/dev/null && break
             sleep 1
           done
-          docker exec postgres pg_isready --host 127.0.0.1 --username knowledge --dbname knowledge
-          docker run --rm --network knowledge-ci --read-only --user 10001:10001 knowledge:tested python -c '
+          docker exec postgres pg_isready --host 127.0.0.1 --port 5432 --username knowledge_test --dbname knowledge_test
+          docker run --rm --network container:postgres --read-only --user 10001:10001 knowledge:tested python -c '
           import sys, time, httpx
           for _ in range(60):
               try:
-                  if httpx.get("http://qdrant:6333/readyz", timeout=2).status_code == 200:
+                  if httpx.get("http://127.0.0.1:6333/readyz", timeout=2).status_code == 200:
                       sys.exit(0)
               except httpx.TransportError:
                   pass
@@ -133,12 +138,13 @@ jobs:
             '
 
       # Every test, as the pod would run it, with the stores' tests enabled
-      # against the containers above. A test that skips did not run, so a
-      # skip fails the step.
+      # against the containers above, on their loopback. The tests, the
+      # evaluation tools they exercise and the test pins are mounted read
+      # only. A test that skips did not run, so a skip fails the step.
       - name: Run every test inside the image
         run: |
           docker run --rm \
-            --network knowledge-ci \
+            --network container:postgres \
             --read-only \
             --tmpfs /tmp:rw,size=512m,mode=1777 \
             --user 10001:10001 \
@@ -146,13 +152,14 @@ jobs:
             --security-opt no-new-privileges \
             --memory 2g \
             --pids-limit 512 \
-            --env KNOWLEDGE_TEST_STORES=true \
-            --env PGHOST=postgres --env PGPORT=5432 --env PGDATABASE=knowledge --env PGUSER=knowledge \
-            --env QDRANT_URL=http://qdrant:6333 \
+            --env KNOWLEDGE_TEST_STORES=true --env KNOWLEDGE_TEST_DISPOSABLE=true \
+            --env PGHOST=127.0.0.1 --env PGPORT=5432 --env PGDATABASE=knowledge_test --env PGUSER=knowledge_test \
+            --env QDRANT_URL=http://127.0.0.1:6333 \
             --env-file "$RUNNER_TEMP/stores.env" \
             --mount "type=bind,src=$PWD/images/knowledge/tests,dst=/app/tests,readonly" \
             --mount "type=bind,src=$PWD/images/knowledge/pytest.ini,dst=/app/pytest.ini,readonly" \
             --mount "type=bind,src=$PWD/images/knowledge/requirements-test.txt,dst=/app/requirements-test.txt,readonly" \
+            --mount "type=bind,src=$PWD/images/knowledge/evaluation,dst=/app/evaluation,readonly" \
             knowledge:tests sh -ec '
               python -m pytest -q -p no:cacheprovider -rs tests > /tmp/pytest.txt || { cat /tmp/pytest.txt; exit 1; }
               cat /tmp/pytest.txt
