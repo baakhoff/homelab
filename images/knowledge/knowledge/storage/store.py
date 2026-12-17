@@ -158,12 +158,14 @@ class Store:
     """Context manager over one PostgreSQL connection and one Qdrant HTTP client. Not thread-safe.
 
     setup() creates both stores idempotently; replace() publishes a complete per-source snapshot;
-    search() and status() read only the published snapshots. Failures raise StoreError (StoreBusy,
-    StoreInvalid); exceptions from the documents iterable or `embed` propagate unchanged. Either way
-    the previously published snapshot stays in place.
+    search() and status() read only the published snapshots. Store failures raise StoreError;
+    exceptions from the documents iterable or `embed` propagate unchanged. A failure before
+    attempting publish leaves the old snapshot in place. A publish error may leave the commit
+    outcome unknown; StoreCleanupError means publish was acknowledged but cleanup failed.
     """
 
     _connect = staticmethod(catalog.connect)
+    _DONOR_PASSAGES = 32  # at most two donor generations, fitting one 64-id retrieve
 
     def __init__(self):
         self._pg, self._qdrant = read_config(os.environ)
@@ -209,6 +211,8 @@ class Store:
         passages are copied from the active generation or the previous attempt. After the flip it
         deletes only older generations, so a writer that lost its lock cannot touch a newer one.
         """
+        from knowledge.storage.common import StoreCleanupError
+
         _check_sources([source])
         if not callable(embed):
             raise StoreInvalid("invalid embed function")
@@ -217,31 +221,47 @@ class Store:
             generation, active = db.begin(source)
             donors = sorted({active, generation - 1} - {0})
             vectors.drop_generation(source, generation)
-            batch, size, expected = [], 0, 0
+            rows, passages, document_count, expected = [], [], 0, 0
             for doc in documents:
                 item = prepare(source, doc)
                 if item is None:
                     continue
-                batch.append(item)
-                size += len(item.points)
+                rows.append(item.row)  # continuations use the row already written
                 expected += len(item.points)
-                if size >= BATCH_POINTS or len(batch) >= BATCH_DOCUMENTS:
-                    self._write(source, generation, donors, batch, embed)
-                    batch, size = [], 0
-            if batch:
-                self._write(source, generation, donors, batch, embed)
+                start = 0
+                while start < len(item.points):
+                    stop = start + BATCH_POINTS - len(passages)
+                    passages.extend((key, (item.row[0], item.title, chunk)) for key, chunk in item.points[start:stop])
+                    start = stop
+                    document_count += 1  # a continuation also takes a document slot
+                    if len(passages) == BATCH_POINTS or document_count == BATCH_DOCUMENTS:
+                        self._write(source, generation, donors, rows, dict(passages), embed)
+                        rows, passages, document_count = [], [], 0
+            if passages:
+                self._write(source, generation, donors, rows, dict(passages), embed)
             if vectors.count(source, generation) != expected:
                 raise StoreError("vector store is incomplete")
             db.publish(source, generation)
-            vectors.drop_older(source, generation)
+            try:
+                vectors.drop_older(source, generation)
+            except Exception:  # noqa: BLE001 - only this post-publish step can be classified as cleanup
+                error = StoreCleanupError("snapshot published; vector cleanup failed")
+            else:
+                return
+            # Raise outside the handler so the cleanup error does not retain upstream details.
+            raise error from None
 
-    def _write(self, source, generation, donors, batch, embed):
-        wanted = {key: (item.row[0], item.title, chunk) for item in batch for key, chunk in item.points}
-        self._catalog.add(source, generation, [item.row for item in batch],
+    def _write(self, source, generation, donors, rows, wanted, embed):
+        self._catalog.add(source, generation, rows,
                           [(point_id(key, generation), doc_id) for key, (doc_id, _, _) in wanted.items()])
-        reused = self._reusable(source, donors, wanted)
-        self._upsert(source, generation, wanted, [(key, reused[key]) for key in wanted if key in reused])
-        missing = [key for key in wanted if key not in reused]
+        keys = list(wanted)
+        missing = []
+        for start in range(0, len(keys), self._DONOR_PASSAGES):
+            part = keys[start:start + self._DONOR_PASSAGES]
+            reused = self._reusable(source, donors, {key: wanted[key] for key in part})
+            self._upsert(source, generation, wanted, [(key, reused[key]) for key in part if key in reused])
+            missing.extend(key for key in part if key not in reused)
+            del reused  # release dense vectors before fetching the next donor window
         for start in range(0, len(missing), EMBED_BATCH):
             part = missing[start:start + EMBED_BATCH]
             dense = _embeddings(embed([embed_input(wanted[k][1], wanted[k][2]) for k in part]), len(part))

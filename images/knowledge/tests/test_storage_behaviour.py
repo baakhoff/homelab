@@ -7,7 +7,14 @@ import sys
 
 import pytest
 
-from knowledge.storage import EMBEDDING_MODEL, StoreBusy, StoreError, StoreInvalid, fingerprint
+from knowledge import storage
+from knowledge.storage import (
+    EMBEDDING_MODEL,
+    StoreBusy,
+    StoreError,
+    StoreInvalid,
+    fingerprint,
+)
 from knowledge.storage.store import passage_key, point_id
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage"))
@@ -117,6 +124,143 @@ def test_metadata_only_changes_are_published_without_embedding(backend):
     assert replace(backend, "outline", moved).calls == []
     hit = search(backend, ["outline"], "bleed radiators")[0]
     assert hit["updated_at"] == "2026-12-15T08:00:00Z" and hit["fingerprint"] == fingerprint(moved[0])
+
+
+@pytest.mark.parametrize(("sizes", "batches"), [
+    ([128], [(1, 1, 128)]),
+    ([257], [(1, 1, 128), (0, 1, 128), (0, 1, 1)]),
+    ([2] * 63 + [3] + [1] * 64, [(64, 64, 128), (63, 64, 64), (1, 1, 1)]),
+], ids=["exact-passage-limit", "one-large-document", "mixed-continuation-and-document-limit"])
+def test_replace_bounds_catalog_and_vector_windows(backend, sizes, batches):
+    docs = [doc("outline", f"d{i}", [f"Observation {j:04d}." for j in range(size)])
+            for i, size in enumerate(sizes)]
+    # Duplicated chunks still collapse within a document, even across windows.
+    docs[0]["chunks"].append(docs[0]["chunks"][0])
+    expected = [(d["id"], chunk) for d in docs for chunk in dict.fromkeys(d["chunks"])]
+
+    def check_replace(replay):
+        catalog_batches, fetched, written = [], [], []
+        embed = Embedder()
+        with backend.store() as store:
+            add, fetch, upsert = store._catalog.add, store._vectors.fetch, store._vectors.upsert
+
+            def record_add(source, generation, rows, passages):
+                catalog_batches.append((len(rows), len({doc_id for _, doc_id in passages}), len(passages)))
+                add(source, generation, rows, passages)
+
+            def record_fetch(points):
+                assert 1 <= len(points) <= 64
+                assert len(fetched) == len(written)  # the previous donor window was already upserted
+                fetched.extend(points)
+                return fetch(points)
+
+            def record_upsert(points):
+                assert 1 <= len(points) <= 16
+                written.extend((payload["doc"], payload["text"]) for _, _, _, payload in points)
+                upsert(points)
+
+            store._catalog.add, store._vectors.fetch, store._vectors.upsert = record_add, record_fetch, record_upsert
+            store.replace("outline", iter(docs), embed)
+        assert catalog_batches == batches
+        assert written == expected
+        assert len(fetched) == (len(expected) if replay else 0)
+        assert len(embed.texts) == (0 if replay else len(expected))
+        [row] = status(backend, ["outline"])
+        assert (row["documents"], row["passages"]) == (len(docs), len(expected))
+        assert backend.count("outline") == len(expected)
+
+    check_replace(replay=False)
+    check_replace(replay=True)
+
+
+def test_failure_in_a_document_continuation_keeps_old_snapshot_and_reuses_written_passages(backend):
+    replace(backend, "outline", OUTLINE)
+    chunks = [f"Observation {j:04d}." for j in range(129)]
+    docs = [doc("outline", "new", chunks)]
+    with backend.store() as store:
+        add = store._catalog.add
+        continuation = False
+
+        def observe_add(source, generation, rows, passages):
+            nonlocal continuation
+            continuation = not rows
+            add(source, generation, rows, passages)
+
+        def fail_on_continuation(texts):
+            if continuation:
+                assert set(ids(search(backend, ["outline"], "boiler router"))) == {"boiler", "router"}
+                raise RuntimeError("synthetic mid-document failure")
+            return [embed_text(t) for t in texts]
+
+        store._catalog.add = observe_add
+        with pytest.raises(RuntimeError, match="synthetic mid-document failure"):
+            store.replace("outline", docs, fail_on_continuation)
+    assert set(ids(search(backend, ["outline"], "boiler router"))) == {"boiler", "router"}
+    assert backend.generations("outline") == {1: 3, 2: 128}
+
+    # Both the old snapshot and the failed attempt are donors for the replay.
+    # Only the unwritten tail needs embedding, and cleanup follows publish.
+    assert replace(backend, "outline", [*OUTLINE, *docs]).texts == [f"Title new\n\n{chunks[-1]}"]
+    assert backend.generations("outline") == {3: 132}
+    [row] = status(backend, ["outline"])
+    assert (row["documents"], row["passages"]) == (3, 132)
+
+
+def test_duplicate_document_across_passage_windows_still_aborts(backend):
+    replace(backend, "outline", OUTLINE)
+    big = doc("outline", "same", [f"Observation {j:04d}." for j in range(129)])
+    duplicate = doc("outline", "same", ["Entirely different passage."])
+    with pytest.raises(StoreInvalid, match="duplicate document"):
+        replace(backend, "outline", [big, duplicate])
+    assert set(ids(search(backend, ["outline"], "boiler router"))) == {"boiler", "router"}
+
+
+def test_cleanup_failure_is_distinct_after_publish_and_next_success_cleans_up(backend):
+    replace(backend, "outline", OUTLINE)
+    docs = [doc("outline", "new", ["A new handbook."])]
+
+    def fail_cleanup(source, generation):
+        raise StoreError("synthetic cleanup details") from ValueError("synthetic upstream details")
+
+    with backend.store() as store:
+        store._vectors.drop_older = fail_cleanup
+        with pytest.raises(StoreError) as caught:
+            store.replace("outline", docs, Embedder())
+    assert ids(search(backend, ["outline"], "handbook")) == ["new"]
+    assert backend.generations("outline") == {1: 3, 2: 1}
+    assert not replace(backend, "outline", docs).calls
+    assert backend.generations("outline") == {3: 1}
+
+    error = caught.value
+    assert type(error) is getattr(storage, "StoreCleanupError", None)
+    assert "StoreCleanupError" in storage.__all__
+    assert str(error) == "snapshot published; vector cleanup failed"
+    assert error.__cause__ is None and error.__context__ is None
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["before-commit", "lost-acknowledgment"])
+def test_unacknowledged_publish_error_is_not_cleanup_failure(backend, committed):
+    replace(backend, "outline", OUTLINE)
+    failure = StoreError("database error")
+    with backend.store() as store:
+        publish = store._catalog.publish
+
+        def fail_publish(source, generation):
+            if committed:
+                publish(source, generation)
+            raise failure
+
+        def unexpected_cleanup(*args):
+            pytest.fail("cleanup ran without an acknowledged publish")
+
+        store._catalog.publish = fail_publish
+        store._vectors.drop_older = unexpected_cleanup
+        with pytest.raises(StoreError) as caught:
+            store.replace("outline", [doc("outline", "new", ["A new handbook."])], Embedder())
+    assert caught.value is failure
+    expected = {"new"} if committed else {"boiler", "router"}
+    assert set(ids(search(backend, ["outline"], "boiler router handbook"))) == expected
+    assert backend.generations("outline") == {1: 3, 2: 1}
 
 
 def test_replacement_removes_deleted_documents_and_their_vectors(backend):

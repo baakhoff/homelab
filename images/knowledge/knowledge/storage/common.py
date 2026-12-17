@@ -17,6 +17,10 @@ class StoreBusy(StoreError):
     """Another writer holds this source, or a search kept crossing publishes."""
 
 
+class StoreCleanupError(StoreError):
+    """Publish was acknowledged, but deleting older vectors failed."""
+
+
 class StoreInvalid(StoreError, ValueError):
     """An argument or document broke the storage contract."""
 

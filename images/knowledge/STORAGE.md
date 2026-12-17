@@ -41,14 +41,16 @@ attempt writes anything, so a failed or abandoned attempt never shares its numbe
 ## Writing a snapshot
 
 `replace()` takes a per-source session advisory lock (a second writer gets `StoreBusy`),
-allocates a fresh generation and streams the documents in batches of at most 64 documents or 128
-passages. Per batch it records the metadata, then fetches the same passages' points from the
-active generation and from the previous attempt (`generation - 1`, if it failed). A vector is
-copied into the new generation's point only if the stored payload matches exactly and the vector
-is valid; the rest are embedded (at most 16 texts per call). Every write waits for Qdrant to
-report it `completed`. Before publishing, Qdrant must hold exactly the expected number of points
-for the new generation. Publishing flips `active_generation` and drops the other generations'
-rows in one PostgreSQL transaction; then Qdrant points of older generations are deleted.
+allocates a fresh generation and prepares one document at a time. Each catalog/write batch holds
+at most 128 passages from at most 64 documents. A large document can span batches; its metadata
+is recorded once, and each continuation counts toward both batch limits. Within each batch the
+writer fetches donor vectors for at most 32 passages at a time: up to 64 point IDs across the
+active generation and the previous attempt (`generation - 1`). It copies vectors whose payloads
+match exactly and whose vectors are valid, releasing them before the next fetch. The rest are
+embedded in calls of at most 16 texts. Upserts hold at most 16 points and wait for Qdrant to
+report them `completed`. Only after every batch completes does the writer check Qdrant's exact
+point count and publish: one PostgreSQL transaction flips `active_generation` and drops the
+other catalog generations, then Qdrant points of older generations are deleted.
 
 An attempt writes and deletes only its own generation's points, and its cleanup deletes only
 generations below its own. A writer that loses its database session (and with it the lock) can
@@ -56,15 +58,17 @@ therefore not change what a later writer publishes: its late writes land in its 
 generation and its late cleanup cannot reach a newer one. A lost session fails the next catalog
 call, so the abandoned attempt never publishes.
 
-Any failure before the flip (invalid or duplicate document, a document from another source, a
-scan or provider exception, a short or unconfirmed Qdrant write) leaves the published snapshot
-untouched and searchable. The next attempt reuses the vectors the failed attempt finished. Only
-the active generation and the immediately preceding one are donors, so after two failed attempts
-in a row the older attempt's vectors are not reused; those passages, and any whose donor point is
-missing, altered or invalid, are embedded again. If the Qdrant cleanup after the flip fails,
-`replace()` raises; the stale points are invisible to search and the next successful run deletes
-them. An empty iterable publishes an empty snapshot: callers must only call `replace()` after a
-complete scan.
+Any failure before attempting publish (invalid or duplicate document, a document from another
+source, a scan or provider exception, a short or unconfirmed Qdrant write) leaves the published
+snapshot untouched and searchable. The next attempt can reuse the vectors the failed attempt
+finished. Only the active generation and the immediately preceding one are donors, so after two
+failed attempts in a row the older attempt's vectors are not reused; those passages, and any
+whose donor point is missing, altered or invalid, are embedded again. If PostgreSQL does not
+acknowledge publish, the commit outcome may be unknown and cleanup is not attempted. If Qdrant
+cleanup fails after acknowledged publish, `replace()` raises `StoreCleanupError`; the new
+snapshot stays searchable, any stale points are ineligible for search, and the next successful
+run deletes them. An empty iterable publishes an empty snapshot: callers must only call
+`replace()` with an iterable that completes a full scan or raises on an incomplete scan.
 
 ## Searching
 
@@ -99,10 +103,10 @@ Ranking limits:
 
 ## Errors and limits
 
-All failures are `StoreError` (`StoreBusy`, `StoreInvalid`) with fixed, content-free messages
-and no chained cause. Exceptions from the documents iterable or from `embed` propagate
-unchanged. Qdrant responses are capped at 16 MiB, redirects are not followed, and every answer's
-shape is checked: anything unexpected is `StoreError("vector store error")`. PostgreSQL
+Store failures are `StoreError` (`StoreBusy`, `StoreCleanupError`, `StoreInvalid`) with fixed,
+content-free messages and no chained cause. Exceptions from the documents iterable or from
+`embed` propagate unchanged. Qdrant responses are capped at 16 MiB, redirects are not followed,
+and every answer's shape is checked: a malformed response is a vector store error. PostgreSQL
 connections have a 10 s connect timeout and 300 s statement and idle-in-transaction timeouts.
 
 Document text may be up to 1 MiB of UTF-8; longer text is rejected before it is hashed. Ids

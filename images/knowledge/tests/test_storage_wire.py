@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from knowledge.storage import EMBEDDING_MODEL, StoreError
+from knowledge.storage import EMBEDDING_MODEL, StoreCleanupError, StoreError
 from knowledge.storage.store import passage_key, point_id
 from knowledge.storage.vectors import CONFIG
 
@@ -264,7 +264,7 @@ def test_cleanup_that_is_only_acknowledged_is_reported(fake):
     replace(fake, "outline", OUTLINE)
     fake.qdrant_server.result[("POST", "/points/delete")] = (
         lambda body: {"status": "acknowledged"} if "range" in str(body) else PASS)
-    with pytest.raises(StoreError, match=r"^vector store error$"):
+    with pytest.raises(StoreCleanupError, match=r"^snapshot published; vector cleanup failed$"):
         replace(fake, "outline", [OUTLINE[1]])
     assert status(fake, ["outline"])[0]["documents"] == 1
 
