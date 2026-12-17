@@ -4,9 +4,12 @@ Nothing here reaches a lab or public host: every adapter gets an injected
 transport that sends its requests to a local server (or records them).
 """
 
+import gzip
 import json
 import re
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -195,6 +198,26 @@ def test_unreachable_source_raises_without_details(name):
         assert error.value.__cause__ is None and error.value.__suppress_context__
 
 
+@pytest.mark.parametrize("name", sorted(KEYS))
+def test_answers_an_injected_transport_already_read_are_accepted(name):
+    """httpx.MockTransport, as callers' tests inject it, hands back bodies already in memory."""
+    method, path, page = listing(name, json.dumps(record(name, "body")).encode())
+    detail_method, detail_path, detail = DETAIL[name]
+    routes = {
+        (method, path): page,
+        (detail_method, detail_path): detail(),
+        ("GET", "/api/v1/projects/3"): reply(vikunja_project(3)),
+    }
+
+    def handler(request):
+        status, raw, headers = routes[(request.method, request.url.path)]
+        return httpx.Response(status, content=raw, headers=headers)
+
+    adapter = S.sources([name], transport=httpx.MockTransport(handler))[name]
+    (doc,) = adapter.scan()
+    assert doc["text"].endswith("body") and adapter.get(doc["id"]) == doc
+
+
 # --- Outline: published, live documents only ------------------------------------
 
 
@@ -210,7 +233,42 @@ def outline_doc(i, **extra):
         "publishedAt": "2026-11-01T10:00:00.000Z",
         "archivedAt": None,
         "deletedAt": None,
+        "isCollectionDeleted": False,  # always sent to signed-in readers (presenters/document.ts)
     } | extra
+
+
+MISSING = object()
+
+
+def outline_with(field, value, i=1):
+    """outline_doc(i) with one field changed, or removed when value is MISSING."""
+    doc = outline_doc(i)
+    if value is MISSING:
+        del doc[field]
+    else:
+        doc[field] = value
+    return doc
+
+
+BAD_STAMPS = [
+    "not an ISO timestamp",
+    "",
+    "2026-12-01",
+    "2026-12-01 10:00:00Z",
+    "2026-12-01T10:00:00.000",  # no zone
+    "2026-13-01T10:00:00.000Z",
+    "2026-12-01T10:00:00.000Z" + " " * 30,
+    0,
+    True,
+    {},
+    ["2026-12-01T10:00:00.000Z"],
+]
+MALFORMED_VISIBILITY = (
+    [(field, MISSING) for field in ("publishedAt", "archivedAt", "deletedAt", "isCollectionDeleted")]
+    + [(field, bad) for field in ("publishedAt", "archivedAt", "deletedAt") for bad in BAD_STAMPS]
+    + [("isCollectionDeleted", bad) for bad in (None, 0, "false", [])]
+    + [("template", bad) for bad in (None, 0, "true")]
+)
 
 
 def outline_list(docs, total=None):
@@ -239,9 +297,10 @@ def test_outline_scan_pages_completely(lab):
         "updated_at": "2026-12-01T10:00:00.000Z",
     }
     assert [c["json"] for c in lab.calls] == [
-        {"statusFilter": ["published"], "sort": "createdAt", "direction": "ASC", "offset": o, "limit": 25}
-        for o in (0, 25, 50)
+        {"statusFilter": ["published"], "sort": "createdAt", "direction": "ASC", "offset": o, "limit": 10}
+        for o in range(0, 60, 10)
     ]
+    assert {c["headers"]["accept-encoding"] for c in lab.calls} == {"identity"}
     assert {c["headers"]["host"] for c in lab.calls} == {HOSTS["outline"]}
     assert all(c["headers"]["authorization"] == AUTH["outline"] for c in lab.calls)
 
@@ -373,6 +432,78 @@ def test_outline_link_is_empty_without_a_safe_url_id(lab):
     assert lab.adapter("outline").scan()[0]["url"] == ""
 
 
+@pytest.mark.parametrize("field, value", MALFORMED_VISIBILITY)
+def test_outline_scan_refuses_missing_or_malformed_visibility(lab, field, value):
+    lab.route("POST", "/api/documents.list", outline_list([outline_doc(2), outline_with(field, value)]))
+    with pytest.raises(S.SourceError):
+        lab.adapter("outline").scan()
+
+
+@pytest.mark.parametrize("field, value", MALFORMED_VISIBILITY)
+def test_outline_get_raises_on_missing_or_malformed_visibility(lab, field, value):
+    lab.route("POST", "/api/documents.info", lambda call: reply({"data": outline_with(field, value)}))
+    with pytest.raises(S.SourceError):
+        lab.adapter("outline").get(outline_doc(1)["id"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"isCollectionDeleted": True},
+        {"deletedAt": "2026-12-02T10:00:00.000Z", "isCollectionDeleted": True},
+        {"archivedAt": "2026-12-02T10:00:00.000Z", "isCollectionDeleted": True},
+        {"publishedAt": None, "isCollectionDeleted": True},
+    ],
+)
+def test_outline_documents_of_deleted_collections_are_not_live(lab, change):
+    doc = outline_doc(7, **change)
+    lab.route("POST", "/api/documents.info", lambda call: reply({"data": doc}))
+    lab.route("POST", "/api/documents.list", outline_list([doc]))
+    adapter = lab.adapter("outline")
+    assert adapter.get(doc["id"]) is None
+    with pytest.raises(S.SourceError):
+        adapter.scan()
+
+
+@pytest.mark.parametrize(
+    "stamps",
+    [
+        {},
+        {"publishedAt": "2026-11-01T10:00:00Z"},
+        {"publishedAt": "2026-11-01T11:00:00.123456+01:00"},
+        {"publishedAt": "2026-11-01T10:00:00.123456789Z", "template": False},
+    ],
+)
+def test_outline_accepts_published_live_documents(lab, stamps):
+    doc = outline_doc(7, **stamps)
+    lab.route("POST", "/api/documents.info", lambda call: reply({"data": doc}))
+    lab.route("POST", "/api/documents.list", outline_list([doc]))
+    adapter = lab.adapter("outline")
+    (scanned,) = adapter.scan()
+    assert adapter.get(doc["id"]) == scanned and scanned["text"] == "Doc 7\n\nBody 7"
+
+
+def test_outline_document_archived_or_deleted_after_the_scan_is_missing(lab):
+    doc = outline_doc(7)
+    lab.route("POST", "/api/documents.info", lambda call: reply({"data": doc}))
+    lab.route("POST", "/api/documents.list", outline_list([doc]))
+    adapter = lab.adapter("outline")
+    (scanned,) = adapter.scan()
+    assert adapter.get(doc["id"]) == scanned
+    doc["archivedAt"] = "2026-12-02T10:00:00.000Z"
+    assert adapter.get(doc["id"]) is None
+    doc.update(archivedAt=None, deletedAt="2026-12-03T10:00:00.000Z")
+    assert adapter.get(doc["id"]) is None
+
+
+@pytest.mark.parametrize("total", [0, 2])
+def test_outline_scan_refuses_a_count_that_disagrees_with_the_rows(lab, total):
+    page = {"pagination": {"offset": 0, "limit": 25, "total": total}, "data": [outline_doc(1)]}
+    lab.route("POST", "/api/documents.list", lambda call: reply(page))
+    with pytest.raises(S.SourceError):
+        lab.adapter("outline").scan()
+
+
 # --- Paperless: OCR text of documents the token may view -------------------------
 
 
@@ -408,8 +539,9 @@ def test_paperless_scan_pages_completely(lab):
         "updated_at": "2026-12-01T10:00:00.123456+01:00",
     }
     assert [c["query"] for c in lab.calls] == [
-        {"page": str(p), "page_size": "25", "ordering": "id", "fields": "id,title,content,modified"} for p in (1, 2, 3)
+        {"page": str(p), "page_size": "10", "ordering": "id", "fields": "id,title,content,modified"} for p in range(1, 7)
     ]
+    assert {c["headers"]["accept-encoding"] for c in lab.calls} == {"identity"}
     assert {c["headers"]["accept"] for c in lab.calls} == {"application/json; version=10"}
     assert {c["headers"]["host"] for c in lab.calls} == {HOSTS["paperless"]}
 
@@ -492,15 +624,25 @@ def vikunja_task(i, **extra):
     } | extra
 
 
-def vikunja_list(tasks, cap=50, pages=None):
+def vikunja_list(tasks, cap=50, pages=None, counts=None):
+    """Vikunja's ReadAll: a JSON array plus the page-count and result-count headers."""
+
     def handler(call):
         page, size = int(call["query"]["page"]), min(int(call["query"]["per_page"]), cap)
         part = tasks[(page - 1) * size : page * size]
         total = -(-len(tasks) // size)
-        headers = {"x-pagination-total-pages": str(total if pages is None else pages(page))}
-        return reply(part if tasks else None, headers=headers)
+        headers = {
+            "x-pagination-total-pages": str(total if pages is None else pages(page)),
+            "x-pagination-result-count": str(len(part) if counts is None else counts(page)),
+        }
+        return reply(part, headers=headers)
 
     return handler
+
+
+def vikunja_page(body, pages="1", count=None):
+    count = str(len(body) if isinstance(body, list) else 0) if count is None else count
+    return reply(body, headers={"x-pagination-total-pages": pages, "x-pagination-result-count": count})
 
 
 @pytest.mark.parametrize("cap, requests", [(50, 3), (20, 6)])
@@ -524,10 +666,48 @@ def test_vikunja_scan_pages_completely(lab, cap, requests):
     ]
 
 
-@pytest.mark.parametrize("body", [None, []])
-def test_vikunja_scan_of_empty_source(lab, body):
-    lab.route("GET", "/api/v1/tasks", lambda call: reply(body, headers={"x-pagination-total-pages": "0"}))
+def test_vikunja_bound_uses_the_page_size_the_server_chose(lab, monkeypatch):
+    monkeypatch.setattr(S, "MAX_ITEMS", 100)
+    lab.route("GET", "/api/v1/tasks", vikunja_list([vikunja_task(i) for i in range(1, 101)], cap=20))
+    assert len(lab.adapter("vikunja").scan()) == 100
+    lab.calls.clear()
+    lab.route("GET", "/api/v1/tasks", vikunja_list([vikunja_task(i) for i in range(1, 102)], cap=20))
+    with pytest.raises(S.SourceError):
+        lab.adapter("vikunja").scan()
+    assert len(lab.calls) == 1  # six pages of twenty promise more than 100 before any is kept
+
+
+def test_vikunja_scan_of_empty_source(lab):
+    lab.route("GET", "/api/v1/tasks", lambda call: vikunja_page([], pages="0"))
     assert lab.adapter("vikunja").scan() == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        vikunja_page(None, pages="0"),  # Vikunja answers [] when empty, never null
+        vikunja_page([], pages="0", count="1"),
+        reply([], headers={"x-pagination-total-pages": "0"}),
+        vikunja_page([vikunja_task(1)], count="2"),
+        vikunja_page([vikunja_task(1)], count="0"),
+        vikunja_page([vikunja_task(1)], count="one"),
+        vikunja_page([vikunja_task(1)], count="-1"),
+        vikunja_page([vikunja_task(1)], count="1" * 12),
+        reply([vikunja_task(1)], headers={"x-pagination-total-pages": "1"}),
+    ],
+)
+def test_vikunja_scan_refuses_missing_or_wrong_result_counts(lab, answer):
+    lab.route("GET", "/api/v1/tasks", lambda call: answer)
+    with pytest.raises(S.SourceError):
+        lab.adapter("vikunja").scan()
+
+
+def test_vikunja_scan_refuses_pages_declaring_more_rows_than_they_hold(lab):
+    tasks = [vikunja_task(1), vikunja_task(2)]
+    lab.route("GET", "/api/v1/tasks", vikunja_list(tasks, cap=1, counts=lambda page: 2))
+    with pytest.raises(S.SourceError):
+        lab.adapter("vikunja").scan()
+    assert len(lab.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -548,14 +728,14 @@ def test_vikunja_scan_refuses_stale_or_incomplete_paging(lab, tasks, pages):
     "answer",
     [
         reply([vikunja_task(1)]),  # no page count
-        reply([vikunja_task(1)], headers={"x-pagination-total-pages": "many"}),
-        reply([vikunja_task(1)], headers={"x-pagination-total-pages": "\u00b2"}),
-        reply([vikunja_task(1)], headers={"x-pagination-total-pages": "0"}),
-        reply(None, headers={"x-pagination-total-pages": "1"}),
-        reply({"tasks": []}, headers={"x-pagination-total-pages": "1"}),
-        reply([vikunja_task("1")], headers={"x-pagination-total-pages": "1"}),
-        reply([vikunja_task(1, description=None)], headers={"x-pagination-total-pages": "1"}),
-        reply([vikunja_task(1, updated=None)], headers={"x-pagination-total-pages": "1"}),
+        vikunja_page([vikunja_task(1)], pages="many"),
+        vikunja_page([vikunja_task(1)], pages="\u00b2"),
+        vikunja_page([vikunja_task(1)], pages="0"),
+        vikunja_page(None),
+        vikunja_page({"tasks": []}),
+        vikunja_page([vikunja_task("1")]),
+        vikunja_page([vikunja_task(1, description=None)]),
+        vikunja_page([vikunja_task(1, updated=None)]),
         reply({"code": 11, "message": "x"}, 401),
         reply({"code": 11, "message": "x"}, 403),
         reply({"message": "x"}, 500),
@@ -567,8 +747,13 @@ def test_vikunja_scan_refuses_malformed_answers_and_denial(lab, answer):
         lab.adapter("vikunja").scan()
 
 
+def vikunja_project(i, **extra):
+    return {"id": i, "title": f"Project {i}", "is_archived": False, "parent_project_id": 0} | extra
+
+
 def test_vikunja_get(lab):
     lab.route("GET", "/api/v1/tasks/7", lambda call: reply(vikunja_task(7)))
+    lab.route("GET", "/api/v1/projects/3", lambda call: reply(vikunja_project(3)))
     lab.route("GET", "/api/v1/tasks/8", lambda call: reply({"code": 4002, "message": "not found"}, 404))
     lab.route("GET", "/api/v1/tasks/9", lambda call: reply({"code": 0, "message": "Forbidden"}, 403))
     lab.route("GET", "/api/v1/tasks/10", lambda call: reply({"message": "missing, malformed, expired or otherwise invalid token provided"}, 401))
@@ -582,6 +767,7 @@ def test_vikunja_get(lab):
         "url": "/tasks/7",
         "updated_at": "2026-12-01T10:00:00.123456789+01:00",
     }
+    assert [c["path"] for c in lab.calls] == ["/api/v1/tasks/7", "/api/v1/projects/3"]
     assert adapter.get("8") is None and adapter.get("9") is None
     for bad in ("10", "11"):
         with pytest.raises(S.SourceError):
@@ -590,6 +776,57 @@ def test_vikunja_get(lab):
     for impossible in ("7?x=1", "../7", "0", "", 7):
         assert adapter.get(impossible) is None
     assert len(lab.calls) == calls
+
+
+def test_vikunja_task_whose_project_was_archived_after_the_scan_is_missing(lab):
+    project = vikunja_project(3)
+    lab.route("GET", "/api/v1/tasks", vikunja_list([vikunja_task(7)]))
+    lab.route("GET", "/api/v1/tasks/7", lambda call: reply(vikunja_task(7)))
+    lab.route("GET", "/api/v1/projects/3", lambda call: reply(project))
+    adapter = lab.adapter("vikunja")
+    (scanned,) = adapter.scan()
+    assert adapter.get("7") == scanned
+    project["is_archived"] = True  # Vikunja still serves the task itself
+    assert adapter.get("7") is None
+
+
+@pytest.mark.parametrize(
+    "answer", [reply({"code": 3001, "message": "not found"}, 404), reply({"message": "Forbidden"}, 403)]
+)
+def test_vikunja_task_whose_project_is_gone_or_hidden_is_missing(lab, answer):
+    lab.route("GET", "/api/v1/tasks/7", lambda call: reply(vikunja_task(7)))
+    lab.route("GET", "/api/v1/projects/3", lambda call: answer)
+    assert lab.adapter("vikunja").get("7") is None
+
+
+@pytest.mark.parametrize(
+    "task, project",
+    [
+        (vikunja_task(7), reply(vikunja_project(4))),  # another project
+        (vikunja_task(7), reply(vikunja_project(3, is_archived=None))),
+        (vikunja_task(7), reply(vikunja_project(3, is_archived="false"))),
+        (vikunja_task(7), reply({"id": 3, "title": "Project 3"})),
+        (vikunja_task(7), reply([vikunja_project(3)])),
+        (vikunja_task(7), reply({"message": "Unauthorized"}, 401)),
+        (vikunja_task(7), reply({"message": "x"}, 500)),
+        (vikunja_task(7, project_id=None), reply(vikunja_project(3))),
+        (vikunja_task(7, project_id=0), reply(vikunja_project(3))),
+        (vikunja_task(7, project_id="3"), reply(vikunja_project(3))),
+    ],
+)
+def test_vikunja_get_fails_closed_when_the_project_state_is_unknown(lab, task, project):
+    lab.route("GET", "/api/v1/tasks/7", lambda call: reply(task))
+    lab.route("GET", "/api/v1/projects/3", lambda call: project)
+    with pytest.raises(S.SourceError):
+        lab.adapter("vikunja").get("7")
+    assert all(c["path"] in ("/api/v1/tasks/7", "/api/v1/projects/3") for c in lab.calls)
+
+
+@pytest.mark.parametrize("project_id", [None, 0, -1, "3", True])
+def test_vikunja_scan_refuses_tasks_without_a_valid_project(lab, project_id):
+    lab.route("GET", "/api/v1/tasks", vikunja_list([vikunja_task(7, project_id=project_id)]))
+    with pytest.raises(S.SourceError):
+        lab.adapter("vikunja").scan()
 
 
 # --- Karakeep: the owner's own text of bookmarks the key's account holds -------------
@@ -702,6 +939,33 @@ def test_karakeep_scan_refuses_a_cursor_that_does_not_move(lab):
     assert len(lab.calls) == 2
 
 
+def test_karakeep_scan_refuses_a_short_page_that_promises_more(lab):
+    # Karakeep reads limit + 1 rows and sends a cursor only when the extra row exists,
+    # so a page with a cursor always holds exactly the limit asked for.
+    marks = [karakeep_bookmark(i) for i in range(1, 4)]
+
+    def handler(call):
+        if "cursor" not in call["query"]:
+            return reply({"bookmarks": marks[:1], "nextCursor": "bm0002_2026-11-01T10:00:00.000Z"})
+        return reply({"bookmarks": marks[1:], "nextCursor": None})
+
+    lab.route("GET", "/api/v1/bookmarks", handler)
+    with pytest.raises(S.SourceError):
+        lab.adapter("karakeep").scan()
+    assert len(lab.calls) == 1
+
+
+@pytest.mark.parametrize("limit, total", [(3, 3), (3, 4)])
+def test_karakeep_scan_holds_at_most_the_item_bound(lab, monkeypatch, limit, total):
+    monkeypatch.setattr(S, "MAX_ITEMS", limit)
+    lab.route("GET", "/api/v1/bookmarks", karakeep_list([karakeep_bookmark(i) for i in range(1, total + 1)]))
+    if total <= limit:
+        assert len(lab.adapter("karakeep").scan()) == total
+    else:
+        with pytest.raises(S.SourceError):
+            lab.adapter("karakeep").scan()
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -767,11 +1031,341 @@ def test_deeply_nested_answers_are_refused(lab):
         lab.adapter("paperless").scan()
 
 
+@pytest.mark.parametrize("opening, closing", [(b"[", b"]"), (b'{"a":', b"}")])
+def test_nesting_under_the_value_cap_but_too_deep_to_parse_is_malformed(lab, opening, closing):
+    depth = 40_000  # under MAX_JSON_VALUES even at two values a level, past CPython 3.13's C recursion limit
+    assert 2 * depth + 20 < S.MAX_JSON_VALUES
+    raw = b'{"count":0,"next":null,"results":[],"extra":' + opening * depth + b"1" + closing * depth + b"}"
+    lab.route("GET", "/api/documents/", lambda call: reply(raw))
+    with pytest.raises(S.SourceError) as error:
+        lab.adapter("paperless").scan()
+    assert_fixed_refusal(error, "paperless", "answered malformed JSON")
+
+
+@pytest.mark.parametrize("name", ["paperless", "vikunja"])
+@pytest.mark.parametrize("big", [10**18, 2**63 - 1, 2**63])
+def test_numeric_ids_get_could_not_read_are_refused(lab, name, big):
+    raw = raw_record(name, b"text").replace(b'{"id": 1,', b'{"id": %d,' % big, 1)
+    assert raw.startswith(b'{"id": %d,' % big)
+    serve(lab, name, raw)
+    with pytest.raises(S.SourceError):
+        lab.adapter(name).scan()
+
+
+@pytest.mark.parametrize("name", ["paperless", "vikunja"])
+def test_the_largest_numeric_id_round_trips_through_scan_and_get(lab, name):
+    big = 10**18 - 1
+    raw = raw_record(name, b"text").replace(b'{"id": 1,', b'{"id": %d,' % big, 1)
+    serve(lab, name, raw)
+    (doc,) = lab.adapter(name).scan()
+    assert doc["id"] == str(big)
+    assert lab.adapter(name).ids.fullmatch(doc["id"])  # get() would send the request
+
+
 def test_text_of_exactly_one_mebibyte_is_accepted(lab):
     body = "x" * (1024 * 1024 - len("Scan 1\n\n"))
     lab.route("GET", "/api/documents/", lambda call: reply({"count": 1, "next": None, "results": [paperless_doc(1, content=body)]}))
     (got,) = lab.adapter("paperless").scan()
     assert len(got["text"].encode()) == 1024 * 1024
+
+
+@pytest.mark.parametrize("extra, fits", [("", True), ("\u00e9", False)])
+def test_the_text_bound_counts_utf8_bytes(lab, extra, fits):
+    body = "\U0001f600" * ((1024 * 1024 - len("Scan 1\n\n")) // 4) + extra  # four bytes each
+    lab.route("GET", "/api/documents/", lambda call: reply({"count": 1, "next": None, "results": [paperless_doc(1, content=body)]}))
+    if fits:
+        (got,) = lab.adapter("paperless").scan()
+        assert len(got["text"].encode()) == 1024 * 1024
+    else:
+        with pytest.raises(S.SourceError):
+            lab.adapter("paperless").scan()
+
+
+# --- strict JSON and encoding ------------------------------------------------------------
+
+
+def record(name, text):
+    """A valid record of the source whose indexed text ends with ``text``."""
+    return {
+        "outline": lambda: outline_doc(1, text=text),
+        "paperless": lambda: paperless_doc(1, content=text),
+        "vikunja": lambda: vikunja_task(1, description=text),
+        "karakeep": lambda: karakeep_bookmark(1, content={"type": "text", "text": text, "sourceUrl": None}),
+    }[name]()
+
+
+def listing(name, item: bytes):
+    """(method, path, answer): one page listing exactly the raw JSON record ``item``."""
+    if name == "outline":
+        return "POST", "/api/documents.list", reply(b'{"pagination":{"offset":0,"limit":10,"total":1},"data":[' + item + b"]}")
+    if name == "paperless":
+        return "GET", "/api/documents/", reply(b'{"count":1,"next":null,"previous":null,"results":[' + item + b"]}")
+    if name == "vikunja":
+        counts = {"x-pagination-total-pages": "1", "x-pagination-result-count": "1"}
+        return "GET", "/api/v1/tasks", reply(b"[" + item + b"]", headers=counts)
+    return "GET", "/api/v1/bookmarks", reply(b'{"bookmarks":[' + item + b'],"nextCursor":null}')
+
+
+def raw_record(name, payload: bytes) -> bytes:
+    """A record's JSON with ``payload`` spliced in, unescaped, as the end of its text."""
+    return json.dumps(record(name, "PAYLOAD")).encode().replace(b"PAYLOAD", payload)
+
+
+def serve(lab, name, item: bytes):
+    method, path, answer = listing(name, item)
+    lab.route(method, path, lambda call: answer)
+
+
+def assert_fixed_refusal(error, name, message):
+    assert str(error.value) == f"{name} {message}"
+    assert error.value.__cause__ is None and error.value.__suppress_context__
+
+
+@pytest.mark.parametrize("name", sorted(KEYS))
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        (b"caf\xc3\xa9", "caf\u00e9"),
+        (b"\xf0\x9f\x98\x80", "\U0001f600"),
+        (b"\\ud83d\\ude00", "\U0001f600"),  # an escaped surrogate pair
+        (b"\\u00e9", "\u00e9"),
+        (b"\\\\ud800", "\\ud800"),  # an escaped backslash, then plain letters
+    ],
+)
+def test_utf8_text_and_valid_escapes_are_read(lab, name, payload, expected):
+    serve(lab, name, raw_record(name, payload))
+    (doc,) = lab.adapter(name).scan()
+    assert doc["text"].endswith(expected)
+
+
+BAD_TEXT = [
+    pytest.param(b"\\ud800", id="lone-high-surrogate"),
+    pytest.param(b"\\uDC00", id="lone-low-surrogate"),
+    pytest.param(b"\\ude00\\ud83d", id="reversed-pair"),
+    pytest.param(b"\xed\xa0\x80", id="utf8-encoded-surrogate"),
+    pytest.param(b"\xff", id="invalid-byte"),
+    pytest.param(b"\xc3", id="truncated-sequence"),
+    pytest.param(b"\xc0\xaf", id="overlong"),
+]
+
+
+@pytest.mark.parametrize("name", sorted(KEYS))
+@pytest.mark.parametrize("payload", BAD_TEXT)
+def test_malformed_text_encoding_is_a_fixed_refusal(lab, name, payload):
+    serve(lab, name, raw_record(name, payload))
+    with pytest.raises(S.SourceError) as error:
+        lab.adapter(name).scan()
+    assert_fixed_refusal(error, name, "answered malformed JSON")
+
+
+BAD_MEMBERS = [
+    pytest.param(lambda raw: b'{"title":"shadow",' + raw[1:], id="duplicate-record-member"),
+    pytest.param(lambda raw: raw[:-1] + b',"extra":{"a":1,"a":1}}', id="duplicate-nested-member"),
+    pytest.param(lambda raw: raw[:-1] + b',"extra":NaN}', id="nan"),
+    pytest.param(lambda raw: raw[:-1] + b',"extra":Infinity}', id="infinity"),
+    pytest.param(lambda raw: raw[:-1] + b',"extra":-Infinity}', id="minus-infinity"),
+    pytest.param(lambda raw: raw[:-1] + b',"extra":1e999}', id="overflowing-number"),
+    pytest.param(lambda raw: raw[:-1] + b',"extra":' + b"9" * 5000 + b"}", id="huge-integer"),
+    # under Python's own 4300-digit guard, so only the adapter's 20-character bound refuses it
+    pytest.param(lambda raw: raw[:-1] + b',"extra":' + b"9" * 4000 + b"}", id="long-integer"),
+    pytest.param(lambda raw: raw[:-1] + b',"extra":' + b"1" * 21 + b"}", id="integer-of-21-digits"),
+]
+
+
+@pytest.mark.parametrize("name", sorted(KEYS))
+@pytest.mark.parametrize("change", BAD_MEMBERS)
+def test_duplicate_members_and_non_finite_numbers_are_a_fixed_refusal(lab, name, change):
+    serve(lab, name, change(raw_record(name, b"text")))
+    with pytest.raises(S.SourceError) as error:
+        lab.adapter(name).scan()
+    assert_fixed_refusal(error, name, "answered malformed JSON")
+
+
+def test_a_duplicate_deletion_marker_cannot_revive_an_outline_document(lab):
+    doc = outline_doc(7)
+    shadowed = b'{"deletedAt":"2026-12-02T10:00:00.000Z",' + json.dumps(doc).encode()[1:]
+    lab.route("POST", "/api/documents.info", lambda call: reply(b'{"data":' + shadowed + b"}"))
+    serve(lab, "outline", shadowed)
+    adapter = lab.adapter("outline")
+    for call in (adapter.scan, lambda: adapter.get(doc["id"])):
+        with pytest.raises(S.SourceError) as error:
+            call()
+        assert_fixed_refusal(error, "outline", "answered malformed JSON")
+
+
+def paperless_page_bytes():
+    return json.dumps({"count": 1, "next": None, "results": [paperless_doc(1, content="caf\u00e9")]}, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(lambda text: text.encode("utf-16"), id="utf-16"),
+        pytest.param(lambda text: text.encode("utf-16-le"), id="utf-16-le"),
+        pytest.param(lambda text: text.encode("utf-32"), id="utf-32"),
+        pytest.param(lambda text: b"\xef\xbb\xbf" + text.encode(), id="utf-8-bom"),
+        pytest.param(lambda text: text.encode("latin-1"), id="latin-1"),
+    ],
+)
+def test_bodies_that_are_not_plain_utf8_are_a_fixed_refusal(lab, body):
+    raw = body(paperless_page_bytes())
+    lab.route("GET", "/api/documents/", lambda call: reply(raw))
+    with pytest.raises(S.SourceError) as error:
+        lab.adapter("paperless").scan()
+    assert_fixed_refusal(error, "paperless", "answered malformed JSON")
+
+
+@pytest.mark.parametrize(
+    "ctype, ok",
+    [
+        ("application/json", True),
+        ("application/json; charset=utf-8", True),
+        ('Application/JSON; Charset="UTF-8"', True),
+        ("application/json; version=10", True),
+        ("application/json; charset=iso-8859-1", False),
+        ("application/json; charset=utf-16", False),
+        ("application/problem+json", False),
+    ],
+)
+def test_only_utf8_json_media_types_are_read(lab, ctype, ok):
+    raw = paperless_page_bytes().encode()
+    lab.route("GET", "/api/documents/", lambda call: reply(raw, ctype=ctype))
+    if ok:
+        assert lab.adapter("paperless").scan()[0]["text"] == "Scan 1\n\ncaf\u00e9"
+    else:
+        with pytest.raises(S.SourceError):
+            lab.adapter("paperless").scan()
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "br", "zstd", "identity, gzip"])
+def test_encoded_answers_are_refused_before_decoding(lab, encoding):
+    raw = paperless_page_bytes().encode()
+    body = gzip.compress(raw) if encoding == "gzip" else raw
+    lab.route("GET", "/api/documents/", lambda call: reply(body, headers={"Content-Encoding": encoding}))
+    with pytest.raises(S.SourceError):
+        lab.adapter("paperless").scan()
+    assert lab.calls[0]["headers"]["accept-encoding"] == "identity"
+
+
+def test_an_answer_declared_too_large_is_refused_unread(monkeypatch):
+    monkeypatch.setattr(S, "MAX_BODY_BYTES", 1024)
+    read = []
+
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            read.append(True)
+            yield b"{}"
+
+    def handler(request):
+        return httpx.Response(200, headers={"content-type": "application/json", "content-length": "1025"}, stream=Body())
+
+    adapter = S.sources(["paperless"], transport=httpx.MockTransport(handler))["paperless"]
+    with pytest.raises(S.SourceError) as error:
+        adapter.scan()
+    assert_fixed_refusal(error, "paperless", "answer is too large")
+    assert read == []
+
+
+def test_answers_with_too_many_json_values_are_refused(lab, monkeypatch):
+    monkeypatch.setattr(S, "MAX_JSON_VALUES", 1000)
+    crowded = {"count": 1, "next": None, "results": [paperless_doc(1, extra=[0] * 1000)]}
+    lab.route("GET", "/api/documents/", lambda call: reply(crowded))
+    with pytest.raises(S.SourceError) as error:
+        lab.adapter("paperless").scan()
+    assert_fixed_refusal(error, "paperless", "answer is too large")
+    # punctuation inside strings is text, not structure
+    wordy = {"count": 1, "next": None, "results": [paperless_doc(1, content='a, b: [c] {d} "e" \\ ' * 2000)]}
+    lab.route("GET", "/api/documents/", lambda call: reply(wordy))
+    assert lab.adapter("paperless").scan()[0]["text"].endswith('{d} "e" \\')
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'"' + b'\\"' * 2_000_000, id="unterminated-escapes"),
+        pytest.param(b'["' + b'a\\"' * 1_000_000, id="unterminated-string"),
+        pytest.param(b'"",' * 1_000_000, id="many-strings"),
+        pytest.param(b"[" + b"{}," * 1_000_000 + b"{}]", id="many-objects"),
+    ],
+)
+def test_hostile_answers_are_refused_quickly(lab, body):
+    lab.route("GET", "/api/documents/", lambda call: reply(body))
+    started = time.monotonic()
+    with pytest.raises(S.SourceError):
+        lab.adapter("paperless").scan()
+    assert time.monotonic() - started < 5
+
+
+# --- aggregate bounds --------------------------------------------------------------------
+
+
+def held(docs):
+    """Memory the documents take as Python objects: each dict and its strings."""
+    return sum(sys.getsizeof(d) + sum(sys.getsizeof(v) for v in d.values()) for d in docs)
+
+
+def test_bounds_fit_the_sync_job():
+    assert S.MAX_ITEMS == 20_000  # the sync's own per-source cap
+    assert S.MAX_SCAN_BYTES == 128 * 1024 * 1024
+    assert S.MAX_BODY_BYTES == 8 * 1024 * 1024
+    assert S.MAX_TEXT_BYTES == 1024 * 1024
+    # one answer decodes to at most 4 bytes per input byte, twice (text, then strings),
+    # plus about 128 bytes per JSON value; with a full inventory that stays under half
+    # of the sync job's 1 GiB memory limit
+    worst = S.MAX_SCAN_BYTES + 9 * S.MAX_BODY_BYTES + 128 * S.MAX_JSON_VALUES
+    assert worst <= 512 * 1024 * 1024
+    assert (S.TIMEOUT.connect, S.TIMEOUT.read, S.TIMEOUT.write, S.TIMEOUT.pool) == (30.0, 30.0, 30.0, 30.0)
+
+
+def test_scan_refuses_an_inventory_over_the_memory_bound_before_keeping_it(lab, monkeypatch):
+    docs = [paperless_doc(i, content="x" * 5000) for i in range(1, 31)]
+    lab.route("GET", "/api/documents/", paperless_list(docs))
+    full = lab.adapter("paperless").scan()
+    monkeypatch.setattr(S, "MAX_SCAN_BYTES", held(full))
+    assert lab.adapter("paperless").scan() == full
+    monkeypatch.setattr(S, "MAX_SCAN_BYTES", held(full[:15]))
+    lab.calls.clear()
+    with pytest.raises(S.SourceError) as error:
+        lab.adapter("paperless").scan()
+    assert len(lab.calls) == 2  # stopped on the page that crossed the bound
+    assert "x" * 10 not in str(error.value)
+
+
+def test_the_memory_bound_counts_wide_characters(lab, monkeypatch):
+    def scan(content):
+        lab.route("GET", "/api/documents/", paperless_list([paperless_doc(1, content=content)]))
+        return lab.adapter("paperless").scan()
+
+    narrow = scan("x" * 10_000)
+    monkeypatch.setattr(S, "MAX_SCAN_BYTES", held(narrow) + 1000)
+    assert scan("x" * 10_000) == narrow
+    with pytest.raises(S.SourceError):
+        scan("x" * 9_999 + "\U0001f600")  # same length and nearly the same UTF-8 size, four times the memory
+
+
+# --- visibility is re-read, never remembered ----------------------------------------------
+
+
+DETAIL = {
+    "outline": ("POST", "/api/documents.info", lambda: reply({"data": record("outline", "body")})),
+    "paperless": ("GET", "/api/documents/1/", lambda: reply(record("paperless", "body"))),
+    "vikunja": ("GET", "/api/v1/tasks/1", lambda: reply(record("vikunja", "body"))),
+    "karakeep": ("GET", "/api/v1/bookmarks/bm0001", lambda: reply(record("karakeep", "body"))),
+}
+
+
+@pytest.mark.parametrize("name", sorted(KEYS))
+@pytest.mark.parametrize("status", [403, 404])
+def test_a_record_hidden_or_removed_after_the_scan_is_missing(lab, name, status):
+    serve(lab, name, json.dumps(record(name, "body")).encode())
+    method, path, answer = DETAIL[name]
+    lab.route(method, path, lambda call: answer())
+    lab.route("GET", "/api/v1/projects/3", lambda call: reply(vikunja_project(3)))
+    adapter = lab.adapter(name)
+    (scanned,) = adapter.scan()
+    assert adapter.get(scanned["id"]) == scanned
+    lab.route(method, path, lambda call: reply({"message": "gone"}, status))
+    assert adapter.get(scanned["id"]) is None
 
 
 def test_import_reads_no_credentials(monkeypatch):
