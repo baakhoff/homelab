@@ -44,8 +44,8 @@ _LINK = re.compile(r"((?:https?|ftp)://)(?:[^\s/?#@]*@)?([^\s?#<>()\[\]\"']*)(?:
 
 # Common credential formats, matched precisely so that ordinary writing about
 # passwords and keys stays searchable. A heuristic, not a guarantee.
-# ("github[_]pat_" is "github_pat_" written so repository scans of this
-# file do not read the pattern as a token.)
+# (The GitHub fine-grained token prefix is written with "[_]" so that
+# repository scans of this file do not read the pattern as a token.)
 _SECRET = re.compile("|".join((
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
     r"AGE-SECRET-KEY-1[0-9A-Z]{58}",
