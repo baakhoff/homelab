@@ -23,14 +23,14 @@ caller can compare it with the live document.
 |---|---|
 | `knowledge_meta` | The embedding model and dimension the data was built with. A different model fails closed. |
 | `knowledge_sources` | Per source: `active_generation`, `next_generation`, counts, `synced_at`. |
-| `knowledge_documents` | `(source, generation, id)` with title, url, updated_at, fingerprint. |
+| `knowledge_documents` | `(source, generation, id)` with cleaned title, url, updated_at, fingerprint (over the original fields). |
 | `knowledge_passages` | `(source, generation, point)` linking a Qdrant point to its document. |
 | Qdrant `knowledge` | Per passage and generation: dense vector `dense` (3072, cosine, on disk, HNSW on disk) and sparse `bm25` (IDF modifier, index on disk); payload `source`, `gen`, `doc`, `text`; keyword index on `source`, integer index on `gen`. |
 
 Two identities:
 
 - The **passage key** is a content address: a UUID from SHA-256 of (model, source, document id,
-  title, passage). The same key means the same embedding input, so a stored vector with that key
+  cleaned title, passage). The same key means the same embedding input, so a stored vector with that key
   may be reused instead of embedding the passage again; which stored vectors qualify is below.
 - The **point id** is a UUID from SHA-256 of (passage key, generation). Every point belongs to
   exactly one generation of one source, and no two generations share a point.

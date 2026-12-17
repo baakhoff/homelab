@@ -79,6 +79,16 @@ def _real(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def _cleanup_only(error: Exception) -> bool:
+    """True only when the store acknowledged the new snapshot and then failed to delete older vectors.
+
+    Every other store failure, including a publish whose commit is unknown, stays stage "store".
+    """
+    from knowledge.storage import StoreCleanupError  # loaded already when the real store raised it
+
+    return isinstance(error, StoreCleanupError)
+
+
 def sync_source(name: str, adapter, store, provider) -> bool:
     counts, state, started = _counts(), {"outcome": "failed", "stage": "store"}, time.monotonic()
 
@@ -108,7 +118,9 @@ def sync_source(name: str, adapter, store, provider) -> bool:
 
     try:
         store.replace(name, documents(), embed)
-    except Exception:
+    except Exception as error:
+        if state["stage"] == "store" and _cleanup_only(error):
+            state["stage"] = "cleanup"
         stage = {"stage": state["stage"]} if state["outcome"] == "failed" else {}
         telemetry.emit("sync_source", source=name, outcome=state["outcome"], **stage, **counts,
                        ms=int((time.monotonic() - started) * 1000))

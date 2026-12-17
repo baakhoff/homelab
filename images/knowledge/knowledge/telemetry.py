@@ -20,7 +20,7 @@ WORDS = {
         "ok", "bad_request", "unauthorized", "too_large", "unsupported", "rate_limited", "busy",
         "disabled", "unavailable", "internal", "failed", "blocked",
     }),
-    "stage": frozenset({"embed", "store", "source", "rerank", "setup", "scan", "index"}),
+    "stage": frozenset({"embed", "store", "source", "rerank", "setup", "scan", "index", "cleanup"}),
     "source": frozenset(SOURCES),
 }
 COUNTS = frozenset({

@@ -102,10 +102,26 @@ inventory, re-reads every record (a record revoked since the scan is
 skipped, a changed one is taken as it is now), drops excluded records,
 cuts passages and hands the documents to the stores, which embed them in
 batches of at most 16 and publish the new snapshot only when it is
-complete. A source that fails, or passes 20,000 records or 100,000
-passages, keeps its last good snapshot; the others still sync. Exit status:
-0 all synced, 1 a source or the setup failed, 2 invalid settings or
-arguments, 3 disabled.
+complete. Each source syncs on its own: a failure stops that source, the
+others still sync, and the run exits 1. Its log line carries only fixed
+words, never the error:
+
+- Before publish (`"stage":"source"`, `"embed"` or `"store"`, or
+  `"outcome":"blocked"` past 20,000 records or 100,000 passages) the
+  source keeps its last good snapshot.
+- `"stage":"store"` also covers a publish that PostgreSQL did not
+  acknowledge. Its commit outcome is unknown: the old or the new snapshot
+  may be active. Read `/v1/status`; the next successful sync settles it.
+- `"stage":"cleanup"` means publish was acknowledged and only deleting the
+  older vectors failed. The new snapshot is active and searchable, the
+  stale vectors are never searched, and the next successful sync deletes
+  them.
+
+In every case the next sync copies the vectors of unchanged passages from
+the active snapshot and from the attempt just before it, and embeds only
+the rest (see [STORAGE.md](STORAGE.md#writing-a-snapshot)). Exit status:
+0 all synced, 1 a source or the setup failed (cleanup included), 2 invalid
+settings or arguments, 3 disabled.
 
 `--dry-run` needs only `KNOWLEDGE_SOURCES`. It scans each source and
 prints one JSON line per source: documents, passages, characters,
@@ -184,9 +200,11 @@ uv run --no-project --python 3.13 --with-requirements requirements.txt \
   (`tests/world.py`), reached through the one HTTP transport `production()`
   accepts. It covers edits, archiving, deletion and 403s before the next
   sync, a Vikunja task whose project is archived after sync (dropped before
-  rerank), failing sources and providers, the ZDR policy per model, closed
-  gates, failed syncs and the size limits the modules share. A socket guard
-  fails any test that leaves loopback.
+  rerank), an Outline re-read whose hidden record names another, missing or
+  malformed id (a 503 at query time, a failed source at sync), store
+  failures before, during and after publish, failing sources and providers,
+  the ZDR policy per model, closed gates, failed syncs and the size limits
+  the modules share. A socket guard fails any test that leaves loopback.
 - Store and integration tests run against loopback fakes everywhere. Their
   real-store cases skip unless `KNOWLEDGE_TEST_STORES` or
   `KNOWLEDGE_TEST_DISPOSABLE` is set. Setting either one asks for real

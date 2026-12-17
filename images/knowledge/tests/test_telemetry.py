@@ -17,6 +17,13 @@ def test_an_event_is_one_json_line_of_fixed_words_and_counts(caplog):
     assert lines(caplog) == [{"event": "api", "route": "search", "outcome": "ok", "hits": 3, "ms": 12}]
 
 
+def test_a_cleanup_failure_after_publish_is_a_fixed_stage(caplog):
+    caplog.set_level(logging.INFO, logger="knowledge")
+    telemetry.emit("sync_source", source="outline", outcome="failed", stage="cleanup", documents=2)
+    assert lines(caplog) == [{"event": "sync_source", "source": "outline", "outcome": "failed", "stage": "cleanup",
+                              "documents": 2}]
+
+
 @pytest.mark.parametrize(("event", "fields"), [
     ("query", {}),
     ("api", {"query": 1}),

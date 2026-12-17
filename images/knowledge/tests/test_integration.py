@@ -27,6 +27,7 @@ from knowledge import provider as prov
 from knowledge.config import Settings
 from knowledge.deps import production
 from knowledge.storage import store as store_module
+from knowledge.storage.vectors import Vectors
 from loopback import running
 from world import Offline, World, zdr_listing
 
@@ -366,6 +367,89 @@ def test_a_task_in_a_project_archived_after_sync_reaches_neither_rerank_nor_answ
 
 # -- failures -------------------------------------------------------------------------
 
+def hidden_outline_detail(world, monkeypatch, doc_id, identity):
+    """documents.info answers `doc_id` as archived, carrying `identity` as its id (MISSING: no id).
+
+    The list still shows the document live, as when it is archived between the list and the read.
+    """
+    answer = world.answer
+
+    def hidden(call):
+        if call["service"] == "outline" and (call["json"] or {}).get("id") == doc_id \
+                and call["path"] == "/api/documents.info":
+            record = {k: v for k, v in world.records["outline"][doc_id].items()
+                      if k not in ("id", "title", "text", "updatedAt")}
+            record["archivedAt"] = "2026-12-02T10:00:00.000Z"
+            if identity is not MISSING:
+                record["id"] = identity
+            return 200, {"data": record}, {}
+        return answer(call)
+
+    monkeypatch.setattr(world, "answer", hidden)
+    return lambda: monkeypatch.setattr(world, "answer", answer)
+
+
+MISSING = object()
+OUTLINE_IDENTITIES = {  # name -> (the id in the answer, given the requested and another id; accepted as absence?)
+    "wrong-id": (lambda own, other: other, False),
+    "missing-id": (lambda own, other: MISSING, False),
+    "malformed-id": (lambda own, other: "not-a-uuid", False),
+    "non-string-id": (lambda own, other: 3, False),
+    "matching-id": (lambda own, other: own, True),
+}
+
+
+@pytest.mark.parametrize("identity", list(OUTLINE_IDENTITIES))
+def test_a_hidden_outline_answer_proves_absence_only_for_the_requested_document(lab, caplog, monkeypatch, identity):
+    world, deps, ids = lab
+    caplog.set_level(logging.INFO)
+    assert run_sync(deps) == 0
+    revoked_before = sync_events(caplog)["outline"]["revoked"]
+    with serving(deps) as client:
+        before = status(client)
+    pick, absent = OUTLINE_IDENTITIES[identity]
+    heal = hidden_outline_detail(world, monkeypatch, ids["boiler"], pick(ids["boiler"], ids["ferry"]))
+    words = ("Boiler", "boiler", "pressure valve", ids["boiler"], "another document", "invalid", "Traceback")
+
+    with serving(deps) as client:  # the live re-check before the next sync
+        world.forget()
+        caplog.clear()
+        for route in ("search", "retrieve"):
+            response = ask(client, route, "boiler pressure valve", sources=["outline"], limit=10)
+            if absent:
+                assert ids["boiler"] not in {h["id"] for h in hits(response)}
+            else:
+                assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
+        assert world.seen("outline", "/api/documents.info")
+        if absent:
+            assert not [t for t in world.reranked() if "pressure valve" in t]
+        else:
+            assert world.seen("openrouter", "/api/v1/rerank") == []
+        assert status(client)["outline"] == before["outline"]
+
+    caplog.clear()
+    assert run_sync(deps) == (0 if absent else 1)
+    events = sync_events(caplog)
+    assert {s: e["outcome"] for s, e in events.items()} == {
+        "outline": "ok" if absent else "failed", "paperless": "ok", "karakeep": "ok", "vikunja": "ok",
+        "all": "ok" if absent else "failed"}
+    if absent:
+        assert events["outline"]["revoked"] == revoked_before + 1
+    else:
+        assert events["outline"]["stage"] == "source"
+    assert not [w for w in words if w in caplog.text]
+
+    heal()
+    with serving(deps) as client:
+        if absent:  # removed at the sync, though the source serves it again
+            assert status(client)["outline"]["documents"] == before["outline"]["documents"] - 1
+            assert ids["boiler"] not in {h["id"] for h in hits(ask(client, "search", "boiler pressure valve"))}
+        else:  # the previous snapshot is still the one served
+            assert status(client)["outline"] == before["outline"]
+            found = hits(ask(client, "search", "boiler pressure valve", sources=["outline"]))
+            assert ids["boiler"] in {h["id"] for h in found}
+
+
 def malformed_paperless_detail(world, monkeypatch, doc_id):
     answer = world.answer
 
@@ -499,6 +583,87 @@ def test_a_failed_sync_keeps_the_last_snapshot(lab):
     with serving(deps) as client:
         assert status(client)["paperless"] == after["paperless"]
         assert any(h["id"] == ids["ferry"] for h in hits(ask(client, "search", "harbour ferry timetable")))
+
+
+# step -> (the job's fixed stage, whether the new snapshot is active afterwards)
+STORE_STEPS = {
+    "incomplete": ("store", False),          # Qdrant's point count disagrees, before publish
+    "before-commit": ("store", False),       # publish fails and commits nothing
+    "lost-acknowledgment": ("store", True),  # publish commits, its answer is lost: unknown to the job
+    "cleanup": ("cleanup", True),            # publish acknowledged, deleting older vectors fails
+}
+
+
+def break_store_step(monkeypatch, step: str) -> set[str]:
+    """Fail one step of the real Store for the sources in the returned set; empty it to heal."""
+    broken, detail = set(), RuntimeError(f"canary {step} detail")
+    if step in ("incomplete", "cleanup"):
+        name = "count" if step == "incomplete" else "drop_older"
+        original = getattr(Vectors, name)
+
+        def vectors_step(self, source, generation):
+            if source not in broken:
+                return original(self, source, generation)
+            if step == "incomplete":
+                return original(self, source, generation) + 1
+            raise storage.StoreError("vector store request failed") from detail
+        monkeypatch.setattr(Vectors, name, vectors_step)
+        return broken
+    connect = store_module.Store._connect
+
+    def connect_with_failing_publish(config):
+        catalog = connect(config)
+        publish = catalog.publish
+
+        def failing(source, generation):
+            if source not in broken:
+                return publish(source, generation)
+            if step == "lost-acknowledgment":
+                publish(source, generation)
+            raise storage.StoreError("database error") from detail
+        catalog.publish = failing
+        return catalog
+    monkeypatch.setattr(store_module.Store, "_connect", staticmethod(connect_with_failing_publish))
+    return broken
+
+
+def sync_events(caplog) -> dict[str, dict]:
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "knowledge"]
+    return {e.get("source", "all"): e for e in events if e["event"] in ("sync", "sync_source")}
+
+
+@pytest.mark.parametrize("step", list(STORE_STEPS))
+def test_a_store_failure_reports_only_what_the_store_acknowledged(lab, stores, monkeypatch, caplog, step):
+    world, deps, ids = lab
+    assert run_sync(deps) == 0
+    bill = world.paperless(3, "Water bill", "Water bill for November.")
+    broken = break_store_step(monkeypatch, step)
+    broken.add("paperless")
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    assert run_sync(deps) == 1
+
+    stage, active = STORE_STEPS[step]
+    events = sync_events(caplog)
+    assert {s: (e["outcome"], e.get("stage")) for s, e in events.items()} == {
+        "outline": ("ok", None), "paperless": ("failed", stage), "karakeep": ("ok", None),
+        "vikunja": ("ok", None), "all": ("failed", None)}
+    assert events["paperless"]["documents"] == 3
+    assert not [w for w in ("canary", "Water bill", "database error", "vector store", "Traceback") if w in caplog.text]
+    assert len(stores.generations("paperless")) == 2  # nothing deletes the older points yet
+    with serving(deps) as client:
+        assert status(client)["paperless"]["documents"] == (3 if active else 2)
+        found = hits(ask(client, "search", "water bill invoice", sources=["paperless"], limit=10))
+        assert (bill in {h["id"] for h in found}, ids["invoice"] in {h["id"] for h in found}) == (active, True)
+        assert len({(h["id"], h["text"]) for h in found}) == len(found)  # stale points stay out of search
+
+    broken.clear()
+    world.forget()
+    assert run_sync(deps) == 0
+    assert world.embedded() == []  # the next run reuses every vector written, published or not
+    assert len(stores.generations("paperless")) == 1
+    with serving(deps) as client:
+        assert status(client)["paperless"]["documents"] == 3
 
 
 # -- gates and offline work -----------------------------------------------------------

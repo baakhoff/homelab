@@ -5,7 +5,7 @@ import logging
 import pytest
 
 import fakes
-from knowledge import sync
+from knowledge import storage, sync
 from knowledge.deps import Deps
 from knowledge.passages import prepare
 
@@ -145,6 +145,64 @@ def test_a_store_failure_fails_the_source(world, caplog):
     world.store.replace = broken
     assert run(world) == sync.EXIT_FAILED
     assert [(e["outcome"], e["stage"]) for e in world.events(caplog)] == [("failed", "store")] * 2
+
+
+def store_raises_after_reading(world, error, *, published):
+    """outline's replace() reads every document, publishes or not, then raises `error`, as Store.replace can."""
+    replace = world.store.replace
+
+    def failing(source, documents, embed):
+        if source != "outline":
+            return replace(source, documents, embed)
+        if published:
+            replace(source, documents, embed)
+        else:
+            list(documents)
+        raise error
+    world.store.replace = failing
+
+
+def test_a_cleanup_failure_after_publish_has_its_own_stage_and_still_fails_the_run(world, caplog):
+    previous(world)
+    store_raises_after_reading(world, storage.StoreCleanupError("snapshot published; vector cleanup failed"),
+                               published=True)
+    assert run(world) == sync.EXIT_FAILED
+    assert {r["id"] for r in world.store.index["outline"]} == {"net", "long"}  # the new snapshot is active
+    assert {r["id"] for r in world.store.index["paperless"]} == {"42"}
+    outline, paperless = world.events(caplog)
+    assert set(outline) == {"event", "source", "outcome", "stage", "ms", *sync._counts()}
+    assert (outline["outcome"], outline["stage"], outline["documents"]) == ("failed", "cleanup", 2)
+    assert paperless["outcome"] == "ok" and "stage" not in paperless
+    assert world.events(caplog, "sync") == [{"event": "sync", "outcome": "failed"}]
+    assert "snapshot published" not in caplog.text and "Traceback" not in caplog.text
+
+
+@pytest.mark.parametrize(("error", "published"), [
+    pytest.param(storage.StoreError("database error"), False, id="publish-not-committed"),
+    pytest.param(storage.StoreError("database error"), True, id="publish-committed-unacknowledged"),
+    pytest.param(storage.StoreBusy("source is busy"), False, id="busy"),
+    pytest.param(RuntimeError("canary store detail"), True, id="unknown"),
+])
+def test_any_other_store_failure_stays_generic_whatever_was_committed(world, caplog, error, published):
+    previous(world)
+    store_raises_after_reading(world, error, published=published)
+    assert run(world) == sync.EXIT_FAILED
+    outline, paperless = world.events(caplog)
+    assert (outline["outcome"], outline["stage"]) == ("failed", "store")
+    assert paperless["outcome"] == "ok"
+    assert world.events(caplog, "sync") == [{"event": "sync", "outcome": "failed"}]
+    assert "canary" not in caplog.text and "database error" not in caplog.text
+
+
+def test_a_cleanup_error_raised_by_a_source_is_a_source_failure(world, caplog):
+    def get(id):
+        raise storage.StoreCleanupError("not from the store")
+    previous(world)
+    world.outline.get = get
+    assert run(world) == sync.EXIT_FAILED
+    assert world.store.index["outline"] == [{"id": "old", "chunk": "kept"}]
+    outline = world.events(caplog)[0]
+    assert (outline["outcome"], outline["stage"]) == ("failed", "source")
 
 
 @pytest.mark.parametrize("where", ["sources", "store"])
