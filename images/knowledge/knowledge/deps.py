@@ -9,7 +9,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import httpx
 
 
 @dataclass(frozen=True)
@@ -20,8 +24,13 @@ class Deps:
     fingerprint: Callable[[dict], str]                    # fingerprint(document): the six adapter fields
 
 
-def production() -> Deps:
+def production(*, transport: httpx.BaseTransport | None = None) -> Deps:
+    """The real modules. transport, when given, carries every provider and source request.
+
+    The default (None) is httpx's own transport, as in the pods; tests pass
+    one that reaches synthetic services on loopback and nothing else.
+    """
     from knowledge import provider, sources, storage
 
-    return Deps(provider=provider.Provider, store=storage.Store, sources=sources.sources,
-                fingerprint=storage.fingerprint)
+    return Deps(provider=partial(provider.Provider, transport=transport), store=storage.Store,
+                sources=partial(sources.sources, transport=transport), fingerprint=storage.fingerprint)
