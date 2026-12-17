@@ -14,6 +14,9 @@ import copy
 import functools
 import ipaddress
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -79,6 +82,10 @@ RESTIC = {"cpu": "100m", "memory": "256Mi", "limit": "1Gi"}
 PUBLIC_FILES = [KB, RUNBOOK, ADR, LAB / "notes/networkpolicy-knowledge.yaml",
                 LAB / "karakeep/networkpolicy-knowledge.yaml", LAB / "vikunja/networkpolicy-knowledge.yaml",
                 Path(__file__).parent]
+
+
+def public_paths(paths):
+    return (path for path in paths if not path.name.endswith(".sops.yaml"))
 
 
 def load(path):
@@ -282,31 +289,44 @@ def validate_candidate_settings(m, *, runtime=None, backup_secret=None, mcp_secr
     s = state(m)
     phase = phase_of(s)
     validate_credentials(s, runtime, backup_secret, mcp_secret)
+    validate_candidate_workloads(m, s, network)
+    return phase
+
+
+def validate_candidate_workloads(m, s, network=None):
     if s["mcp"]:
         validate_mcp_access(m, network)
     validate_sync_shape(m["sync"], m["backup"])
     for name, claim, size in STORE_CLAIMS:
         validate_store_claim(m[name], claim, size)
     validate_backup_target(m["postgres"], m["backup"])
-    return phase
+
+
+class SecretManifestError(AssertionError):
+    """Only fixed diagnostics; never include manifest values or parser context."""
 
 
 def secret_text(path):
-    # Only the relevant paths are inspected. Never let parsing errors quote
-    # a line of a malformed credential manifest.
     try:
-        return path.read_text()
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError):
-        raise AssertionError(f"cannot read Secret manifest {path.name}") from None
+        raise SecretManifestError(f"cannot read Secret manifest {path.name}") from None
 
 
 def test_checkout_has_compatible_settings():
     m = checkout()
-    validate_candidate_settings(m, runtime=secret_text(KB / SECRET_FILE),
-                                backup_secret=secret_text(BACKUP_SECRET),
-                                mcp_secret=secret_text(MCP_SECRET) if state(m)["mcp"] else None)
+    s = state(m)
+    phase_of(s)
+    try:
+        validate_credentials(s, secret_text(KB / SECRET_FILE), secret_text(BACKUP_SECRET),
+                             secret_text(MCP_SECRET) if s["mcp"] else None)
+    except SecretManifestError as exc:
+        # Pytest's traceback can print arguments even with exception chaining
+        # suppressed. Emit only the fixed diagnostic at the checkout boundary.
+        pytest.fail(str(exc), pytrace=False)
+    validate_candidate_workloads(m, s)
 
 
 @pytest.mark.parametrize("n", range(len(STEPS) + 1))
@@ -346,7 +366,7 @@ def test_rollback_passes_only_through_documented_phases():
     for undo in (stop_mcp, stop_schedule, stop_api, gate("KNOWLEDGE_SOURCES", ""),
                  gate("KNOWLEDGE_ZDR_VERIFIED", "false"), drop_backup, stop_stores):
         undo(m)
-        seen.append(validate_fixture(m, retain_runtime=True))
+        seen.append(validate_fixture(m, retain_runtime=True, retain_backup=True))
     assert seen == ["scheduled", "serving", "indexing", "approved", "backed-up", "stores", "off"]
 
 
@@ -390,7 +410,7 @@ def test_rebuild_keeps_the_approved_source_set_and_resumes_only_prior_work(n):
                           (gate("KNOWLEDGE_ZDR_VERIFIED", "true"), "approved"),
                           (gate("KNOWLEDGE_SOURCES", sources), "indexing")):
         change(m)
-        assert validate_fixture(m, retain_runtime=True) == phase
+        assert validate_fixture(m, retain_runtime=True, retain_backup=True) == phase
     for flag, change, phase in ((original["api"], step_api, "serving"),
                                 (not original["suspend"], step_schedule, "scheduled"),
                                 (original["mcp"], step_mcp, "mcp")):
@@ -405,8 +425,9 @@ def test_retirement_reaches_off_after_quiescence():
     emergency_stop(m)
     assert validate_fixture(m) == "backed-up"
     drop_backup(m)
-    assert validate_fixture(m) == "stores"
+    assert validate_fixture(m, retain_backup=True) == "stores"
     stop_stores(m)
+    assert validate_fixture(m, retain_runtime=True, retain_backup=True) == "off"
     assert validate_fixture(m) == "off"
     assert state(m) == state(off_fixture())
 
@@ -468,6 +489,15 @@ def test_every_source_together_is_a_documented_phase():
 # The objects.
 
 class UniqueKeys(yaml.BaseLoader):
+    def construct_document(self, node):
+        # BaseLoader preserves spelling rather than YAML types. Do not let an
+        # explicit non-string tag disguise a Secret type as the text Opaque.
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if key.value == "type" and value.tag != yaml.resolver.BaseResolver.DEFAULT_SCALAR_TAG:
+                    raise ValueError("Secret type is not a string")
+        return super().construct_document(node)
+
     def construct_mapping(self, node, deep=False):
         mapping = super().construct_mapping(node, deep=deep)
         if len(mapping) != len(node.value):
@@ -484,16 +514,17 @@ AGE = re.compile(r"-----BEGIN AGE ENCRYPTED FILE-----\n[A-Za-z0-9+/=\n]+\n"
 def validate_encrypted_secret(text, label, name, namespace, required, allowed=None):
     def require(ok):
         if not ok:
-            raise AssertionError(f"invalid or incomplete {label} Secret manifest")
+            raise SecretManifestError(f"invalid or incomplete {label} Secret manifest")
 
     require(isinstance(text, str))
     try:
         obj = yaml.load(text, Loader=UniqueKeys)
     except (yaml.YAMLError, ValueError, RecursionError):
-        raise AssertionError(f"invalid {label} Secret YAML") from None
+        raise SecretManifestError(f"invalid {label} Secret YAML") from None
     require(isinstance(obj, dict))
-    require(set(obj) == {"apiVersion", "kind", "type", "metadata", "data", "sops"})
-    require(obj["apiVersion"] == "v1" and obj["kind"] == "Secret" and obj["type"] == "Opaque")
+    require(set(obj) - {"type"} == {"apiVersion", "kind", "metadata", "data", "sops"})
+    # Client dry-run can omit the field; Kubernetes then defaults it to Opaque.
+    require(obj["apiVersion"] == "v1" and obj["kind"] == "Secret" and obj.get("type", "Opaque") == "Opaque")
     meta = obj["metadata"]
     require(isinstance(meta, dict) and set(meta) <= {"name", "namespace", "creationTimestamp"}
             and meta.get("name") == name and meta.get("namespace") == namespace
@@ -525,19 +556,18 @@ def validate_credentials(s, runtime, backup_secret, mcp_secret):
     if s["postgres"] or runtime is not None:
         validate_encrypted_secret(runtime, "runtime", SECRET, "knowledge", runtime_keys(s),
                                   CORE_KEYS | {TOKEN} | set(SOURCE_KEYS.values()))
-    if s["backup"]:
+    if s["backup"] or backup_secret is not None:
         validate_encrypted_secret(backup_secret, "backup", "restic-repo", "knowledge", RESTIC_KEYS, RESTIC_KEYS)
-    elif backup_secret is not None:
-        raise AssertionError("backup Secret must be absent without its target")
     if s["mcp"]:
         validate_encrypted_secret(mcp_secret, "lab-mcp", "lab-mcp", "lab-mcp", {TOKEN})
 
 
-def validate_fixture(m, *, retain_runtime=False):
+def validate_fixture(m, *, retain_runtime=False, retain_backup=False):
     s = state(m)
     runtime = fake_encrypted_secret(SECRET, "knowledge", runtime_keys(s)) if s["postgres"] or retain_runtime else None
     mcp_secret = fake_encrypted_secret("lab-mcp", "lab-mcp", {TOKEN}) if s["mcp"] else None
-    return validate_candidate_settings(m, runtime=runtime, backup_secret=fake_backup_secret() if s["backup"] else None,
+    backup = fake_backup_secret() if s["backup"] or retain_backup else None
+    return validate_candidate_settings(m, runtime=runtime, backup_secret=backup,
                                        mcp_secret=mcp_secret, network=fixture_network())
 
 
@@ -591,6 +621,40 @@ def test_ci_refuses_invalid_runtime_secret(defect):
     assert "synthetic-private-sentinel" not in str(failure.value)
 
 
+@pytest.mark.parametrize("step,role", [(1, "runtime"), (7, "lab-mcp")])
+@pytest.mark.parametrize("shape", ["omitted", "Opaque", "null", "tagged-null", "empty", "kubernetes.io/tls"])
+def test_ci_accepts_only_opaque_or_omitted_secret_type(step, role, shape):
+    m = after(step)
+    keys = runtime_keys(state(m))
+    runtime = fake_encrypted_secret(SECRET, "knowledge", keys)
+    mcp = fake_encrypted_secret("lab-mcp", "lab-mcp", {TOKEN, "MCP_TOKEN"}) if step == 7 else None
+    obj = yaml.safe_load(runtime if role == "runtime" else mcp)
+    obj["metadata"]["creationTimestamp"] = None
+    if shape == "omitted":
+        del obj["type"]
+    else:
+        obj["type"] = {"null": None, "empty": "", "tagged-null": "Opaque"}.get(shape, shape)
+    text = yaml.safe_dump(obj)
+    if shape == "tagged-null":
+        text = text.replace("\ntype: Opaque\n", "\ntype: !!null Opaque\n")
+    if role == "runtime":
+        runtime = text
+    else:
+        mcp = text
+    kwargs = dict(runtime=runtime, backup_secret=fake_backup_secret() if step == 7 else None,
+                  mcp_secret=mcp, network=fixture_network())
+    if shape in {"omitted", "Opaque"}:
+        assert validate_candidate_settings(m, **kwargs) == STEPS[step - 1][2]
+    else:
+        with pytest.raises(AssertionError, match=rf"{role} Secret"):
+            validate_candidate_settings(m, **kwargs)
+
+
+def test_runtime_secret_recipe_explicitly_uses_opaque():
+    recipe = RUNBOOK.read_text().split("create_runtime() {", 1)[1].split("\n}", 1)[0]
+    assert "--type=Opaque" in recipe
+
+
 def fake_backup_secret():
     return fake_encrypted_secret("restic-repo", "knowledge", RESTIC_KEYS)
 
@@ -602,12 +666,130 @@ def test_ci_does_not_accept_target_without_backup_secret():
         validate_candidate_settings(m, runtime=runtime)
 
 
+@pytest.mark.parametrize("step", [0, 1, 2], ids=["stopped", "running", "enrolled"])
+@pytest.mark.parametrize("shape", ["valid", "missing", "malformed", "partial"])
+def test_backup_secret_standby_and_enrollment(step, shape):
+    m = after(step)
+    runtime = fake_encrypted_secret(SECRET, "knowledge", runtime_keys(state(m))) if step else None
+    backup = {
+        "valid": fake_backup_secret(), "missing": None, "malformed": "data: [invalid",
+        "partial": fake_encrypted_secret("restic-repo", "knowledge", RESTIC_KEYS - {"RESTIC_PASSWORD"}),
+    }[shape]
+    if shape == "valid" or (shape == "missing" and step != 2):
+        assert validate_candidate_settings(m, runtime=runtime, backup_secret=backup) == (
+            STEPS[step - 1][2] if step else "off")
+    else:
+        with pytest.raises(AssertionError, match="invalid (?:or incomplete )?backup Secret"):
+            validate_candidate_settings(m, runtime=runtime, backup_secret=backup)
+
+
+def test_rebuild_keeps_backup_secret_from_drain_to_reenrollment():
+    m = after(4)
+    runtime = fake_encrypted_secret(SECRET, "knowledge", runtime_keys(state(m)))
+    backup = fake_backup_secret()
+    for move, phase in ((emergency_stop, "backed-up"), (drop_backup, "stores"), (stop_stores, "off"),
+                        (step_stores, "stores"), (step_backup, "backed-up")):
+        move(m)
+        assert validate_candidate_settings(m, runtime=runtime, backup_secret=backup) == phase
+
+
+def write_checkout_fixture(root, step):
+    # No copying the real checkout wholesale, even when the release is off.
+    paths = [KB / name for name in FILES] + [BACKUP_CRONJOB, LAB_MCP_DEPLOYMENT, RUNBOOK, Path(__file__)]
+    for path in paths:
+        copy_to = root / path.relative_to(ROOT)
+        copy_to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, copy_to)
+
+    def write(path, obj):
+        dest = root / path.relative_to(ROOT)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(obj)
+
+    m = after(step)
+    for name, path in (("api", KB / "deployment.yaml"), ("sync", KB / "cronjob.yaml"),
+                       ("backup", BACKUP_CRONJOB), ("mcp", LAB_MCP_DEPLOYMENT)):
+        write(path, yaml.safe_dump(m[name]))
+    for name in ("postgres", "qdrant"):
+        path = KB / f"{name}.yaml"
+        write(path, yaml.safe_dump_all([one(path, "Service", name), m[name]]))
+    secrets = {KB / SECRET_FILE: fake_encrypted_secret(SECRET, "knowledge", runtime_keys(state(m))),
+               BACKUP_SECRET: fake_backup_secret(),
+               MCP_SECRET: fake_encrypted_secret("lab-mcp", "lab-mcp", {TOKEN})}
+    for path, data in secrets.items():
+        write(path, data)
+    if step == 7:
+        # The synthetic companion policy, not a dependency on the other PR.
+        write(LAB / "lab-mcp/networkpolicy-knowledge.yaml", yaml.safe_dump({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            **fixture_network()[-1],
+        }))
+
+
+def fixture_pytest(root, *names):
+    # Select only leaf entry points; never run this subprocess test recursively.
+    file = Path(__file__).relative_to(ROOT)
+    run = subprocess.run([sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q",
+                          *(f"{file}::{name}" for name in names)],
+                         cwd=root, capture_output=True, text=True, timeout=30)
+    return run.returncode, run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("label,path,key,step", [
+    ("runtime", KB / SECRET_FILE, "PGPASSWORD", 1),
+    ("backup", BACKUP_SECRET, "RESTIC_PASSWORD", 1),  # Standby still validates.
+    ("lab-mcp", MCP_SECRET, TOKEN, 7),
+], ids=["runtime", "backup-standby", "mcp-active"])
+@pytest.mark.parametrize("malformed", [True, False], ids=["malformed", "plaintext"])
+def test_workflow_secret_diagnostics_exclude_yaml_input(tmp_path, label, path, key, step, malformed):
+    write_checkout_fixture(tmp_path, step)
+    commands = ("test_checkout_has_compatible_settings", "test_no_public_listener",
+                "test_the_directory_holds_these_files_and_no_plaintext_secret")
+    status, output = fixture_pytest(tmp_path, *commands)
+    if status != 0 or "3 passed" not in output:
+        pytest.fail("synthetic checkout control did not pass", pytrace=False)
+
+    marker = "synthetic-output-canary"
+    file = tmp_path / path.relative_to(ROOT)
+    if malformed:
+        file.write_text(f"data: [{marker}\n")
+    else:
+        obj = yaml.safe_load(file.read_text())
+        data = obj.pop("data")
+        data[key] = marker
+        file.write_text(yaml.safe_dump({"data": {key: data.pop(key), **data}, **obj}, sort_keys=False))
+
+    status, output = fixture_pytest(tmp_path, *commands)
+    if marker in output:
+        pytest.fail(f"workflow output exposed synthetic {label} Secret input", pytrace=False)
+    diagnostic = f"invalid {label} Secret YAML" if malformed else f"invalid or incomplete {label} Secret manifest"
+    if status != 1 or diagnostic not in output or "1 failed, 2 passed" not in output or "_ _ _ _ _" in output:
+        pytest.fail(f"expected only a fixed {label} Secret diagnostic", pytrace=False)
+
+
+@pytest.mark.parametrize("defect", ["ingress", "public-service", "host-port"])
+def test_listener_gate_still_rejects_public_endpoints(tmp_path, defect):
+    write_checkout_fixture(tmp_path, 1)
+    base = tmp_path / KB.relative_to(ROOT)
+    if defect == "ingress":
+        (base / "ingress.yaml").write_text("kind: Ingress\n")
+    else:
+        path = base / ("service.yaml" if defect == "public-service" else "deployment.yaml")
+        obj = yaml.safe_load(path.read_text())
+        if defect == "public-service":
+            obj["spec"]["type"] = "NodePort"
+        else:
+            containers(obj)[0]["ports"][0]["hostPort"] = 8080
+        path.write_text(yaml.safe_dump(obj))
+    status, output = fixture_pytest(tmp_path, "test_no_public_listener")
+    assert status == 1 and "AssertionError" in output and "1 failed" in output
+
+
 def test_the_directory_holds_these_files_and_no_plaintext_secret():
     present = {p.name for p in KB.iterdir()}
     assert present - {SECRET_FILE} == FILES
-    for path in KB.glob("*.yaml"):
-        if path.name != SECRET_FILE:
-            assert all(d["kind"] != "Secret" for d in load(path)), path
+    for path in public_paths(KB.glob("*.yaml")):
+        assert all(d["kind"] != "Secret" for d in load(path)), path
 
 
 def test_the_namespace_enforces_baseline_so_the_root_restic_pod_is_admitted():
@@ -618,10 +800,9 @@ def test_the_namespace_enforces_baseline_so_the_root_restic_pod_is_admitted():
 
 
 def test_no_public_listener():
-    kinds = {d["kind"] for p in KB.glob("*.yaml") if p.name != SECRET_FILE for d in load(p)}
-    assert not kinds & {"Ingress", "IngressRoute", "Gateway", "HTTPRoute"}
-    for path in KB.glob("*.yaml"):
+    for path in public_paths(KB.glob("*.yaml")):
         for d in load(path):
+            assert d["kind"] not in {"Ingress", "IngressRoute", "Gateway", "HTTPRoute"}, path
             if d["kind"] == "Service":
                 assert d["spec"].get("type", "ClusterIP") == "ClusterIP", d["metadata"]["name"]
             if d["kind"] in ("Deployment", "StatefulSet", "CronJob"):
@@ -756,7 +937,8 @@ def test_postgres_runtime():
     assert e["POSTGRES_USER"]["value"] == e["POSTGRES_DB"]["value"] == "knowledge"
     assert e["POSTGRES_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": SECRET, "key": "PGPASSWORD"}
     # Upstream's 18+ layout: PGDATA stays /var/lib/postgresql/18/docker under the claim.
-    assert set(e) == {"POSTGRES_USER", "POSTGRES_DB", "POSTGRES_PASSWORD"}
+    assert set(e) == {"POSTGRES_USER", "POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_INITDB_ARGS"}
+    assert e["POSTGRES_INITDB_ARGS"] == {"name": "POSTGRES_INITDB_ARGS", "value": "--auth-host=scram-sha-256"}
     # Content-free logs: no statement text, DETAIL or CONTEXT on an error.
     assert c["args"] == ["-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic"]
     assert template(pg)["spec"]["securityContext"]["runAsUser"] == 70
@@ -862,9 +1044,8 @@ POD_IP = "10.42.0.10"
 @functools.cache
 def policies():
     found = []
-    for path in sorted(LAB.glob("*/*.yaml")):
-        if not path.name.endswith(".sops.yaml"):
-            found += [d for d in yaml.safe_load_all(path.read_text()) if d and d.get("kind") == "NetworkPolicy"]
+    for path in sorted(public_paths(LAB.glob("*/*.yaml"))):
+        found += [d for d in yaml.safe_load_all(path.read_text()) if d and d.get("kind") == "NetworkPolicy"]
     return tuple(found)
 
 
@@ -1146,7 +1327,7 @@ PRIVATE = ("." + "workspace", "/" + "Users/", "homelab" + "-private", "homelab" 
 
 def test_public_files_name_no_private_paths():
     paths = [p for base in PUBLIC_FILES for p in ([base] if base.is_file() else base.rglob("*")) if p.is_file()]
-    for path in paths:
-        if path.suffix in (".md", ".yaml", ".py", ".txt") and path.name != SECRET_FILE:
+    for path in public_paths(paths):
+        if path.suffix in (".md", ".yaml", ".py", ".txt"):
             text = path.read_text()
             assert not [n for n in PRIVATE if n in text], path

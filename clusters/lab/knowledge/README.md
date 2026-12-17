@@ -10,10 +10,11 @@ passages, each checked against the live source first. The code is
 **Everything here is off when it merges:** both stores and the API at
 `replicas: 0`, the sync `suspend: true`, both gates closed
 (`KNOWLEDGE_ZDR_VERIFIED: "false"`, `KNOWLEDGE_SOURCES: ""`), no claim, no
-Secret, nothing in the backup. Turning it on is eight commits, one gate each,
-in [the runbook](../../../docs/runbooks/knowledge.md);
-`tests/knowledge-manifests` refuses any combination of settings the runbook
-does not pass through.
+Secret, nothing in the backup. Follow the ordered gates in
+[the runbook](../../../docs/runbooks/knowledge.md), including staging the
+backup Secret before enrolling the target. `tests/knowledge-manifests` checks
+that each checkout is compatible with the runbook; it cannot prove the order
+of merges or reconciliation.
 
 | File | What it is |
 |---|---|
@@ -121,6 +122,8 @@ version bump means reading these again.
 | `PGDATA` left at its default | From 18 on, data lives in `/var/lib/postgresql/18/docker` below the volume at `/var/lib/postgresql` | [18/alpine3.25/Dockerfile](https://github.com/docker-library/postgres/blob/5f4fd2610c1a678ef1bc7ec2962e39f32d895387/18/alpine3.25/Dockerfile#L205-L208) |
 | `PGDATA` default and the claim at `/var/lib/postgresql` | The entrypoint's check for data left at the old path stays quiet: nothing is mounted at `/var/lib/postgresql/data` | [18/alpine3.25/docker-entrypoint.sh](https://github.com/docker-library/postgres/blob/5f4fd2610c1a678ef1bc7ec2962e39f32d895387/18/alpine3.25/docker-entrypoint.sh#L246-L262) |
 | uid 70, `/run/postgresql` on an emptyDir | The image's `postgres` user is uid 70; its socket directory is `/run/postgresql` | [18/alpine3.25/Dockerfile](https://github.com/docker-library/postgres/blob/5f4fd2610c1a678ef1bc7ec2962e39f32d895387/18/alpine3.25/Dockerfile#L11-L20) |
+| `POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256` | Applies to host entries, including loopback, on fresh initialization only; existing data and bootstrap socket authentication are not changed | [entrypoint](https://github.com/docker-library/postgres/blob/5f4fd2610c1a678ef1bc7ec2962e39f32d895387/18/alpine3.25/docker-entrypoint.sh#L69-L85), [initdb](https://www.postgresql.org/docs/18/app-initdb.html) |
+| `require_auth=scram-sha-256` | The operator SQL check requires libpq to see SCRAM authentication, separately from `pg_isready` | [libpq](https://www.postgresql.org/docs/18/libpq-connect.html#LIBPQ-CONNECT-REQUIRE-AUTH), [pg_isready](https://www.postgresql.org/docs/18/app-pg-isready.html) |
 | `log_error_verbosity`, `log_min_error_statement` | `terse` drops DETAIL, HINT, QUERY and CONTEXT; `panic` keeps the statement text out of error lines | [Error reporting and logging](https://www.postgresql.org/docs/18/runtime-config-logging.html) |
 
 Qdrant runs as uid 1000, gid 2000, fsGroup 3000, the values upstream's Helm

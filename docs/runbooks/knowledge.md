@@ -1,10 +1,11 @@
 # Knowledge base: turning it on and off
 
-The release in `clusters/lab/knowledge/` ships off. Open one gate per pull
-request to `main`, in the order below. After Flux applies each commit, verify
-that step before continuing. CI checks compatible settings and encrypted
-Secret structure; it cannot prove reconciliation order, credentials, provider
-policy, backups, or that an operator completed a check.
+The release in `clusters/lab/knowledge/` ships off. Use separate pull
+requests to `main` in the order below, including the two changes in Step 2.
+After Flux applies each commit, verify that step before continuing. CI checks
+compatible settings and encrypted Secret structure; it cannot prove which
+change landed or reconciled first, credentials, provider policy, backups, or
+that an operator completed a check. One commit does not apply atomically.
 
 ## Before you start
 
@@ -72,7 +73,7 @@ create_runtime() {
   openssl rand -hex 24 | tr -d '\n' > "$tmp/PGPASSWORD"
   openssl rand -hex 32 | tr -d '\n' > "$tmp/QDRANT_API_KEY"
   openssl rand -hex 32 | tr -d '\n' > "$tmp/KNOWLEDGE_TOKEN"
-  kubectl create secret generic knowledge-runtime --namespace knowledge \
+  kubectl create secret generic knowledge-runtime --namespace knowledge --type=Opaque \
     --from-file="$tmp/PGPASSWORD" --from-file="$tmp/QDRANT_API_KEY" \
     --from-file="$tmp/KNOWLEDGE_TOKEN" --dry-run=client -o yaml > "$tmp/runtime.yaml"
   sops encrypt --filename-override "$dst" "$tmp/runtime.yaml" > "$out"
@@ -126,23 +127,34 @@ stage_secret clusters/lab/knowledge/secret.sops.yaml create_runtime
 ```
 
 Set `replicas: 1` in both `postgres.yaml` and `qdrant.yaml` in the same commit.
-Postgres reads `PGPASSWORD` when the claim is initialized; do not replace it
-just by changing the Secret. After Flux applies it, check both StatefulSets
-and the claims. `postgres-0` and `qdrant-0` must be ready; `data-postgres-0`
-(5 GiB) and `storage-qdrant-0` (10 GiB) must be `Bound` on `ceph-block`.
+On a fresh claim, Postgres sets the password from `PGPASSWORD` and initializes
+TCP host authentication as SCRAM-SHA-256, without changing the local bootstrap
+socket. Neither changing the Secret nor setting `POSTGRES_INITDB_ARGS` rewrites
+an existing claim. After Flux applies the change, check both StatefulSets and
+claims. `postgres-0` and `qdrant-0` must be ready; `data-postgres-0` (5 GiB)
+and `storage-qdrant-0` (10 GiB) must be `Bound` on `ceph-block`.
 
 ```bash
 kubectl -n knowledge get statefulset,pod,pvc
 ```
 
-A local SQL query must succeed over TCP with the runtime credential, not the
-initialization socket. The remote shell reads the credential from its own env:
+`pg_isready` checks whether the server accepts connections; it does not prove
+authentication. Separately require a SQL query over pod-local loopback TCP with
+libpq requiring SCRAM-SHA-256. This does not test the Service or NetworkPolicy
+path. The remote shell supplies the credential in the client's environment:
 
 ```bash
-kubectl -n knowledge exec statefulset/postgres -- sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT 1"'
+kubectl -n knowledge exec statefulset/postgres -- sh -ec '
+  exec 2>/dev/null
+  set +x
+  PGPASSWORD="${POSTGRES_PASSWORD:?}" psql -X -w -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" \
+    -d "dbname=$POSTGRES_DB require_auth=scram-sha-256 connect_timeout=5" -Atc "SELECT 1"
+'
 ```
 
-Require `1`. For Qdrant, forward the REST port to loopback only:
+Require exit zero and output `1`. Stop if this fails, including on an older
+claim; do not weaken the check or treat this as a credential migration. For
+Qdrant, forward the REST port to loopback only:
 
 ```bash
 kubectl -n knowledge port-forward statefulset/qdrant 6333:6333
@@ -178,15 +190,26 @@ Close the port-forward. Stop on any mismatch.
 
 ## Step 2: Add the database to the nightly backup
 
-Create the Secret in the target namespace:
+**2a. Stage and verify the Secret.** If there is no retained `restic-repo`
+Secret for `knowledge`, create it with the create-only helper:
 
 ```bash
 stage_secret clusters/lab/backup/restic-repo-knowledge.sops.yaml copy_restic
 ```
 
-In the same commit, append `knowledge/data-postgres-0` to `BACKUP_TARGETS`
-in `clusters/lab/backup/cronjob-backup.yaml` and add its row in the backup
-README. Qdrant is not a target. The driver's Role narrows direct GET to
+Land the encrypted Secret on `main` without a backup target. Confirm it is
+on `main` and Flux has applied it before opening the target change. For an
+already retained Secret, confirm those same conditions instead of running
+the helper again. Check the live Secret's presence without displaying data:
+
+```bash
+kubectl -n knowledge get secret restic-repo -o name
+```
+
+**2b. Enroll the target separately.** Append `knowledge/data-postgres-0` to
+`BACKUP_TARGETS` in `clusters/lab/backup/cronjob-backup.yaml` and add its row
+in the backup README. Wait for the new driver template to be applied.
+Qdrant is not a target. The driver's Role narrows direct GET to
 `restic-repo`, but Jobs it creates can mount other Secrets. The backup driver
 must be trusted with namespace Secrets, including provider and source keys.
 
@@ -313,7 +336,8 @@ slot (06:40, 10:40, 14:40, 18:40 or 22:40) before proceeding.
 
 Only after the lab-mcp release with the knowledge tools and the API egress
 rule is installed. Stage the same bearer in lab-mcp's encrypted Secret
-without showing it:
+without showing it. A legacy client dry-run manifest may omit `type`;
+Kubernetes defaults that to `Opaque`. An explicitly set type must be `Opaque`.
 
 ```bash
 stage_secret clusters/lab/lab-mcp/secret.sops.yaml copy_mcp_bearer
@@ -415,12 +439,12 @@ record the exact previously approved sources and prior service stage. Then:
    bound PV name/UID, storage class, reclaim policy, and that no backup exists
    for the derived Qdrant claim. For a missing or unproven backup, stop;
    escalate any decision to proceed with probable loss explicitly to the owner.
-2. Remove only `knowledge/data-postgres-0` and its README row, and remove
-   only `clusters/lab/backup/restic-repo-knowledge.sops.yaml`, in one GitOps
-   change. Confirm the live driver CronJob's Pod template no longer names
-   either knowledge claim, including via any extra target list. Do not
-   suspend or change the global backup schedule. Prevent any manual or
-   replayed backup with the old target list until recreation and re-enrollment.
+2. Remove only `knowledge/data-postgres-0` and its README row in a GitOps
+   change. **Keep the encrypted `restic-repo` Secret.** Before proceeding,
+   confirm the applied driver CronJob's Pod template no longer names either
+   knowledge claim, including via any extra target list. Do not suspend or
+   change the global backup schedule or terminate a shared driver to drain
+   Knowledge. Do not launch a manual or replayed run with the old target list.
 3. Check all `backup` namespace driver Jobs **and Pods**, including manual
    runs, pending Pods and Jobs not counted under CronJob `ACTIVE`. Wait for
    every old-template run that could still name this target to finish/exit;
@@ -433,8 +457,9 @@ record the exact previously approved sources and prior service stage. Then:
    than guessing). Also verify there is no remaining bound snapshot content
    or other backup artifact that could hold either volume. If anything is
    left or unclear, stop and resolve it under the backup runbook before
-   continuing. Protect this target exclusion until both new claims are bound
-   and usable; do not affect another namespace's backup.
+   continuing. Keep the Secret through the driver and artifact drain,
+   maintenance and any rebuild. Protect this target exclusion until both new
+   claims are bound and usable; do not affect another namespace's backup.
 
 ### Destructive decision and rebuild
 
@@ -449,6 +474,8 @@ record the exact previously approved sources and prior service stage. Then:
 2. Only after that confirmation, delete the two named claims (never the
    namespace or a selector). Wait for deletion, check reclaim completion for
    the old PVs, and do not reuse them accidentally. For retirement, stop here.
+   If the backup Secret is no longer needed, it can be removed in a separate
+   change only after full drain is confirmed and maintenance is complete.
 
 ```bash
 kubectl -n knowledge delete pvc data-postgres-0 storage-qdrant-0
@@ -457,10 +484,12 @@ kubectl -n knowledge delete pvc data-postgres-0 storage-qdrant-0
 3. Restore `replicas: 1` for both stores together, keeping source/approval
    gates off, the API down and the sync suspended. Once Flux applies it,
    verify new PVC/PV identities and Step 1's authenticated store checks.
-4. Re-enroll **only** the Postgres target and its encrypted backup Secret
-   using Step 2. Require a fresh, nonempty, target-specific saved snapshot
-   from the newly initialized claim before touching provider or source gates;
-   an old snapshot with the same path does not count.
+4. Reuse the retained backup Secret and verify it as in Step 2a. If absent,
+   stage it on `main` and confirm Flux applied it first. Then re-enroll
+   **only** the Postgres target as in Step 2b. Require a fresh, nonempty,
+   target-specific saved snapshot from the newly initialized claim before
+   touching provider or source gates; an old snapshot with the same path
+   does not count.
 5. Reattest the provider using Step 3 (replace any revoked key). Restore exactly
    the previously approved source list to both workloads, after rechecking
    credentials and visibility, and run one manual sync with scheduling still

@@ -67,6 +67,9 @@ spec:
               value: knowledge
             - name: POSTGRES_DB
               value: knowledge
+            # Fresh claims only: protect TCP, but leave the bootstrap socket alone.
+            - name: POSTGRES_INITDB_ARGS
+              value: --auth-host=scram-sha-256
             # Read once, when the claim is first initialised.
             - name: POSTGRES_PASSWORD
               valueFrom:

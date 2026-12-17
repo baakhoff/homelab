@@ -38,12 +38,12 @@ pod can reach it, and there is no Ingress.
   account and guardrail checks and the synthetic smoke. The smoke alone is not
   proof of retention policy, and a key being present is not approval.
 - **Off until opened, one gate at a time.** Merged with every replica at 0,
-  the sync suspended, no sources and no approval. Eight commits open it in a
-  fixed order (`docs/runbooks/knowledge.md`): the stores, a verified nonempty
-  backup, the approval, one source, the API, the schedule, the lab-mcp tools,
-  then further sources one by one. CI checks compatible settings and required
-  encrypted keys; it cannot prove the order of operator actions, a backup,
-  or an attestation.
+  the sync suspended, no sources and no approval. Changes open it in a fixed
+  order (`docs/runbooks/knowledge.md`): the stores, the backup Secret,
+  target enrollment with a verified nonempty backup, the approval, one source,
+  the API, the schedule, the lab-mcp tools, then further sources one by one.
+  CI checks compatible settings and required encrypted keys; it cannot prove
+  the order of operator actions, a backup, or an attestation.
 - **Each source by its own read-only key**, named in `KNOWLEDGE_SOURCES`; the
   four above are the only names it accepts.
 - **The service checklist, adapted.** Postgres is in the nightly backup; Qdrant
