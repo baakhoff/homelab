@@ -1,0 +1,251 @@
+"""Passages: the one deterministic path from a source document to indexed text.
+
+Sync indexes what prepare() returns and the API regenerates it from the
+live document, so both tests below and the API's verification depend on it
+being a pure function of the six adapter fields.
+"""
+import re
+
+import pytest
+
+from knowledge import passages
+from knowledge.passages import MAX_PASSAGE_CHARS, check_document, chunk, clean, prepare
+
+
+def doc(**fields):
+    base = {"source": "outline", "id": "doc-1", "title": "Synthetic note", "text": "Body text.",
+            "url": "/doc/synthetic-note-1", "updated_at": "2026-12-01T10:00:00Z"}
+    return {**base, **fields}
+
+
+# -- the adapter contract ---------------------------------------------------
+
+def test_a_conforming_document_passes():
+    check_document(doc(), "outline")
+
+
+@pytest.mark.parametrize("change", [
+    {"id": ""}, {"id": "a" * 129}, {"id": "a/b"}, {"id": "a b"}, {"id": "\u0434\u043e\u043a"},
+    {"title": "t" * 257}, {"title": 3},
+    {"url": "doc/1"}, {"url": "//host/doc"}, {"url": "/a/../b"}, {"url": "/a/./b"}, {"url": "/a?b=1"},
+    {"url": "/a#b"}, {"url": "/a%2e"}, {"url": "/a\\b"}, {"url": "https://x/a"}, {"url": "/a b"},
+    {"url": "/a//b"}, {"url": "/" + "a" * 1024},
+    {"updated_at": "yesterday"}, {"updated_at": "2026-12-01T10:00:00.000000000000000000000000000+00:00"},
+    {"text": "x" * (1024 * 1024 + 1)}, {"text": "\ud800"}, {"source": "paperless"},
+])
+def test_a_document_outside_the_contract_is_refused(change):
+    with pytest.raises(ValueError):
+        check_document(doc(**change), "outline")
+
+
+def test_extra_or_missing_keys_are_refused():
+    with pytest.raises(ValueError):
+        check_document({**doc(), "owner": "x"}, "outline")
+    partial = doc()
+    del partial["url"]
+    with pytest.raises(ValueError):
+        check_document(partial, "outline")
+
+
+def test_empty_url_and_timestamp_are_allowed():
+    check_document(doc(url="", updated_at="", title=""), "outline")
+
+
+def test_the_refusal_never_carries_document_content():
+    with pytest.raises(ValueError) as caught:
+        check_document(doc(id="canary secret"), "outline")
+    assert "canary" not in str(caught.value)
+
+
+# -- chunking ---------------------------------------------------------------
+
+def words(text):
+    return re.findall(r"\w+", text)
+
+
+def covered(body, result):
+    """Every word of body, in order, is inside some passage: nothing is lost."""
+    joined = "\n".join(result)
+    return all(w in joined for w in words(body))
+
+
+def test_a_short_note_is_one_passage_led_by_its_title():
+    assert chunk("Synthetic note", "Body text.") == ["Synthetic note\n\nBody text."]
+
+
+def test_blank_text_gives_no_passages():
+    assert chunk("Title only", "  \n\n\t ") == []
+
+
+def test_heading_paths_lead_each_section_and_empty_sections_are_skipped():
+    text = "Intro line.\n\n# Setup\n\n## Network\n\nUse the bridge.\n\n## Empty\n\n# Usage\n\nRun it."
+    assert chunk("Guide", text) == [
+        "Guide\n\nIntro line.",
+        "Guide \u203a Setup \u203a Network\n\nUse the bridge.",
+        "Guide \u203a Usage\n\nRun it.",
+    ]
+
+
+def test_a_leading_heading_equal_to_the_title_is_not_repeated():
+    assert chunk("Guide", "# Guide\n\nHello.") == ["Guide\n\nHello."]
+
+
+def test_hashes_inside_a_code_fence_are_not_headings():
+    text = "# Script\n\n```sh\n# not a heading\necho ok\n```\n\nAfter."
+    assert chunk("T", text) == ["T \u203a Script\n\n```sh\n# not a heading\necho ok\n```\n\nAfter."]
+
+
+def test_untitled_text_has_no_header():
+    assert chunk("", "Just text.") == ["Just text."]
+
+
+def test_long_text_is_split_within_the_limit_without_losing_the_tail():
+    body = " ".join(f"Sentence number {i} talks about item{i}." for i in range(600)) + " FINAL-TAIL-WORD."
+    result = chunk("Long", body)
+    assert len(result) > 5
+    assert all(len(p) <= MAX_PASSAGE_CHARS for p in result)
+    assert all(p.startswith("Long\n\n") for p in result)
+    assert "FINAL-TAIL-WORD." in result[-1]
+    assert covered(body, result)
+
+
+def test_consecutive_passages_of_one_section_overlap():
+    body = " ".join(f"Fact {i} is stated here." for i in range(400))
+    result = chunk("", body)
+    for left, right in zip(result, result[1:]):
+        assert left[-40:].split()[-1] in right[:400]
+
+
+def test_splits_prefer_paragraph_then_sentence_boundaries():
+    paragraph = "A" * 900 + "."
+    body = "\n\n".join([paragraph, paragraph.replace("A", "B"), paragraph.replace("A", "C")])
+    result = chunk("", body)
+    assert result[0] == paragraph
+    assert [p[-1] for p in result] == [".", ".", "."]
+
+
+def test_text_without_spaces_is_hard_split_and_fully_kept():
+    body = "".join(chr(0x4E00 + i) for i in range(6000))  # CJK text with no whitespace at all
+    result = chunk("CJK", body)
+    assert all(len(p) <= MAX_PASSAGE_CHARS for p in result)
+    assert "".join(p.removeprefix("CJK\n\n") for p in result) == body
+
+
+def test_russian_text_splits_on_sentence_ends():
+    sentence = "\u042d\u0442\u043e \u043f\u0440\u0435\u0434\u043b\u043e\u0436\u0435\u043d\u0438\u0435 \u043d\u043e\u043c\u0435\u0440 {}. "
+    body = "".join(sentence.format(i) for i in range(200))
+    result = chunk("\u0417\u0430\u043c\u0435\u0442\u043a\u0430", body)
+    assert len(result) > 1
+    assert all(len(p) <= MAX_PASSAGE_CHARS for p in result)
+    assert all(p.rstrip().endswith(".") for p in result)
+    assert covered(body, result)
+
+
+def test_repeated_passages_in_one_document_are_kept_once():
+    text = "# A\n\nSame words.\n\n# A\n\nSame words."
+    assert chunk("T", text) == ["T \u203a A\n\nSame words."]
+
+
+def test_a_very_long_title_and_heading_path_are_capped():
+    text = "".join(f"{'#' * level} {'H' * 300}\n\n" for level in range(1, 7)) + "Body."
+    (only,) = chunk("T" * 256, text)
+    header, body = only.split("\n\n")
+    assert len(header) <= passages.MAX_HEADER_CHARS and header.endswith("\u2026")
+    assert body == "Body."
+
+
+def test_chunking_is_deterministic():
+    text = "# A\n\n" + "word " * 2000
+    assert chunk("T", text) == chunk("T", text)
+
+
+def test_random_markdown_keeps_every_word_within_the_limit():
+    import random
+    rng = random.Random(7)
+    vocabulary = ["alpha", "\u0431\u0435\u0442\u0430", "gamma.", "delta,", "\u7d22\u5f15", "x" * 40, "\n", "\n\n", "- item"]
+    for _ in range(30):
+        parts = []
+        for _ in range(rng.randrange(1, 40)):
+            parts.append("#" * rng.randrange(1, 7) + " " + rng.choice(vocabulary[:5]) + "\n\n")
+            parts.append(" ".join(rng.choice(vocabulary) for _ in range(rng.randrange(0, 600))) + "\n\n")
+        text = "".join(parts)
+        result = chunk("Random", text)
+        assert all(0 < len(p) <= MAX_PASSAGE_CHARS for p in result)
+        assert covered(text, result)
+
+
+# -- cleaning ---------------------------------------------------------------
+
+def test_urls_lose_credentials_query_and_fragment():
+    text = "See https://user:pw@files.example/a/b?sig=abc123&x=1#frag and [doc](http://wiki.example/p?t=9)."
+    assert clean(text) == "See https://files.example/a/b and [doc](http://wiki.example/p)."
+
+
+def test_a_plain_url_is_kept():
+    assert clean("Go to https://wiki.example/guide/setup now.") == "Go to https://wiki.example/guide/setup now."
+
+
+def test_images_keep_their_alt_text_and_inline_data_is_dropped():
+    text = "![Rack photo](/api/attachments/1?key=k) and <img src=\"data:image/png;base64,iVBORw0KGgo=\">"
+    assert clean(text) == "Rack photo and <img src=\"\">"
+
+
+def test_control_characters_go_and_unicode_is_composed():
+    assert clean("Cafe\u0301\x00\x07 ok\t\n") == "Caf\u00e9 ok"
+
+
+# -- what is excluded -------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
+    "key AKIAABCDEFGHIJKLMNOP here",
+    "token ghp_" + "a1" * 18,
+    "github_pat_" + "A1_" * 22,
+    "bot 1234567890:" + "A" * 35,
+    "header eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+    "OPENROUTER_API_KEY=sk-or-v1-" + "0a" * 20,
+    "password: Tr0ub4dor&3xyz",
+    "db_password = 'hunter2hunter2X'",
+    "\u043f\u0430\u0440\u043e\u043b\u044c: Qwerty12345678",
+    "AGE-SECRET-KEY-1" + "Q" * 58,
+    "xoxb-1234567890-abcdefghij",
+])
+def test_records_holding_common_secrets_are_excluded(text):
+    result = prepare(doc(text=f"Intro.\n\n{text}\n\nOutro."))
+    assert (result.reason, result.passages) == ("secret", [])
+
+
+@pytest.mark.parametrize("title", ["Passwords", "  recovery codes ", "API keys", "\u041f\u0430\u0440\u043e\u043b\u0438"])
+def test_records_titled_as_secret_stores_are_excluded(title):
+    assert prepare(doc(title=title)).reason == "secret"
+
+
+@pytest.mark.parametrize(("title", "text"), [
+    ("Secrets management with SOPS", "Secrets are encrypted before commit; the password is in the vault."),
+    ("Login", "Reset your password: open the settings page."),
+    ("API", "The API key is created in the admin panel, never shared."),
+    ("Links", "Download https://files.example/f.zip?X-Amz-Signature=abcdef0123456789abcdef0123456789"),
+    ("Build", "Version 1.2.3 of sk-learn and commit 0123456789abcdef0123456789abcdef01234567."),
+])
+def test_ordinary_text_about_secrets_is_not_excluded(title, text):
+    result = prepare(doc(title=title, text=text))
+    assert result.reason is None and result.passages
+
+
+def test_a_signed_link_is_indexed_without_its_signature():
+    result = prepare(doc(text="Get https://files.example/f.zip?X-Amz-Signature=abc0123456789"))
+    assert result.passages == ["Synthetic note\n\nGet https://files.example/f.zip"]
+
+
+def test_an_empty_record_is_reported_as_empty():
+    assert prepare(doc(text="\n# Heading only\n")).reason == "empty"
+
+
+def test_a_record_cut_into_too_many_passages_is_excluded():
+    text = "".join(f"# H{i}\n\nline {i}\n\n" for i in range(passages.MAX_PASSAGES_PER_DOCUMENT + 1))
+    assert prepare(doc(text=text)) == passages.Prepared([], "too_many_passages")
+
+
+def test_prepare_is_chunk_of_the_cleaned_text():
+    sample = doc(title="Gu\u0131de", text="# A\n\nSee https://x.example/p?q=1 now.")
+    assert prepare(sample) == passages.Prepared(chunk(sample["title"], clean(sample["text"])), None)
