@@ -1,7 +1,6 @@
 """The shipped lab-mcp configuration and a synthetic opt-in; no cluster access."""
 
 import asyncio
-import sys
 from pathlib import Path
 
 import httpx
@@ -23,12 +22,47 @@ def container():
     return container
 
 
-def test_release_pins_version_and_defaults_off(container):
-    assert (IMAGE / "VERSION").read_text().strip() == container["image"].split(":")[-1] == "0.4.0"
-    assert [entry for entry in container["env"] if entry["name"].startswith("KNOWLEDGE_")] == [
-        {"name": "KNOWLEDGE_URL", "value": ""},
-    ]
+def knowledge_url(container):
+    entries = [entry for entry in container["env"] if entry["name"].startswith("KNOWLEDGE_")]
+    assert len(entries) == 1, "expected exactly one knowledge setting"
+    (entry,) = entries
+    assert set(entry) == {"name", "value"} and entry["name"] == "KNOWLEDGE_URL"
+    assert entry["value"] in ("", ORIGIN)
     assert container["envFrom"] == [{"secretRef": {"name": "lab-mcp"}}]
+    return entry["value"]
+
+
+def test_deployment_image_matches_version(container):
+    assert (IMAGE / "VERSION").read_text().strip() == container["image"].split(":")[-1]
+
+
+def replace_knowledge_env(container, entries):
+    container["env"] = [entry for entry in container["env"] if not entry["name"].startswith("KNOWLEDGE_")]
+    container["env"].extend(entries)
+
+
+@pytest.mark.parametrize("knowledge_env", [
+    [],
+    [{"name": "KNOWLEDGE_URL", "value": False}],
+    [{"name": "KNOWLEDGE_URL", "value": None}],
+    [{"name": "KNOWLEDGE_URL", "value": " " + ORIGIN}],
+    [{"name": "KNOWLEDGE_URL", "value": ORIGIN + "/"}],
+    [{"name": "KNOWLEDGE_URL", "value": "https://example.invalid"}],
+    [{"name": "KNOWLEDGE_URL", "valueFrom": {"secretKeyRef": {"name": "lab-mcp", "key": "KNOWLEDGE_URL"}}}],
+    [{"name": "KNOWLEDGE_URL", "value": ""}, {"name": "KNOWLEDGE_URL", "value": ""}],
+    [{"name": "KNOWLEDGE_URL", "value": ""}, {"name": "KNOWLEDGE_SOURCES", "value": "outline"}],
+])
+def test_invalid_knowledge_env_is_rejected(container, knowledge_env):
+    replace_knowledge_env(container, knowledge_env)
+    with pytest.raises(AssertionError):
+        knowledge_url(container)
+
+
+@pytest.mark.parametrize("env_from", [[], [{"configMapRef": {"name": "lab-mcp"}}]])
+def test_existing_secret_env_from_is_required(container, env_from):
+    container["envFrom"] = env_from
+    with pytest.raises(AssertionError):
+        knowledge_url(container)
 
 
 def test_knowledge_egress_requires_both_selectors_and_one_port():
@@ -40,19 +74,22 @@ def test_knowledge_egress_requires_both_selectors_and_one_port():
     assert routes == [{"to": [PEER], "ports": [{"protocol": "TCP", "port": 8080}]}]
 
 
-@pytest.mark.parametrize(("url_override", "with_bearer", "expected"), [
-    (None, False, set()), (None, True, set()), (ORIGIN, False, set()), (ORIGIN, True, TOOLS),
-])
-def test_manifest_settings_control_discovery(container, monkeypatch, tmp_path, url_override, with_bearer, expected):
+@pytest.mark.parametrize("url_override", [None, "", ORIGIN], ids=["checkout", "off", "opt-in"])
+@pytest.mark.parametrize("with_bearer", [False, True], ids=["no-bearer", "bearer"])
+def test_manifest_settings_control_discovery(container, monkeypatch, tmp_path, url_override, with_bearer):
     monkeypatch.syspath_prepend(str(IMAGE))
-    env = {entry["name"]: entry["value"] for entry in container["env"]}
+    if url_override is not None:
+        replace_knowledge_env(container, [{"name": "KNOWLEDGE_URL", "value": url_override}])
+    url = knowledge_url(container)
+    if url_override is not None:
+        assert url == url_override
     # Resolve only the synthetic keys for the existing envFrom reference.
-    assert container["envFrom"] == [{"secretRef": {"name": "lab-mcp"}}]
     monkeypatch.setenv("MCP_TOKEN", "x" * 32)
     monkeypatch.delenv("KNOWLEDGE_TOKEN", raising=False)
     if with_bearer:
         monkeypatch.setenv("KNOWLEDGE_TOKEN", "0" * 32)
-    monkeypatch.setenv("KNOWLEDGE_URL", env["KNOWLEDGE_URL"] if url_override is None else url_override)
+    monkeypatch.setenv("KNOWLEDGE_URL", url)
+    expected = TOOLS if url == ORIGIN and with_bearer else set()
 
     from lab_mcp import app, core
     monkeypatch.setattr(core, "WORK", tmp_path)

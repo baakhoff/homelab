@@ -16,6 +16,7 @@ This page is about the code.
 | `lab_mcp/web_tables.py` | `web_read`'s tables: each HTML table of a page as a Markdown table |
 | `lab_mcp/sculta.py` | the six Sculta tools, and `revision_outputs`, the 3MF and preview `models_save` stores |
 | `lab_mcp/geometry.py` | the geometry worker's tools: one per operation, and `geometry_submit`, `geometry_status`, `geometry_result`, `geometry_cancel`; registered only when `GEOMETRY_WORKER_URL` is set |
+| `lab_mcp/knowledge.py` | the four read-only knowledge tools and their fixed-origin client; registered only with the approved `KNOWLEDGE_URL` and a valid `KNOWLEDGE_TOKEN` |
 | `lab_mcp/models.py` | the model library tools on Manyfold: `models_search`, `models_get`, `models_save`, `models_verify`, `models_preview` |
 | `lab_mcp/packages.py` | `models_package_save` and `models_package_verify`: one design saved to Manyfold as a package that a manifest pins by sha256 ([`packages.md`](packages.md)) |
 | `lab_mcp/metrics.py` | `metrics_query`: one PromQL query to Prometheus, as compact rows |
@@ -24,7 +25,7 @@ This page is about the code.
 | `lab_mcp/core.py` | the log line, the scratch file workspace, the HTTP client, the "public addresses only" check |
 | `lab_mcp/app.py` | the server: registers every tool, checks the token, serves `/files/<name>`, keeps names out of the log lines it must |
 | `tests/` | every tool against a pretend lab |
-| `manifest-tests/` | the geometry worker's manifests and docs read as data, on the checkout; not in the image |
+| `manifest-tests/` | checkout checks for the geometry worker's manifests and docs and lab-mcp's knowledge configuration and discovery; not in the image |
 
 ## Two kinds of tool
 

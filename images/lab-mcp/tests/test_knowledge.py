@@ -288,6 +288,19 @@ def test_invalid_arguments_never_reach_worker_or_echo_input(wire, caplog, capsys
     assert "SYNTHETIC_REJECTED" not in capsys.readouterr().out + caplog.text
 
 
+@pytest.mark.parametrize("name", ["knowledge_search", "knowledge_retrieve"])
+def test_evidence_preserves_non_ascii_text_in_the_mcp_result(wire, name):
+    hit = {**HIT, "title": "Пробный заголовок", "text": 'Текст "примера"\n🙂'}
+    payload = {"hits": [hit]}
+    wire.body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    error, text = wire.start().plain.call(name, query="Пример")
+    assert not error, text
+    notice, data = text.split("\n", 1)
+    assert notice == EVIDENCE
+    assert hit["title"] in data and "Текст" in data and "🙂" in data
+    assert json.loads(data) == payload
+
+
 def test_valid_request_boundaries_and_empty_results(wire):
     wire.body = b'{"hits":[]}'
     lab = wire.start()
@@ -330,6 +343,26 @@ def test_bad_hit_or_envelope_rejects_entire_response(wire, capsys):
         )
     assert len(wire.seen) == len(bad_data)
     assert HIT["id"] not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("updated_at", [
+    "2026-01-02T03:04Z", "2026-01-02T03:04", "2026-01-02T03:04:05+0100", "2026-01-02T03:04:05+01",
+    "2026-01-02T03:04:05+01:00:30", "20260102", "20260102T030405Z", "2026-W01-1", "2026-01-02T03",
+])
+def test_timestamp_returned_by_source_adapters_is_preserved(wire, updated_at):
+    payload = {"hits": [{**HIT, "updated_at": updated_at}]}
+    wire.body = json.dumps(payload).encode()
+    error, text = wire.start().plain.call("knowledge_search", query="x")
+    assert not error, text
+    assert json.loads(text.split("\n", 1)[1]) == payload
+
+
+@pytest.mark.parametrize("separator", ["\x00", "\n", "\x85", "\u2028", "\ud800"])
+def test_hit_timestamp_rejects_unsafe_iso_separators(wire, separator):
+    wire.body = json.dumps({"hits": [{**HIT, "updated_at": f"2026-01-02{separator}03:04:05Z"}]}).encode()
+    assert wire.start().plain.call("knowledge_retrieve", query="x") == (
+        True, "Error executing tool knowledge_retrieve: " + BAD_RESPONSE
+    )
 
 
 def test_hit_field_boundaries_and_equal_scores(wire):

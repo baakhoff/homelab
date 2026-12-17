@@ -23,8 +23,9 @@ _MAX_RESPONSE_BYTES = 256 * 1024
 _TOTAL_TIMEOUT = 45.0
 _STATUS_ROUTE = "/v1/status"
 _UNAVAILABLE = "Knowledge service unavailable or returned an invalid response."
-_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
-                   r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-5][0-9])?)?")
+_UTC_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+                       r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-5][0-9])?)?")
+_OFFSET = re.compile(r"[+-][0-9]{2}:?([0-9]{2})(?::?([0-9]{2}))?(?:[.,][0-9]+)?\Z")
 _ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _PATH = re.compile(r"/(?!/)[A-Za-z0-9/._~-]*")
 _HIT_FIELDS = {"source", "id", "title", "text", "url", "updated_at", "score"}
@@ -80,13 +81,19 @@ def _date(value: Any, *, utc: bool = False) -> bool:
         return False
     if not value:
         return True
-    if not _DATE.fullmatch(value):
+    # fromisoformat accepts any single separator, even a control or surrogate.
+    if not value.isprintable() or (utc and not _UTC_DATE.fullmatch(value)):
         return False
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         return False
-    return not utc or parsed.utcoffset() == timedelta(0)
+    if utc:
+        return parsed.utcoffset() == timedelta(0)
+    # It also normalizes offsets like +00:60 instead of rejecting them.
+    if parsed.tzinfo is not None and (offset := _OFFSET.search(value)):
+        return all(part is None or part < "60" for part in offset.groups())
+    return True
 
 
 async def _request(method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
@@ -141,12 +148,12 @@ async def _status() -> list[dict[str, Any]]:
 
 async def knowledge_status() -> str:
     """Read index counts and last successful sync for each enabled knowledge source. Empty synced_at means not yet synced."""
-    return json.dumps({"sources": await _status()})
+    return json.dumps({"sources": await _status()}, ensure_ascii=False)
 
 
 async def knowledge_sources() -> str:
     """List enabled knowledge sources for the optional knowledge search source filter."""
-    return json.dumps({"sources": [row["source"] for row in await _status()]})
+    return json.dumps({"sources": [row["source"] for row in await _status()]}, ensure_ascii=False)
 
 
 def _text(value: Any, limit: int) -> bool:
@@ -181,7 +188,7 @@ async def _find(path: str, query: str, sources: list[str] | None, limit: int) ->
                 or not _score(hit["score"]) or hit["score"] > previous):
             raise ToolError(_UNAVAILABLE)
         previous = hit["score"]
-    return f"{_EVIDENCE}\n{json.dumps(data)}"
+    return _EVIDENCE + "\n" + json.dumps(data, ensure_ascii=False)
 
 
 async def knowledge_search(query: str, sources: list[str] = [], limit: int = 5) -> str:

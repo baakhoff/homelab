@@ -59,8 +59,9 @@ A service whose required key is not in the Secret is listed to the agent
 as "not set up yet" and its tools answer with that. So the keys can be
 added one at a time.
 
-There are 58 tools, and 83 with the geometry tools switched on. Named
-ones cover the daily things (`notes_search`,
+There are 58 tools with both optional groups off. Geometry adds 25 tools
+(83 total), and knowledge adds four (62 without geometry, 87 with both).
+Named ones cover the daily things (`notes_search`,
 `task_save`, `photos_search`, `documents_search`, `home_call`,
 `money_transactions`, `warehouse_query`, `web_search`, `web_read`,
 `pdf_merge`, `sculta_export`, ...). `api_call` reaches any other endpoint of a listed

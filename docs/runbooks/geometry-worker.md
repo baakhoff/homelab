@@ -32,11 +32,13 @@ never point at a pod that is not there.
 
    The Deployment shows `0/0`, the Service `80/TCP`, the PriorityClass
    `-50`.
-3. **lab-mcp runs 0.3.0 with the tools off:**
+3. **lab-mcp uses the pinned image with the geometry tools off:**
 
    ```bash
    kubectl -n lab-mcp get deploy lab-mcp -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
    ```
+
+   The image tag should match [`images/lab-mcp/VERSION`](../../images/lab-mcp/VERSION).
 
 4. **A node has room.** Nothing is reserved for jobs, but a render job
    (`blender_render`, `blender_multiview`, `blender_turntable`) wants up to
