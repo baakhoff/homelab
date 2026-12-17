@@ -142,6 +142,11 @@ logged; uvicorn's access log is off.
   source. There are no per-user permissions.
 - The secret filter is a heuristic.
 - Re-reads are sequential: a search costs up to 30 source requests.
+- Each source scan has hard caps: 20 000 documents, 128 MiB of kept
+  documents in memory, 1 MiB of text per document and 8 MiB per source
+  answer. A source past any of them fails its whole scan, and sync keeps
+  that source's last snapshot; nothing is indexed in part. See
+  [SOURCES.md](SOURCES.md#limits-and-memory).
 - Nothing here has been run against the real provider or sources. The
   tests against real PostgreSQL and Qdrant run only in CI.
 
@@ -161,11 +166,16 @@ uv run --no-project --python 3.13 --with-requirements requirements.txt \
   synthetic Outline, Paperless, Karakeep, Vikunja and OpenRouter services
   (`tests/world.py`), reached through the one HTTP transport `production()`
   accepts. It covers edits, archiving, deletion and 403s before the next
-  sync, failing sources and providers, the ZDR policy per model, closed
+  sync, a Vikunja task whose project is archived after sync (dropped before
+  rerank), failing sources and providers, the ZDR policy per model, closed
   gates, failed syncs and the size limits the modules share. A socket guard
   fails any test that leaves loopback.
-- Store tests run against loopback fakes everywhere, and against real
-  stores only with `KNOWLEDGE_TEST_STORES=true`; locally they skip.
+- Store and integration tests run against loopback fakes everywhere. Their
+  real-store cases skip unless `KNOWLEDGE_TEST_STORES` or
+  `KNOWLEDGE_TEST_DISPOSABLE` is set. Setting either one asks for real
+  stores, and the harness then refuses to run unless both are `true` and the
+  environment names exactly the disposable CI target below, because it drops
+  the tables and the collection. Never set them locally.
 
 CI (`.github/workflows/knowledge-image.yml`) builds the image and runs
 every test inside it. PostgreSQL 18 and Qdrant 1.16.3, the cluster's images

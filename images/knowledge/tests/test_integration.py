@@ -30,7 +30,7 @@ from loopback import running
 from world import Offline, World, zdr_listing
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "storage"))
-from storage_backends import FakeBackend, RealBackend, real_stores_enabled  # noqa: E402
+from storage_backends import FakeBackend, RealBackend, real_stores_requested  # noqa: E402
 
 TOKEN = "Integration0" * 4
 PROVIDER_KEY = "sk-or" + "-v1-" + "0123456789abcdef" * 4  # synthetic, assembled at run time
@@ -60,9 +60,9 @@ def world(offline):
 
 @pytest.fixture(params=["fake", "real"])
 def stores(request, monkeypatch):
-    if request.param == "real" and not real_stores_enabled():
-        pytest.skip("real stores run only in CI with KNOWLEDGE_TEST_STORES=true")
-    backend = FakeBackend(monkeypatch) if request.param == "fake" else RealBackend()
+    if request.param == "real" and not real_stores_requested():
+        pytest.skip("real stores run only in CI with KNOWLEDGE_TEST_STORES=true and KNOWLEDGE_TEST_DISPOSABLE=true")
+    backend = FakeBackend(monkeypatch) if request.param == "fake" else RealBackend(monkeypatch)
     backend.reset()
     yield backend
     backend.close()
@@ -76,6 +76,7 @@ def open_gates(monkeypatch, names="outline,paperless,karakeep,vikunja"):
 
 def fill(world: World) -> dict[str, str]:
     """A small synthetic household: something to find in every source, and records to leave out."""
+    world.project(3, "Household")  # its id differs from the task's on purpose
     return {
         "ferry": world.outline(1, "Harbour ferry notes", "# Ferry\n\nThe harbour ferry timetable changes in winter. "
                                "The last boat leaves at nine.\n\n## Tickets\n\nBuy tickets at the kiosk."),
@@ -251,6 +252,30 @@ def test_edits_and_revocations_apply_before_the_next_sync(lab):
         assert any(h["id"] == ids["garden"] and FRESH in h["text"] for h in fresh)
         task = hits(ask(client, "search", "renew ferry pass online", sources=["vikunja"]))
         assert [h["title"] for h in task] == ["Renew the ferry pass online"]
+
+
+def test_a_task_in_a_project_archived_after_sync_reaches_neither_rerank_nor_answer(lab):
+    """Vikunja still serves the unchanged task by id; only the live project read shows the archive."""
+    world, deps, ids = lab
+    assert run_sync(deps) == 0
+    task = dict(world.records["vikunja"][ids["task"]])
+    project = task["project_id"]
+    assert project != task["id"] and world.projects[project]["is_archived"] is False
+    world.projects[project]["is_archived"] = True
+
+    with serving(deps) as client:
+        world.forget()
+        for route in ("search", "retrieve"):
+            assert hits(ask(client, route, "renew ferry season pass", sources=["vikunja"], limit=10)) == []
+        assert world.seen("openrouter", "/api/v1/rerank") == []
+        assert world.seen("vikunja", f"/api/v1/projects/{project}")
+        assert world.seen("vikunja", f"/api/v1/projects/{task['id']}") == []
+        assert world.records["vikunja"][ids["task"]] == task
+        assert status(client)["vikunja"]["documents"] == 1  # the index changes only when sync runs
+
+    assert run_sync(deps) == 0  # the task list leaves out archived projects
+    with serving(deps) as client:
+        assert status(client)["vikunja"]["documents"] == 0
 
 
 # -- failures -------------------------------------------------------------------------

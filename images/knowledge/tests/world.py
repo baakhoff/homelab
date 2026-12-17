@@ -95,6 +95,7 @@ class World:
         self.lock = threading.Lock()
         self.calls: list[dict] = []
         self.records: dict[str, dict[str, dict]] = {name: {} for name in SERVICES}
+        self.projects: dict[int, dict] = {}  # Vikunja projects by their own id, not the tasks'
         self.missing: dict[tuple[str, str], int] = {}  # (source, id) -> 403 or 404 on a single read
         self.failing: set[str] = set()  # "outline.get", "paperless.list", "openrouter.embed", ...
         self.zdr = zdr_listing()
@@ -159,6 +160,10 @@ class World:
         service, path = call["service"], call["path"]
         if service == "openrouter":
             return self._openrouter(call)
+        project = re.fullmatch(r"/api/v1/projects/([0-9]+)", path) if service == "vikunja" else None
+        if project:  # read live by get, never listed
+            found = self.projects.get(int(project.group(1)))
+            return (200, found, {}) if found else (404, {"code": 3001, "message": "The project does not exist."}, {})
         name, single = self._route(service, path)
         if name is None:
             return 404, {"error": "no route"}, {}
@@ -189,6 +194,9 @@ class World:
         items = list(self.records[service].values())
         if service == "outline":  # Outline lists published, live documents only
             items = [i for i in items if i["publishedAt"] and not i["archivedAt"] and not i["deletedAt"]]
+        if service == "vikunja":  # Vikunja lists tasks of readable, unarchived projects only
+            live = {n for n, p in self.projects.items() if not p["is_archived"]}
+            items = [i for i in items if i["project_id"] in live]
         return items
 
     def _page(self, service: str, call: dict) -> tuple[int, object, dict]:
@@ -207,8 +215,8 @@ class World:
             more = start + size < len(items)
             return 200, {"bookmarks": items[start:start + size], "nextCursor": f"c{start + size}" if more else None}, {}
         page, size = int(query["page"]), int(query["per_page"])
-        pages = -(-len(items) // size)
-        return 200, items[(page - 1) * size:page * size], {"x-pagination-total-pages": str(pages)}
+        pages, part = -(-len(items) // size), items[(page - 1) * size:page * size]
+        return 200, part, {"x-pagination-total-pages": str(pages), "x-pagination-result-count": str(len(part))}
 
     def _openrouter(self, call: dict) -> tuple[int, object, dict]:
         path, body = call["path"], call["json"]
@@ -249,10 +257,17 @@ class World:
                                         "modifiedAt": modified, "content": {"type": "text", "text": text}}
         return id
 
-    def vikunja(self, n: int, title: str, html: str, updated: str = "2026-12-01T10:00:00+01:00") -> str:
+    def vikunja(self, n: int, title: str, html: str, updated: str = "2026-12-01T10:00:00+01:00", project: int = 3) -> str:
         self.records["vikunja"][str(n)] = {"id": n, "title": title, "description": html, "done": False,
-                                           "updated": updated, "project_id": 1}
+                                           "updated": updated, "project_id": project, "identifier": f"#{n}"}
         return str(n)
+
+    def project(self, n: int, title: str) -> int:
+        """An active Vikunja project at the top level; tests archive it by flipping is_archived."""
+        self.projects[n] = {"id": n, "title": title, "description": "", "identifier": "", "hex_color": "",
+                            "parent_project_id": 0, "is_archived": False, "is_favorite": False, "position": 65536,
+                            "created": "2026-11-01T09:00:00+01:00", "updated": "2026-11-01T09:00:00+01:00"}
+        return n
 
 
 class Offline:
