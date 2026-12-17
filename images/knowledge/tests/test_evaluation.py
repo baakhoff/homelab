@@ -132,6 +132,24 @@ def test_lexical_baseline_prefers_exact_id_and_handles_unicode(tmp_path):
         assert "Запасная" not in result.stdout and "Find" not in result.stdout
 
 
+@pytest.mark.parametrize("mode", ["words", "trigrams"])
+def test_lexical_exact_id_with_sentence_period_preserves_raw_ids(tmp_path, mode):
+    corpus = jsonl(tmp_path / "corpus", [
+        {**ref("decoy"), "title": "See ZX-407", "text": ""},
+        {**ref("ZX-407"), "title": "Fixture", "text": "Unrelated words in this record."},
+        {**ref("ZX-408."), "title": "Fixture", "text": "Unrelated words in this record."},
+        {**ref("ZX-408"), "title": "See ZX-408", "text": ""},
+    ])
+    questions = jsonl(tmp_path / "questions", [
+        {"qid": "period", "query": "See ZX-407."},
+        {"qid": "raw", "query": "See ZX-408."},
+    ])
+    result = cli("baseline.py", corpus, questions, "--mode", mode)
+    assert result.returncode == 0, result.stderr
+    first = {row["qid"]: row["hits"][0] for row in map(json.loads, result.stdout.splitlines())}
+    assert first == {"period": ref("ZX-407"), "raw": ref("ZX-408.")}
+
+
 def test_lexical_baseline_modes_have_different_rankings(tmp_path):
     corpus = jsonl(tmp_path / "corpus", [
         {**ref("only"), "title": "Печати", "text": ""},

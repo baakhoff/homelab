@@ -1,10 +1,11 @@
 from contextlib import contextmanager
 import getpass
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib
 import json
-import runpy
+import select
 import sys
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 
@@ -25,7 +26,11 @@ def server(responses, requests):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             requests.append((self.path, self.headers["Authorization"], json.loads(body)))
-            status, payload, *length = responses.pop(0)
+            response = responses.pop(0)
+            if callable(response):
+                response(self.connection)
+                return
+            status, payload, *length = response
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             if status == 302:
@@ -44,15 +49,20 @@ def server(responses, requests):
             worker.join(timeout=5)
 
 
+def collector_module(monkeypatch):
+    monkeypatch.syspath_prepend(str(EVAL))
+    return importlib.import_module("collect")
+
+
 def collected(monkeypatch, capsys, path, port, endpoint="search", sources=("outline",), limit=5):
     script = str(EVAL / "collect.py")
-    monkeypatch.syspath_prepend(str(EVAL))
+    module = collector_module(monkeypatch)
     monkeypatch.setattr(getpass, "getpass", lambda *_: "t" * 32)
     monkeypatch.setattr(sys, "argv", [script, str(path), "--allow-live", "--port", str(port),
                                       "--endpoint", endpoint, "--limit", str(limit),
                                       "--sources", *sources])
     try:
-        runpy.run_path(script, run_name="__main__")
+        module.main()
         status = 0
     except SystemExit as exc:
         status = exc.code
@@ -113,4 +123,43 @@ def test_failed_capture_does_not_emit_partial_run(tmp_path, monkeypatch, capsys,
         status, stdout, stderr = collected(monkeypatch, capsys, questions, port)
     assert status == 2 and not stdout
     assert "Collection refused" in stderr and "NONOUTPUT_" not in stderr
+    assert [entry[0] for entry in requests] == ["/v1/search", "/v1/search"]
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+def test_total_question_deadline_closes_slow_connection(tmp_path, monkeypatch, capsys, phase):
+    module = collector_module(monkeypatch)
+    monkeypatch.setattr(module, "QUESTION_TIMEOUT", 0.15, raising=False)
+    monkeypatch.setattr(module, "SOCKET_TIMEOUT", 2)
+    questions = jsonl(tmp_path / "questions", [{"qid": qid, "query": "NONOUTPUT_QUERY"}
+                                              for qid in ("q1", "q2")])
+    disconnected = Event()
+    requests = []
+
+    def drip(connection):
+        body = b'{"hits":[]}'
+        headers = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+        if phase == "headers":
+            prefix, drip_bytes, suffix = headers, b" " * 30, b"11\r\n\r\n" + body
+        else:
+            prefix, drip_bytes, suffix = headers + b"41\r\n\r\n" + body, b" " * 30, b""
+        try:
+            connection.sendall(prefix)
+            for byte in drip_bytes:
+                # Each byte arrives well within the idle timeout; the full reply cannot
+                # arrive until after the total deadline. EOF proves the client released it.
+                if select.select([connection], [], [], 0.02)[0]:
+                    assert connection.recv(1) == b""
+                    disconnected.set()
+                    return
+                connection.sendall(bytes([byte]))
+            connection.sendall(suffix)
+        except (BrokenPipeError, ConnectionResetError):
+            disconnected.set()
+
+    with server([response(hit("abc")), drip], requests) as port:
+        status, stdout, stderr = collected(monkeypatch, capsys, questions, port)
+        assert status == 2 and not stdout
+        assert "Collection refused" in stderr and "NONOUTPUT_" not in stderr
+        assert disconnected.wait(1)
     assert [entry[0] for entry in requests] == ["/v1/search", "/v1/search"]

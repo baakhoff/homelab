@@ -36,13 +36,15 @@ def terms(text, mode):
 def lexical_rank(index, text, mode, limit):
     query = terms(text, mode)
     exact_terms = set(ID_TERMS.findall(normalized(text)))
+    stripped_terms = {token.rstrip(".") for token in exact_terms}
     matches = []
     for (source, id_), features in index.items():
         overlap = len(query & features)
-        exact = id_.casefold() in exact_terms
-        if exact or overlap:
+        key = id_.casefold()
+        priority = 0 if key in exact_terms else 1 if key in stripped_terms else 2
+        if priority < 2 or overlap:
             score = overlap / math.sqrt(len(query) * len(features)) if overlap else 0.0
-            matches.append((not exact, -score, source, id_))
+            matches.append((priority, -score, source, id_))
     return [{"source": source, "id": id_} for _, _, source, id_ in sorted(matches)[:limit]]
 
 

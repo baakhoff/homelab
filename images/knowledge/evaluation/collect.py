@@ -6,6 +6,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 import math
 import re
+import socket
 import time
 import warnings
 
@@ -14,12 +15,56 @@ from evaluate import SOURCES, Invalid, decode, fields, question, read_jsonl, ref
 BODY_LIMIT = 256 * 1024
 MAX_QUESTIONS = 200
 SOCKET_TIMEOUT = 30
+QUESTION_TIMEOUT = 60
+
+
+def time_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "question deadline exceeded")
+    return remaining
+
+
+class QuestionSocket(socket.socket):
+    """Cap each real I/O operation, including reads hidden by HTTP buffering."""
+
+    def __init__(self, deadline):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.deadline = deadline
+
+    def arm_timeout(self):
+        self.settimeout(min(SOCKET_TIMEOUT, time_remaining(self.deadline)))
+
+    def connect(self, address):
+        self.arm_timeout()
+        return super().connect(address)
+
+    def sendall(self, data, flags=0):
+        self.arm_timeout()
+        return super().sendall(data, flags)
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        # socket.makefile() uses recv_into for each underlying read, even while
+        # http.client is waiting on a complete header line, chunk or body.
+        self.arm_timeout()
+        return super().recv_into(buffer, nbytes, flags)
+
+
+class LoopbackConnection(HTTPConnection):
+    def __init__(self, port, deadline):
+        super().__init__("127.0.0.1", port)
+        self.deadline = deadline
+
+    def connect(self):
+        self.sock = QuestionSocket(self.deadline)
+        self.sock.connect((self.host, self.port))
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
 def collect(port, token, endpoint, sources, limit, query):
+    started = time.monotonic()
+    deadline = started + QUESTION_TIMEOUT
     body = json.dumps({"query": query, "sources": sources, "limit": limit}).encode("utf-8")
-    client = HTTPConnection("127.0.0.1", port, timeout=SOCKET_TIMEOUT)
-    started = time.perf_counter_ns()
+    client = LoopbackConnection(port, deadline)
     try:
         client.request("POST", f"/v1/{endpoint}", body=body, headers={
             "Authorization": f"Bearer {token}", "Content-Type": "application/json",
@@ -40,7 +85,7 @@ def collect(port, token, endpoint, sources, limit, query):
             require(length is None or len(raw) == length, "incomplete response")
     finally:
         client.close()
-    ms = (time.perf_counter_ns() - started) / 1_000_000
+    ms = (time.monotonic() - started) * 1000
     data = decode(raw.decode("utf-8"))
     fields(data, "hits")
     hits = data["hits"]
@@ -59,6 +104,7 @@ def collect(port, token, endpoint, sources, limit, query):
                 "invalid ranked score")
         previous = score
         unique.setdefault(identity, ref)
+    time_remaining(deadline)
     return ms, list(unique.values())
 
 

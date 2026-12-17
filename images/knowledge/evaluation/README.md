@@ -4,7 +4,7 @@ Compare two ranked document runs against the same hand-labelled questions. The e
 
 ## Inputs and output
 
-Files contain one JSON object per line, encoded as UTF-8. The field names below are exact; extra fields, duplicate JSON keys and duplicate records are rejected.
+Files contain one JSON object per line, encoded as UTF-8. Blank lines are not allowed, even at the end; a newline terminating the last record is fine. The field names below are exact; extra fields, duplicate JSON keys and duplicate records are rejected.
 
 | File | One line |
 | --- | --- |
@@ -31,7 +31,7 @@ python3.13 -B baseline.py synthetic/corpus.jsonl synthetic/questions.jsonl --mod
 python3.13 -B evaluate.py synthetic/labels.jsonl "$TMPDIR/kb-words.jsonl" "$TMPDIR/kb-trigrams.jsonl" --k 5
 ```
 
-Both baselines prefer exact identifier tokens, then rank by cosine overlap of binary feature sets over ID, title and body. They use Unicode normalization and case folding; the modes use either whole words or word-internal character trigrams (including word boundaries). Zero-overlap documents without an exact ID match are omitted; remaining ties break by `(source, id)`. Neither mode translates or uses an embedding model. Baseline timings cover scoring and ranking against the prepared in-memory index, not file reads or indexing. They are not comparable to service round-trip timings.
+Use these baselines only for synthetic smoke checks, not real corpora: short or numeric IDs can match ordinary query tokens and take precedence over relevance. Both modes prefer literal identifier tokens, then matches after stripping trailing periods, then lexical matches. Each group ranks by cosine overlap of binary feature sets over ID, title and body. They use Unicode normalization and case folding; the modes use either whole words or word-internal character trigrams (including word boundaries). Zero-overlap documents without an identifier match are omitted; remaining ties break by `(source, id)`. Neither mode translates or uses an embedding model. Baseline timings cover scoring and ranking against the prepared in-memory index, not file reads or indexing. They are not comparable to service round-trip timings.
 
 From the repo root the local test command is:
 
@@ -51,6 +51,6 @@ python3.13 -B collect.py questions.jsonl --allow-live --port 18080 --endpoint re
 python3.13 -B evaluate.py labels.jsonl search.jsonl retrieve.jsonl --k 5
 ```
 
-The collector does not open a tunnel or provision a token. It sends one sequential POST per question (at most 200 per invocation), only to the selected endpoint on IPv4 loopback, without redirect following, retries or proxy discovery. `--allow-live` and a nonempty approved source selection are required. Collection uses a 30-second socket timeout and a 256 KiB response cap. Any failure aborts the run without printing partial rows, but inference already requested may have incurred cost. The collector records measured round-trip time to consume the response body. It discards scores, titles, excerpts, links and timestamps after validating the response shape. If multiple passages are from the same document, only the first occurrence counts and remaining document ranks compact; it does not fetch beyond the service's hit limit to fill those slots.
+The collector does not open a tunnel or provision a token. It sends one sequential POST per question (at most 200 per invocation), only to the selected endpoint on IPv4 loopback, without redirect following, retries or proxy discovery. `--allow-live` and a nonempty approved source selection are required. Collection caps each socket operation at 30 seconds or the time remaining in a 60-second per-question deadline, whichever is shorter. This covers connecting, sending and receiving, even if the response arrives in small pieces. Responses are capped at 256 KiB and checked before accepting a result within the deadline. Any failure closes the connection and aborts the run without printing partial rows; closing the connection does not guarantee cancellation of server-side work or charges. The collector records measured round-trip time to consume the response body. It discards scores, titles, excerpts, links and timestamps after validating the response shape. If multiple passages are from the same document, only the first occurrence counts and remaining document ranks compact; it does not fetch beyond the service's hit limit to fill those slots.
 
 The runner validates the wire contract against synthetic loopback responses in tests. It does not validate production readiness, relevance, provider retention or live latency. To compare service latency, keep the snapshot and conditions stable and repeat with endpoint order reversed to check for cache or load effects.
