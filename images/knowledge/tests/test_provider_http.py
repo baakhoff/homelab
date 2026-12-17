@@ -209,6 +209,24 @@ def test_slow_drip_hits_the_deadline(server, monkeypatch):
     assert time.monotonic() - start < 2
 
 
+def test_late_headers_wait_only_for_the_time_left(server, monkeypatch):
+    monkeypatch.setattr(prov, "_DEADLINE", 0.4)
+
+    def late(h, _body):
+        time.sleep(1.5)
+        try:
+            h.reply(200, embeddings(1))
+        except OSError:
+            pass  # the client gave up at its deadline, as it should
+
+    server.routes[("POST", "/api/v1/embeddings")] = late
+    start = time.monotonic()
+    with pytest.raises(prov.ProviderError, match="too slow") as info:
+        provider(server).embed([CANARY])
+    assert time.monotonic() - start < 1.0
+    bare(info.value)
+
+
 def test_silent_server_hits_the_read_timeout(server, monkeypatch):
     monkeypatch.setattr(prov, "_TIMEOUT", httpx.Timeout(0.3))
     def silent(h, _body):

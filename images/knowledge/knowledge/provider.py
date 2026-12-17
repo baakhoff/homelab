@@ -24,8 +24,8 @@ EMBED_DIM = 3072
 RERANK_MODEL = "cohere/rerank-5-pro"
 
 _KEY_RE = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
-_TIMEOUT = httpx.Timeout(15.0, connect=5.0, pool=5.0)
-_DEADLINE = 20.0  # seconds for one whole exchange, however slowly its bytes arrive
+_TIMEOUT = httpx.Timeout(15.0, connect=5.0, pool=5.0)  # per blocking step, not per call
+_DEADLINE = 20.0  # seconds for one call (ZDR check plus request), checked between steps
 _MAX_ANSWER = 8 << 20  # the public ZDR list is about 1.2 MB, 16 vectors about 1 MB
 _ZDR_TTL = 60.0
 _MAX_CHARS, _MAX_BYTES = 2048, 8000
@@ -92,15 +92,16 @@ class Provider:
             raise ProviderError("provider disabled: KNOWLEDGE_ZDR_VERIFIED is not exactly 'true'")
         policy = {"only": [route.slug], "allow_fallbacks": False, "zdr": True, "data_collection": "deny"}
         body = json.dumps({"model": route.model, **payload, "provider": policy}, ensure_ascii=False, allow_nan=False)
+        deadline = _monotonic() + _DEADLINE
         with httpx.Client(transport=self._transport, timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
-            self._check_zdr(client, route)
-            return _exchange(client, "POST", route.path, body.encode(), self._key)
+            self._check_zdr(client, route, deadline)
+            return _exchange(client, "POST", route.path, deadline, body.encode(), self._key)
 
-    def _check_zdr(self, client: httpx.Client, route: _Route) -> None:
+    def _check_zdr(self, client: httpx.Client, route: _Route, deadline: float) -> None:
         now = _monotonic()
         verified = self._verified.pop(route, None)
         if verified is None or not 0 <= now - verified < _ZDR_TTL:
-            status, listing = _exchange(client, "GET", ZDR_PATH)
+            status, listing = _exchange(client, "GET", ZDR_PATH, deadline)
             if status != 200:
                 raise ProviderError(f"ZDR list answered HTTP {status}")
             _require_zdr(listing, route)
@@ -114,6 +115,8 @@ def _guarded(work):
         return work()
     except ProviderError as exc:
         error = ProviderError(str(exc))
+    except httpx.TimeoutException:
+        error = ProviderError("OpenRouter answer too slow")
     except Exception:
         error = ProviderError("provider exchange failed")
     raise error  # outside the handlers: no __context__ keeps requests, keys or bodies
@@ -137,14 +140,30 @@ def _check_texts(texts, most: int) -> None:
         _check_text(text)
 
 
-def _exchange(client: httpx.Client, method: str, path: str, body: bytes | None = None, key: str | None = None):
-    """Sends one request; returns (status, parsed JSON or None) from a bounded identity body."""
+def _left(deadline: float, path: str) -> float:
+    left = deadline - _monotonic()
+    if left <= 0:
+        raise ProviderError(f"OpenRouter answer too slow on {path}")
+    return left
+
+
+def _exchange(
+    client: httpx.Client, method: str, path: str, deadline: float, body: bytes | None = None, key: str | None = None
+):
+    """Sends one request; returns (status, parsed JSON or None) from a bounded identity body.
+
+    The call's deadline is checked before sending, when the headers arrive, after every chunk
+    and at the end. A blocking step in between cannot be cancelled; its timeout is cut to the
+    time left when the request starts, so it can still overrun the deadline by that much.
+    """
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     if key is not None:
         headers |= {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
-    deadline = _monotonic() + _DEADLINE
+    left = _left(deadline, path)
+    steps = {name: min(getattr(_TIMEOUT, name), left) for name in ("connect", "read", "write", "pool")}
     raw = bytearray()
-    with client.stream(method, ORIGIN + path, content=body, headers=headers) as response:
+    with client.stream(method, ORIGIN + path, content=body, headers=headers, timeout=httpx.Timeout(**steps)) as response:
+        _left(deadline, path)
         if response.status_code != 200:
             return response.status_code, None
         if response.headers.get("content-encoding", "identity").lower() != "identity":
@@ -155,8 +174,8 @@ def _exchange(client: httpx.Client, method: str, path: str, body: bytes | None =
             raw += chunk
             if len(raw) > _MAX_ANSWER:
                 raise ProviderError(f"OpenRouter answer too large on {path}")
-            if _monotonic() > deadline:
-                raise ProviderError(f"OpenRouter answer too slow on {path}")
+            _left(deadline, path)
+    _left(deadline, path)
     parsed = _parse(bytes(raw))
     if parsed is _INVALID:
         raise ProviderError(f"OpenRouter sent invalid JSON on {path}")
@@ -240,7 +259,8 @@ def _read_embeddings(answer, route: _Route, count: int) -> list[list[float]]:
     vectors: list[list[float]] = [[] for _ in range(count)]
     seen: set[int] = set()
     for item in data:
-        index = _index(item, count, seen)
+        # The schema makes index optional: only a lone item for a lone input may leave it out.
+        index = 0 if count == 1 and "index" not in item else _index(item, count, seen)
         vector = item.get("embedding")
         if item.get("object") != "embedding" or type(vector) is not list or len(vector) != EMBED_DIM:
             raise ProviderError("embedding has the wrong shape")
@@ -276,7 +296,7 @@ SMOKE_TEXTS = (
     "Synthetic smoke text: a lighthouse guides ships along a rocky coast at night.",
 )
 SMOKE_QUERY = "Synthetic smoke query: which passage is about guiding ships?"
-# Allowlist probes: real ZDR endpoints of models the dedicated guardrail must not allow. They
+# Denial probes: real ZDR endpoints of models the dedicated guardrail must not allow. They
 # keep the full ZDR policy, so a misconfigured guardrail still sends only synthetic text to ZDR.
 _PROBES = (
     (
@@ -288,6 +308,15 @@ _PROBES = (
         {"query": SMOKE_QUERY, "documents": [SMOKE_TEXTS[0]], "top_n": 1},
     ),
 )
+# OpenRouter answers 403 for allowlists, budgets, data regions and content checks alike, with
+# no documented field telling them apart, so a probe's 403 is only an observation. These
+# checks stay with the operator, each on its own.
+OPERATOR_CHECKS = (
+    f"check 1 of 3: the guardrail's model allowlist is exactly {EMBED_MODEL} and {RERANK_MODEL}",
+    "check 2 of 3: that guardrail is assigned directly to this dedicated key",
+    "check 3 of 3: nothing but that allowlist explains each probe's 403 (budget left, region, content checks)",
+)
+STOP = "If any check fails or a 403 is unexplained, stop: leave KNOWLEDGE_ZDR_VERIFIED unset."
 
 
 def _smoke(provider: Provider) -> None:
@@ -300,12 +329,15 @@ def _smoke(provider: Provider) -> None:
     for route, payload in _PROBES:
         status = _guarded(lambda r=route, p=payload: provider._post(r, p)[0])
         if status != 403:
-            raise ProviderError(f"guardrail probe {route.model} answered HTTP {status}, expected 403")
-        print(f"ok   denied: {route.model} refused with HTTP 403 (model allowlist enforced)")
+            raise ProviderError(f"denial probe {route.model} answered HTTP {status}, expected 403")
+        print(f"seen probe {route.model} via {route.slug}: HTTP 403 observed, cause not checked")
 
 
 def main(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None = None) -> int:
-    """Opt-in preflight on fixed synthetic text; it takes no input and prints no content."""
+    """Opt-in preflight on fixed synthetic text; it takes no input and prints no content.
+
+    Exit 0 means only that the four answers looked as expected; it attests no account setting.
+    """
     if (sys.argv[1:] if argv is None else argv) != ["--smoke"]:
         print("usage: python -m knowledge.provider --smoke", file=sys.stderr)
         return 2
@@ -313,8 +345,11 @@ def main(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None
         _smoke(Provider(transport=transport))
     except ProviderError as exc:
         print(f"smoke FAILED: {exc}")
+        print(STOP)
         return 1
-    print("smoke passed: the account and guardrail checks in PROVIDER.md are still the operator's")
+    print("smoke saw the expected four answers; exit 0 covers only those answers.")
+    print("Not checked by this smoke; confirm each by hand before enabling:")
+    print(*OPERATOR_CHECKS, STOP, sep="\n")
     return 0
 
 

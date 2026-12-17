@@ -305,6 +305,89 @@ def test_client_refuses_redirects_and_environment_proxies(env):
     assert max(timeout.connect, timeout.read, timeout.write, timeout.pool) <= 30
 
 
+# --- one time budget per call, checked between blocking steps ------------------
+
+
+def slow(clock, seconds, answer):
+    def handler(request):
+        clock.now += seconds
+        return answer(request) if callable(answer) else httpx.Response(200, json=answer)
+
+    return handler
+
+
+class Body(httpx.SyncByteStream):
+    """An answer body that records whether it was read and can spend time after its bytes."""
+
+    def __init__(self, raw, clock=None, after=0.0):
+        self.raw, self.clock, self.after, self.read = raw, clock, after, False
+
+    def __iter__(self):
+        self.read = True
+        yield self.raw
+        if self.clock:
+            self.clock.now += self.after
+
+
+@pytest.fixture
+def clock(env):
+    c = Clock()
+    env.setattr(prov, "_monotonic", c)
+    return c
+
+
+def test_one_time_budget_covers_the_zdr_check_and_the_call(env, clock):
+    fake = Fake(zdr=slow(clock, 15, listing()), embed=slow(clock, 6, embed_body(1)))
+    with pytest.raises(prov.ProviderError, match="too slow"):
+        make(env, fake).embed(["a"])
+
+
+def test_each_request_gets_only_the_time_left(env, clock):
+    fake = Fake(zdr=slow(clock, 12, listing()), embed=embed_body(1))
+    make(env, fake).embed(["a"])
+    first, second = (r.extensions["timeout"] for r in fake.requests)
+    assert first == {"connect": 5.0, "read": 15.0, "write": 15.0, "pool": 5.0}
+    assert second == {"connect": 5.0, "read": 8.0, "write": 8.0, "pool": 5.0}
+
+
+def test_late_headers_fail_before_the_body_is_read(env, clock):
+    body = Body(json.dumps(embed_body(1)).encode())
+    fake = Fake(embed=slow(clock, 21, lambda request: httpx.Response(200, stream=body)))
+    with pytest.raises(prov.ProviderError, match="too slow"):
+        make(env, fake).embed(["a"])
+    assert body.read is False
+
+
+def test_answer_that_ends_late_fails(env, clock):
+    body = Body(json.dumps(embed_body(1)).encode(), clock, 21)
+    with pytest.raises(prov.ProviderError, match="too slow"):
+        make(env, Fake(embed=lambda request: httpx.Response(200, stream=body))).embed(["a"])
+    assert body.read is True
+
+
+def test_no_request_starts_once_the_time_is_spent(env, clock):
+    check = prov._require_zdr
+
+    def slow_check(listing, route):
+        clock.now += 21
+        check(listing, route)
+
+    env.setattr(prov, "_require_zdr", slow_check)
+    fake = Fake(embed=embed_body(1))
+    with pytest.raises(prov.ProviderError, match="too slow"):
+        make(env, fake).embed(["a"])
+    assert fake.posts() == []
+
+
+def test_a_timeout_reads_as_too_slow_and_stays_bare(env):
+    def stall(request):
+        raise httpx.ReadTimeout(f"read timed out {KEY}", request=request)
+
+    with pytest.raises(prov.ProviderError, match="too slow") as info:
+        make(env, Fake(embed=stall)).embed(["a"])
+    assert KEY not in str(info.value) and info.value.__context__ is None
+
+
 BAD_EMBED_INPUTS = {
     "empty list": [],
     "seventeen": ["a"] * 17,
@@ -370,6 +453,38 @@ BAD_EMBED_ANSWERS = {
 def test_embed_rejects_malformed_answers(env, case):
     with pytest.raises(prov.ProviderError):
         make(env, Fake(embed=BAD_EMBED_ANSWERS[case])).embed(["a", "b"])
+
+
+def without_index(body):
+    for item in body["data"]:
+        del item["index"]
+    return body
+
+
+def test_singleton_embedding_may_omit_its_index(env):
+    # OpenRouter's schema lists index but does not require it; one input, one item is unambiguous.
+    assert make(env, Fake(embed=without_index(embed_body(1)))).embed(["a"]) == [vector(0)]
+
+
+SINGLETON_INDEX_FAILURES = {
+    "null index": embed_body(1, data=[{"object": "embedding", "index": None, "embedding": vector(0)}]),
+    "string index": embed_body(1, data=[{"object": "embedding", "index": "0", "embedding": vector(0)}]),
+    "bool index": embed_body(1, data=[{"object": "embedding", "index": False, "embedding": vector(0)}]),
+    "out of range": embed_body(1, data=[{"object": "embedding", "index": 1, "embedding": vector(0)}]),
+    "two items, no index": without_index(embed_body(2)),
+    "two items, one index": {**embed_body(2), "data": [embed_body(1)["data"][0], without_index(embed_body(1))["data"][0]]},
+}
+
+
+@pytest.mark.parametrize("case", sorted(SINGLETON_INDEX_FAILURES))
+def test_singleton_input_still_rejects_bad_or_extra_indices(env, case):
+    with pytest.raises(prov.ProviderError):
+        make(env, Fake(embed=SINGLETON_INDEX_FAILURES[case])).embed(["a"])
+
+
+def test_batches_still_need_every_index(env):
+    with pytest.raises(prov.ProviderError):
+        make(env, Fake(embed=without_index(embed_body(2)))).embed(["a", "b"])
 
 
 @pytest.mark.parametrize("literal", [b"NaN", b"Infinity", b"-Infinity", b"1e999"])
@@ -549,6 +664,13 @@ def test_rerank_rejects_malformed_answers(env, case):
         make(env, Fake(rerank=BAD_RERANK_ANSWERS[case])).rerank("q", PASSAGES, 2)
 
 
+def test_rerank_index_stays_required_even_for_one_passage(env):
+    # Unlike embeddings, OpenRouter's rerank result schema requires index.
+    answer = {**rerank_answer([(0, 0.9)]), "results": [{"relevance_score": 0.9, "document": {"text": "p0"}}]}
+    with pytest.raises(prov.ProviderError):
+        make(env, Fake(rerank=answer)).rerank("q", ["p0"], 1)
+
+
 # --- failures stay content-free ---------------------------------------------
 
 CANARY = "canary-7f3a-private-passage"
@@ -613,17 +735,23 @@ SMOKE_LISTING = listing(
 )
 
 
+def denial(status):
+    # OpenRouter shares 403 between allowlists, budgets, data regions and content checks, with
+    # no documented discriminator: this one reads like a budget block and must never be shown.
+    return httpx.Response(status, json={"error": {"code": status, "message": CANARY + " budget limit reached"}})
+
+
 def smoke_fake(probe_status=403, top=1):
     def embed(request):
         body = json.loads(request.content)
         if body["model"] != prov.EMBED_MODEL:
-            return httpx.Response(probe_status, json={"error": {"code": probe_status, "message": "blocked"}})
+            return denial(probe_status)
         return httpx.Response(200, json=embed_body(len(body["input"])))
 
     def rerank(request):
         body = json.loads(request.content)
         if body["model"] != prov.RERANK_MODEL:
-            return httpx.Response(probe_status, json={"error": {"code": probe_status, "message": "blocked"}})
+            return denial(probe_status)
         answer = rerank_body([(top, 0.8)])
         answer["results"][0]["document"] = {"text": body["documents"][top]}
         return httpx.Response(200, json=answer)
@@ -652,13 +780,43 @@ def test_smoke_sends_only_synthetic_text_and_expects_both_denials(env, capsys):
             "data_collection": "deny",
         }
     out = capsys.readouterr()
-    assert "smoke passed" in out.out and KEY not in out.out + out.err
+    assert KEY not in out.out + out.err and CANARY not in out.out + out.err
+
+
+def test_smoke_reports_only_what_it_observed(env, capsys):
+    # A 403 that is really a budget block must not read as proof of the model allowlist.
+    assert prov.main(["--smoke"], transport=smoke_fake().transport()) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(line.endswith(": HTTP 403 observed, cause not checked") for line in lines) == 2
+    for claim in ("enforced", "passed", "proof", "allowlist works"):
+        assert not any(claim in line for line in lines)
+    checks = [line for line in lines if line.startswith("check ")]
+    assert checks == list(prov.OPERATOR_CHECKS)
+    assert [topic in check for topic, check in zip(("allowlist", "assigned", "403"), checks)] == [True] * 3
+    assert lines[-1] == prov.STOP
 
 
 @pytest.mark.parametrize("probe_status", [200, 400, 404, 429, 500])
 def test_smoke_fails_unless_the_guardrail_answers_403(env, probe_status, capsys):
     assert prov.main(["--smoke"], transport=smoke_fake(probe_status).transport()) == 1
-    assert "smoke FAILED" in capsys.readouterr().out
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-2].startswith("smoke FAILED") and lines[-1] == prov.STOP
+    assert not any(line.startswith("check ") for line in lines)
+
+
+def test_smoke_does_not_count_a_late_403(env, clock, capsys):
+    fake = smoke_fake()
+    inner = fake.answers["/api/v1/embeddings"]
+
+    def late(request):
+        if json.loads(request.content)["model"] != prov.EMBED_MODEL:
+            clock.now += 21
+        return inner(request)
+
+    fake.answers["/api/v1/embeddings"] = late
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    out = capsys.readouterr().out
+    assert "too slow" in out and "observed" not in out
 
 
 def test_smoke_fails_when_the_ranking_is_wrong(env, capsys):
@@ -698,6 +856,8 @@ def test_operator_doc_requires_zdr_only_and_matches_the_code():
         "`allow_provisional_providers`: `false`",
         "`KNOWLEDGE_ZDR_VERIFIED=true`",
         "python -m knowledge.provider --smoke",
+        *prov.OPERATOR_CHECKS,
+        prov.STOP,
     ]
     for route in (prov._EMBED, prov._RERANK, *(route for route, _ in prov._PROBES)):
         required += [f"`{route.model}`", f"`{route.slug}`"]
