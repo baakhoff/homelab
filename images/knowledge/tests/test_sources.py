@@ -405,6 +405,41 @@ def test_outline_get_treats_unpublished_archived_deleted_or_forbidden_as_missing
 
 
 @pytest.mark.parametrize(
+    "hidden",
+    [
+        pytest.param({"archivedAt": "2026-12-02T10:00:00Z"}, id="archived"),
+        pytest.param({"deletedAt": "2026-12-02T10:00:00Z"}, id="deleted"),
+        pytest.param({"publishedAt": None}, id="unpublished"),
+        pytest.param({"template": True}, id="template"),
+        pytest.param({"isCollectionDeleted": True}, id="collection-deleted"),
+    ],
+)
+@pytest.mark.parametrize(
+    "response_id, message",
+    [
+        pytest.param(outline_doc(8)["id"], "answered another document", id="wrong-id"),
+        pytest.param(MISSING, "answered an invalid or oversized record", id="missing-id"),
+        pytest.param("not-a-uuid", "answered an invalid or oversized record", id="malformed-id"),
+        pytest.param(7, "answered an invalid or oversized record", id="non-string-id"),
+        pytest.param(outline_doc(7)["id"], None, id="matching-id"),
+    ],
+)
+def test_outline_hidden_detail_requires_matching_identity(lab, hidden, response_id, message):
+    doc = outline_with("id", response_id, i=7) | hidden
+    for content_field in ("title", "text", "updatedAt"):
+        del doc[content_field]
+    lab.route("POST", "/api/documents.info", lambda call: reply({"data": doc}))
+    adapter = lab.adapter("outline")
+    requested_id = outline_doc(7)["id"]
+    if message is None:
+        assert adapter.get(requested_id) is None
+    else:
+        with pytest.raises(S.SourceError) as error:
+            adapter.get(requested_id)
+        assert_fixed_refusal(error, "outline", message)
+
+
+@pytest.mark.parametrize(
     "answer",
     [
         reply({"ok": False}, 401),

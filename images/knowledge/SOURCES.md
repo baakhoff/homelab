@@ -82,7 +82,10 @@ scopes, all read-only:
   archived, not deleted, not a template and `isCollectionDeleted` is false. Deleting a
   collection marks its unarchived documents deleted and archiving one archives them, so
   `isCollectionDeleted` is only true for a document that is already archived or deleted.
-  A listed record that is not live fails the scan; `get` answers `None` for it.
+  A listed record that is not live fails the scan. On HTTP 200, `get` checks that the
+  record has the requested UUID before treating it as hidden. A matching hidden record
+  returns `None` without requiring title, text or `updatedAt`; a missing, malformed or
+  different UUID raises `SourceError`.
 - **Vikunja:** the task list leaves out tasks of archived projects, but a task stays
   readable by id after its project is archived. `get` therefore reads the task's
   `project_id` (a positive integer) and then the project. It answers `None` when the

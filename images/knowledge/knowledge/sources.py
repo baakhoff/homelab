@@ -381,6 +381,13 @@ class Outline(_Adapter):
         data = answer[0].get("data") if isinstance(answer[0], dict) else None
         if not isinstance(data, dict):
             raise SourceError(f"{self.name} answered an invalid record")
+        # A hidden document only establishes absence if it is the one requested.
+        try:
+            returned_id = self._document_id(data)
+        except _Invalid:
+            self._invalid()
+        if returned_id != id:
+            raise SourceError(f"{self.name} answered another document") from None
         return data
 
     def _visible(self, item):
@@ -398,10 +405,15 @@ class Outline(_Adapter):
         gone = item["isCollectionDeleted"] or item.get("template", False)
         return published is not None and archived is None and deleted is None and not gone
 
-    def _document(self, item):
+    @staticmethod
+    def _document_id(item) -> str:
         id = _field(item, "id", str)
         if not _UUID.fullmatch(id):
             _fail()
+        return id
+
+    def _document(self, item):
+        id = self._document_id(item)
         url_id = item.get("urlId")
         url = f"/doc/{url_id}" if isinstance(url_id, str) and _OUTLINE_URL_ID.fullmatch(url_id) else ""
         title, text = _field(item, "title", str), _field(item, "text", str)
