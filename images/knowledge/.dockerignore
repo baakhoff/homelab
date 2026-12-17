@@ -1,0 +1,10 @@
+# The image copies the package and its pins only; the tests and the CI
+# checks are mounted into containers in CI, never built in. The test pins
+# stay in the context for the test image CI builds on top.
+tests
+ci
+README.md
+CHANGELOG.md
+**/__pycache__
+**/*.pyc
+.pytest_cache
