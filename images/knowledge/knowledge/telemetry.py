@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 
 from knowledge.config import SOURCES
 
-EVENTS = frozenset({"api", "sync", "sync_source", "dry_run_source"})
+EVENTS = frozenset({"api", "start", "sync", "sync_source"})
 WORDS = {
     "route": frozenset({"status", "search", "retrieve"}),
     "outcome": frozenset({
@@ -28,6 +29,11 @@ COUNTS = frozenset({
 })
 
 _log = logging.getLogger("knowledge")
+
+
+def configure() -> None:
+    """Write events, and the server's own lines, to stderr one message per line."""
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
 
 
 def emit(event: str, **fields: object) -> None:
