@@ -1,10 +1,7 @@
-# Checks the knowledge base's manifests and docs (tests/knowledge-manifests):
-# off on merge, opened only through the runbook's steps in order, each pod
-# restricted on its own, the network paths exactly as documented (every
-# NetworkPolicy in clusters/lab is read, since any of them can change a
-# path), the backup preparation, and the upstream behaviour the manifests
-# rely on cited at the pinned versions. Reads files only: no cluster, no
-# image, no network beyond installing the two test packages.
+# Checks knowledge manifests and runbook: compatible opt-in, stopped and
+# maintenance settings; encrypted Secret shape (not decryptability); pod
+# hardening, network paths and backup prerequisites. The manifest job is
+# static: it does not talk to a cluster, source or provider.
 name: knowledge manifests
 
 on:
@@ -24,6 +21,11 @@ on:
       - tests/knowledge-manifests/**
       - .github/workflows/knowledge-manifests.yml
   workflow_dispatch:
+    inputs:
+      store_smoke:
+        description: Run the pinned store images in disposable Linux containers
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,3 +48,23 @@ jobs:
 
       - name: Test
         run: python -B -m pytest -p no:cacheprovider -q tests/knowledge-manifests
+
+  store-smoke:
+    if: github.event_name == 'workflow_dispatch' && inputs.store_smoke
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install the test packages
+        run: python -m pip install --no-cache-dir -r tests/knowledge-manifests/requirements.txt
+
+      - name: Test the exact store pins with synthetic credentials and no network
+        run: python -B tests/knowledge-manifests/store_smoke.py

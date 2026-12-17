@@ -1,8 +1,8 @@
 # What the nightly backup's driver needs in this namespace
 # (clusters/lab/backup/README.md): the rules of its ClusterRole
-# (clusters/lab/backup/rbac.yaml), with secrets narrowed to restic-repo. Every
-# other namespace binds the ClusterRole itself; here the driver must not be
-# able to read knowledge-runtime, which holds the provider and source keys.
+# (clusters/lab/backup/rbac.yaml), with direct GET narrowed to restic-repo.
+# Job creation can still mount any Secret here. The driver must be
+# trusted with namespace Secrets, including the provider and source keys.
 # tests/knowledge-manifests fails when the ClusterRole changes and this Role
 # does not.
 #

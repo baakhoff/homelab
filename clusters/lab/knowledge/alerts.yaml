@@ -1,9 +1,8 @@
 # What kube-prometheus-stack does not already say. A failed sync fires its
 # KubeJobFailed; a full quota KubeQuotaFullyUsed; a pod that cannot start
 # KubeContainerWaiting. None of them notice a schedule that quietly stops
-# succeeding, which is this rule: from the moment the sync is scheduled
-# (step 6 of docs/runbooks/knowledge.md), no success for a day. Suspended,
-# it is silent. Metrics only, no content.
+# succeeding. Pending for 6h, either from enablement with no success series
+# or once the last success is at least 24h old. Silent while suspended.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -22,9 +21,9 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "The knowledge base's sync has not succeeded for a day"
+            summary: "The knowledge base's scheduled sync is overdue"
             description: >-
-              The schedule is on, and no run of knowledge-sync has finished in
-              the last 24 hours (or none ever has). Search answers from what
-              was last indexed. The sync's own log lines say which step
-              failed, without content: docs/runbooks/knowledge.md, Monitoring.
+              The schedule is on: it has never succeeded and that condition
+              held for 6 hours, or its last success is at least 30 hours old
+              (24 hours plus 6 hours pending). Search uses the last index.
+              See docs/runbooks/knowledge.md, Monitoring.

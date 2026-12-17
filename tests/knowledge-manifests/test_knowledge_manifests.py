@@ -2,11 +2,11 @@
 
 Nothing here talks to a cluster. It parses clusters/lab/knowledge/, the doors
 its pods use in the source namespaces, the backup driver's files and lab-mcp's
-Deployment, and checks the promises clusters/lab/knowledge/README.md, the
-runbook (docs/runbooks/knowledge.md) and ADR 0012 make about them: everything
-is off on merge, each activation step opens one gate in a fixed order, unsafe
-combinations are refused, and the network policies admit exactly the paths
-the docs list.
+Deployment. It checks compatible settings, encrypted Secret structure,
+workload hardening and documented network paths. The actual checkout and
+synthetic activation/maintenance candidates share the same state-dependent
+validation. Operator and runtime checks are separate; this suite does not
+establish that a change has been applied.
 """
 from __future__ import annotations
 
@@ -62,6 +62,9 @@ PLAIN_ENV = {
 GATES = ("KNOWLEDGE_SOURCES", "KNOWLEDGE_ZDR_VERIFIED")
 OFF_GATES = {"KNOWLEDGE_SOURCES": "", "KNOWLEDGE_ZDR_VERIFIED": "false"}
 BACKUP_TARGET = "knowledge/data-postgres-0"
+BACKUP_SECRET = LAB / "backup/restic-repo-knowledge.sops.yaml"
+MCP_SECRET = LAB / "lab-mcp/secret.sops.yaml"
+RESTIC_KEYS = {"RESTIC_REPOSITORY", "RESTIC_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
 QDRANT_ENV = {
     "QDRANT__SERVICE__ENABLE_CORS": "false",
     "QDRANT__SERVICE__ENABLE_STATIC_CONTENT": "false",
@@ -137,28 +140,35 @@ def checkout():
     })
 
 
-# The staged rollout, as data. The runbook's steps, each one commit; phase_of
-# refuses every state the runbook does not describe.
-
+# Check compatible settings, not the history of a checkout or operator proofs.
 def parse_sources(value):
     if value == "":
         return []
-    names = (value or "").split(",")
-    if any(n not in SOURCES for n in names) or len(set(names)) != len(names):
-        raise AssertionError(f"not a documented phase: KNOWLEDGE_SOURCES={value!r}")
+    names = value.split(",") if isinstance(value, str) else []
+    if not names or any(n not in SOURCES for n in names) or len(set(names)) != len(names):
+        raise AssertionError("not a documented phase: invalid KNOWLEDGE_SOURCES")
     return names
 
 
 def state(m):
+    def setting(obj, name, default=None):
+        entries = [e for c in containers(obj) for e in c.get("env", []) if e["name"] == name]
+        assert not entries or (len(entries) == 1 and set(entries[0]) == {"name", "value"}), \
+            f"not a documented phase: {name} must be a single literal"
+        return default if not entries else entries[0]["value"]
+
+    targets = setting(m["backup"], "BACKUP_TARGETS").split()
+    assert [t for t in targets if t.startswith("knowledge/")] in ([], [BACKUP_TARGET]), \
+        "not a documented phase: unexpected or duplicate knowledge backup target"
     return {
         "postgres": m["postgres"]["spec"].get("replicas"),
         "qdrant": m["qdrant"]["spec"].get("replicas"),
         "api": m["api"]["spec"].get("replicas"),
         "suspend": m["sync"]["spec"].get("suspend"),
         "policy": m["sync"]["spec"].get("concurrencyPolicy"),
-        "gates": {k: tuple(plain(m[k], g) for g in GATES) for k in ("api", "sync")},
-        "backup": BACKUP_TARGET in plain(m["backup"], "BACKUP_TARGETS").split(),
-        "mcp": plain(m["mcp"], "KNOWLEDGE_URL", "") or "",
+        "gates": {k: tuple(setting(m[k], g) for g in GATES) for k in ("api", "sync")},
+        "backup": BACKUP_TARGET in targets,
+        "mcp": setting(m["mcp"], "KNOWLEDGE_URL", ""),
     }
 
 
@@ -168,23 +178,23 @@ def phase_of(s):
 
     if s["policy"] != "Forbid" or not isinstance(s["suspend"], bool):
         refuse("the sync must be a Forbid CronJob with suspend set")
-    if any(s[k] not in (0, 1) for k in ("postgres", "qdrant", "api")):
+    if any(type(s[k]) is not int or s[k] not in (0, 1) for k in ("postgres", "qdrant", "api")):
         refuse("one replica at most, set explicitly")
     if s["gates"]["api"] != s["gates"]["sync"]:
         refuse("the API and the sync disagree on the gates")
     raw, zdr = s["gates"]["api"]
     if zdr not in ("true", "false"):
-        refuse(f"KNOWLEDGE_ZDR_VERIFIED={zdr!r}")
+        refuse("invalid KNOWLEDGE_ZDR_VERIFIED")
     if s["mcp"] not in ("", KNOWLEDGE_URL):
-        refuse(f"KNOWLEDGE_URL={s['mcp']!r}")
+        refuse("invalid KNOWLEDGE_URL")
     sources, approved = parse_sources(raw), zdr == "true"
     stores, api, scheduled = s["postgres"] + s["qdrant"], s["api"] == 1, not s["suspend"]
     if stores == 1:
         refuse("the two stores start and stop together")
     if (api or scheduled or sources) and not stores:
         refuse("the API, the sync or a source without the stores")
-    if s["backup"] and not stores and not approved:
-        refuse("the backup target before the stores have made its claim")
+    if s["backup"] and not stores:
+        refuse("the backup target must be removed before store maintenance")
     if (approved or api or scheduled or sources) and not s["backup"]:
         refuse("before the database is in the nightly backup")
     if (api or scheduled or sources) and not approved:
@@ -204,7 +214,7 @@ def phase_of(s):
     if sources:
         return "indexing"
     if not stores:
-        return "parked" if s["backup"] else "off"
+        return "off"  # Also the maintenance settings, with claims/Secret retained.
     return "approved" if approved else "backed-up" if s["backup"] else "stores"
 
 
@@ -247,29 +257,67 @@ STEPS = [
 ]
 
 
-def after(n):
+def off_fixture():
+    # Copy the invariant shape, but never use the checkout's activation state
+    # as the starting point for the synthetic rollout.
     m = checkout()
+    stop_stores(m)
+    stop_api(m)
+    stop_schedule(m)
+    stop_mcp(m)
+    drop_backup(m)
+    for name, value in OFF_GATES.items():
+        gate(name, value)(m)
+    return m
+
+
+def after(n):
+    m = off_fixture()
     for _, step, _ in STEPS[:n]:
         step(m)
     return m
 
 
-def test_the_checkout_is_off():
-    s = state(checkout())
-    assert phase_of(s) == "off"
-    assert s["gates"] == {"api": tuple(OFF_GATES.values()), "sync": tuple(OFF_GATES.values())}
+def validate_candidate_settings(m, *, runtime=None, backup_secret=None, mcp_secret=None, network=None):
+    s = state(m)
+    phase = phase_of(s)
+    validate_credentials(s, runtime, backup_secret, mcp_secret)
+    if s["mcp"]:
+        validate_mcp_access(m, network)
+    validate_sync_shape(m["sync"], m["backup"])
+    for name, claim, size in STORE_CLAIMS:
+        validate_store_claim(m[name], claim, size)
+    validate_backup_target(m["postgres"], m["backup"])
+    return phase
 
 
-def test_each_step_opens_one_documented_phase():
+def secret_text(path):
+    # Only the relevant paths are inspected. Never let parsing errors quote
+    # a line of a malformed credential manifest.
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        raise AssertionError(f"cannot read Secret manifest {path.name}") from None
+
+
+def test_checkout_has_compatible_settings():
     m = checkout()
-    for name, step, phase in STEPS:
-        step(m)
-        assert phase_of(state(m)) == phase, name
+    validate_candidate_settings(m, runtime=secret_text(KB / SECRET_FILE),
+                                backup_secret=secret_text(BACKUP_SECRET),
+                                mcp_secret=secret_text(MCP_SECRET) if state(m)["mcp"] else None)
+
+
+@pytest.mark.parametrize("n", range(len(STEPS) + 1))
+def test_activation_candidates_pass_checkout_checks(n):
+    expected = STEPS[n - 1][2] if n else "off"
+    assert validate_fixture(after(n)) == expected
 
 
 @pytest.mark.parametrize("n", range(1, 7), ids=[STEPS[n][0] for n in range(1, 7)])
-def test_no_step_skips_the_one_before(n):
-    m = checkout()
+def test_skipping_a_prerequisite_produces_incompatible_settings(n):
+    m = off_fixture()
     for i, (_, step, _) in enumerate(STEPS[: n + 1]):
         if i != n - 1:
             step(m)
@@ -295,27 +343,72 @@ def stop_stores(m):
 
 def test_rollback_passes_only_through_documented_phases():
     m, seen = after(len(STEPS)), []
-    for undo in (stop_mcp, stop_schedule, stop_api, gate("KNOWLEDGE_SOURCES", ""), stop_stores):
+    for undo in (stop_mcp, stop_schedule, stop_api, gate("KNOWLEDGE_SOURCES", ""),
+                 gate("KNOWLEDGE_ZDR_VERIFIED", "false"), drop_backup, stop_stores):
         undo(m)
-        seen.append(phase_of(state(m)))
-    assert seen == ["scheduled", "serving", "indexing", "approved", "parked"]
+        seen.append(validate_fixture(m, retain_runtime=True))
+    assert seen == ["scheduled", "serving", "indexing", "approved", "backed-up", "stores", "off"]
 
 
-def test_the_emergency_stop_is_one_commit_to_a_documented_phase():
+def emergency_stop(m):
+    for undo in (stop_mcp, stop_schedule, stop_api, gate("KNOWLEDGE_SOURCES", ""),
+                 gate("KNOWLEDGE_ZDR_VERIFIED", "false")):
+        undo(m)
+
+
+@pytest.mark.parametrize("n", range(1, len(STEPS) + 1))
+def test_emergency_stop_disables_even_manual_indexing(n):
+    m = after(n)
+    emergency_stop(m)
+    assert state(m)["gates"] == {"api": ("", "false"), "sync": ("", "false")}
+    assert validate_fixture(m) in ("stores", "backed-up")
+
+
+def test_store_maintenance_cannot_leave_backup_pointing_at_missing_pvc():
+    m = after(3)
+    stop_stores(m)
+    with pytest.raises(AssertionError, match="not a documented phase"):
+        validate_fixture(m)
+
+
+def test_manual_and_scheduled_jobs_share_a_shutdown_selector():
+    sync = checkout()["sync"]["spec"]["jobTemplate"]
+    label = {"app.kubernetes.io/name": "knowledge-sync"}
+    assert sync.get("metadata", {}).get("labels") == label
+    assert sync["spec"]["template"]["metadata"]["labels"] == label
+
+
+@pytest.mark.parametrize("n", range(4, len(STEPS) + 1))
+def test_rebuild_keeps_the_approved_source_set_and_resumes_only_prior_work(n):
+    m = after(n)
+    original = state(m)
+    sources = original["gates"]["api"][0]
+    emergency_stop(m)
+    assert validate_fixture(m) == "backed-up"
+    for change, phase in ((drop_backup, "stores"), (stop_stores, "off"),
+                          (step_stores, "stores"), (step_backup, "backed-up"),
+                          (gate("KNOWLEDGE_ZDR_VERIFIED", "true"), "approved"),
+                          (gate("KNOWLEDGE_SOURCES", sources), "indexing")):
+        change(m)
+        assert validate_fixture(m, retain_runtime=True) == phase
+    for flag, change, phase in ((original["api"], step_api, "serving"),
+                                (not original["suspend"], step_schedule, "scheduled"),
+                                (original["mcp"], step_mcp, "mcp")):
+        if flag:
+            change(m)
+            assert validate_fixture(m) == phase
+    assert state(m) == original
+
+
+def test_retirement_reaches_off_after_quiescence():
     m = after(len(STEPS))
-    for undo in (stop_mcp, stop_schedule, stop_api):
-        undo(m)
-    assert phase_of(state(m)) == "indexing"
-
-
-def test_removing_it_for_good_is_one_commit_back_to_off():
-    m = after(len(STEPS))
-    for undo in (stop_mcp, stop_schedule, stop_api, gate("KNOWLEDGE_SOURCES", ""), stop_stores,
-                 gate("KNOWLEDGE_ZDR_VERIFIED", "false"),
-                 lambda m: set_plain(m["backup"], "BACKUP_TARGETS",
-                                     plain(m["backup"], "BACKUP_TARGETS").replace(" " + BACKUP_TARGET, ""))):
-        undo(m)
-    assert state(m) == state(checkout())
+    emergency_stop(m)
+    assert validate_fixture(m) == "backed-up"
+    drop_backup(m)
+    assert validate_fixture(m) == "stores"
+    stop_stores(m)
+    assert validate_fixture(m) == "off"
+    assert state(m) == state(off_fixture())
 
 
 def drop_backup(m):
@@ -374,18 +467,147 @@ def test_every_source_together_is_a_documented_phase():
 
 # The objects.
 
+class UniqueKeys(yaml.BaseLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("duplicate mapping key")
+        return mapping
+
+
+ENC = re.compile(r"ENC\[AES256_GCM,data:[A-Za-z0-9+/]+={0,2},iv:[A-Za-z0-9+/]+={0,2},"
+                 r"tag:[A-Za-z0-9+/]+={0,2},type:str\]")
+AGE = re.compile(r"-----BEGIN AGE ENCRYPTED FILE-----\n[A-Za-z0-9+/=\n]+\n"
+                 r"-----END AGE ENCRYPTED FILE-----\n?")
+
+
+def validate_encrypted_secret(text, label, name, namespace, required, allowed=None):
+    def require(ok):
+        if not ok:
+            raise AssertionError(f"invalid or incomplete {label} Secret manifest")
+
+    require(isinstance(text, str))
+    try:
+        obj = yaml.load(text, Loader=UniqueKeys)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        raise AssertionError(f"invalid {label} Secret YAML") from None
+    require(isinstance(obj, dict))
+    require(set(obj) == {"apiVersion", "kind", "type", "metadata", "data", "sops"})
+    require(obj["apiVersion"] == "v1" and obj["kind"] == "Secret" and obj["type"] == "Opaque")
+    meta = obj["metadata"]
+    require(isinstance(meta, dict) and set(meta) <= {"name", "namespace", "creationTimestamp"}
+            and meta.get("name") == name and meta.get("namespace") == namespace
+            and meta.get("creationTimestamp") in (None, "null"))
+    data = obj["data"]
+    require(isinstance(data, dict) and required <= data.keys()
+            and (allowed is None or data.keys() <= allowed))
+    require(all(isinstance(v, str) and ENC.fullmatch(v) for v in data.values()))
+    sops = obj["sops"]
+    require(isinstance(sops, dict) and sops.get("encrypted_regex") == "^(data|stringData)$"
+            and isinstance(sops.get("mac"), str) and ENC.fullmatch(sops["mac"])
+            and isinstance(sops.get("version"), str) and re.fullmatch(r"\d+\.\d+\.\d+", sops["version"])
+            and isinstance(sops.get("lastmodified"), str)
+            and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", sops["lastmodified"]))
+    recipients = sops.get("age")
+    require(isinstance(recipients, list) and recipients)
+    require(all(isinstance(r, dict) and set(r) == {"recipient", "enc"}
+                and isinstance(r["recipient"], str) and re.fullmatch(r"age1[a-z0-9]+", r["recipient"])
+                and isinstance(r["enc"], str) and AGE.fullmatch(r["enc"]) for r in recipients))
+
+
+def runtime_keys(s):
+    raw, zdr = s["gates"]["api"]
+    return {"PGPASSWORD", "QDRANT_API_KEY", TOKEN} | (
+        {"OPENROUTER_API_KEY"} if zdr == "true" else set()) | {SOURCE_KEYS[n] for n in parse_sources(raw)}
+
+
+def validate_credentials(s, runtime, backup_secret, mcp_secret):
+    if s["postgres"] or runtime is not None:
+        validate_encrypted_secret(runtime, "runtime", SECRET, "knowledge", runtime_keys(s),
+                                  CORE_KEYS | {TOKEN} | set(SOURCE_KEYS.values()))
+    if s["backup"]:
+        validate_encrypted_secret(backup_secret, "backup", "restic-repo", "knowledge", RESTIC_KEYS, RESTIC_KEYS)
+    elif backup_secret is not None:
+        raise AssertionError("backup Secret must be absent without its target")
+    if s["mcp"]:
+        validate_encrypted_secret(mcp_secret, "lab-mcp", "lab-mcp", "lab-mcp", {TOKEN})
+
+
+def validate_fixture(m, *, retain_runtime=False):
+    s = state(m)
+    runtime = fake_encrypted_secret(SECRET, "knowledge", runtime_keys(s)) if s["postgres"] or retain_runtime else None
+    mcp_secret = fake_encrypted_secret("lab-mcp", "lab-mcp", {TOKEN}) if s["mcp"] else None
+    return validate_candidate_settings(m, runtime=runtime, backup_secret=fake_backup_secret() if s["backup"] else None,
+                                       mcp_secret=mcp_secret, network=fixture_network())
+
+
+def fake_encrypted_secret(name, namespace, keys):
+    encrypted = "ENC[AES256_GCM,data:c3ludGhldGlj,iv:aXY=,tag:dGFn,type:str]"
+    return yaml.safe_dump({
+        "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+        "metadata": {"name": name, "namespace": namespace},
+        "data": dict.fromkeys(keys, encrypted),
+        "sops": {"age": [{"recipient": "age1synthetic", "enc":
+                          "-----BEGIN AGE ENCRYPTED FILE-----\nc3ludGhldGlj\n-----END AGE ENCRYPTED FILE-----\n"}],
+                 "lastmodified": "2026-01-01T00:00:00Z", "version": "3.11.0",
+                 "mac": encrypted, "encrypted_regex": "^(data|stringData)$"},
+    })
+
+
+@pytest.mark.parametrize("defect", ["missing", "wrong-name", "wrong-namespace", "partial",
+                                    "plaintext", "no-mac", "wrong-regex", "duplicate-key",
+                                    "extra-document", "malformed", "empty-value", "empty-envelope"])
+def test_ci_refuses_invalid_runtime_secret(defect):
+    m = after(4)
+    required = CORE_KEYS | {TOKEN, SOURCE_KEYS["outline"]}
+    text = fake_encrypted_secret(SECRET, "knowledge", required)
+    if defect == "missing":
+        text = None
+    elif defect == "wrong-name":
+        text = text.replace(SECRET, "other-secret")
+    elif defect == "wrong-namespace":
+        text = text.replace("namespace: knowledge", "namespace: other")
+    elif defect == "partial":
+        text = fake_encrypted_secret(SECRET, "knowledge", required - {SOURCE_KEYS["outline"]})
+    elif defect == "plaintext":
+        text = re.sub(r"(PGPASSWORD: ).*", r"\1synthetic-private-sentinel", text)
+    elif defect == "no-mac":
+        text = re.sub(r"  mac: .*\n", "", text)
+    elif defect == "wrong-regex":
+        text = text.replace("^(data|stringData)$", "^unused$")
+    elif defect == "duplicate-key":
+        line = next(line for line in text.splitlines() if "PGPASSWORD:" in line)
+        text = text.replace(line, f"{line}\n{line}")
+    elif defect == "extra-document":
+        text = f"{text}---\n{text}"
+    elif defect == "malformed":
+        text = "data: [synthetic-private-sentinel"
+    elif defect == "empty-value":
+        text = text.replace("data:c3ludGhldGlj", "data:")
+    elif defect == "empty-envelope":
+        text = text.replace("-----BEGIN AGE ENCRYPTED FILE-----", "invalid age header")
+    with pytest.raises(AssertionError, match="runtime Secret") as failure:
+        validate_candidate_settings(m, runtime=text, backup_secret=fake_backup_secret())
+    assert "synthetic-private-sentinel" not in str(failure.value)
+
+
+def fake_backup_secret():
+    return fake_encrypted_secret("restic-repo", "knowledge", RESTIC_KEYS)
+
+
+def test_ci_does_not_accept_target_without_backup_secret():
+    m = after(2)
+    runtime = fake_encrypted_secret(SECRET, "knowledge", CORE_KEYS - {"OPENROUTER_API_KEY"} | {TOKEN})
+    with pytest.raises(AssertionError, match="backup Secret"):
+        validate_candidate_settings(m, runtime=runtime)
+
+
 def test_the_directory_holds_these_files_and_no_plaintext_secret():
     present = {p.name for p in KB.iterdir()}
     assert present - {SECRET_FILE} == FILES
     for path in KB.glob("*.yaml"):
         if path.name != SECRET_FILE:
             assert all(d["kind"] != "Secret" for d in load(path)), path
-    if SECRET_FILE in present:
-        text = (KB / SECRET_FILE).read_text()
-        assert "ENC[" in text and "sops:" in text, "the Secret must be SOPS-encrypted"
-        secret = one(KB / SECRET_FILE, "Secret", SECRET)
-        allowed = CORE_KEYS | {TOKEN} | set(SOURCE_KEYS.values())
-        assert set(secret.get("data") or secret.get("stringData")) <= allowed
 
 
 def test_the_namespace_enforces_baseline_so_the_root_restic_pod_is_admitted():
@@ -457,16 +679,15 @@ def test_the_api_runs_the_image_default_and_the_sync_runs_the_sync():
     assert m["api"]["spec"]["strategy"] == {"type": "Recreate"}
 
 
-def test_the_sync_is_one_bounded_job_at_a_time():
-    sync = checkout()["sync"]
+def validate_sync_shape(sync, backup):
     spec = sync["spec"]
-    assert spec["suspend"] is True and spec["concurrencyPolicy"] == "Forbid"
+    assert spec["concurrencyPolicy"] == "Forbid"
     assert spec["timeZone"] == "Europe/Copenhagen"
     job = spec["jobTemplate"]["spec"]
     assert job["backoffLimit"] == 0 and 0 < job["activeDeadlineSeconds"] <= 4 * 3600
     assert template(sync)["spec"]["restartPolicy"] == "Never"
     assert not any(k in c for c in containers(sync) for k in ("readinessProbe", "livenessProbe", "startupProbe"))
-    backup = one(BACKUP_CRONJOB, "CronJob")["spec"]
+    backup = backup["spec"]
     assert (backup["schedule"], backup["timeZone"]) == ("0 2 * * *", spec["timeZone"])
     minute, hours = spec["schedule"].split()[:2]
     for start in (h * 60 + int(minute) for h in expand(hours, 24)):
@@ -494,7 +715,9 @@ def test_probes_touch_only_unauthenticated_health_endpoints():
     assert len(api) == 2 and all(p["httpGet"] == {"path": "/healthz", "port": 8080} for p in api)
     assert sorted(p["httpGet"]["path"] for p in qd) == ["/livez", "/readyz"]
     assert all(p["httpGet"]["port"] == 6333 for p in qd)
-    assert len(pg) == 2 and all(p["exec"]["command"][0] == "pg_isready" for p in pg)
+    assert len(pg) == 2 and all(p["exec"]["command"] ==
+                                ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "knowledge", "-d", "knowledge"]
+                                for p in pg)
 
 
 @pytest.mark.parametrize("name,token", [("api", True), ("sync", False)])
@@ -550,15 +773,16 @@ def test_qdrant_runtime():
     assert QDRANT_ENV["QDRANT_INIT_FILE_PATH"].startswith("/qdrant/init/")
 
 
-@pytest.mark.parametrize("name,claim,size", [("postgres", "data", "5Gi"), ("qdrant", "storage", "10Gi")])
-def test_stores_keep_their_claims_on_ceph(name, claim, size):
-    sts = checkout()[name]["spec"]
+STORE_CLAIMS = [("postgres", "data", "5Gi"), ("qdrant", "storage", "10Gi")]
+
+
+def validate_store_claim(obj, claim, size):
+    sts = obj["spec"]
     (t,) = sts["volumeClaimTemplates"]
     assert t["metadata"]["name"] == claim
     assert t["spec"]["storageClassName"] == "ceph-block" and t["spec"]["accessModes"] == ["ReadWriteOnce"]
     assert t["spec"]["resources"]["requests"]["storage"] == size
     assert sts["persistentVolumeClaimRetentionPolicy"] == {"whenDeleted": "Retain", "whenScaled": "Retain"}
-    assert sts["replicas"] == 0, "no claim is provisioned on merge"
 
 
 def test_the_quota_holds_every_workload_plus_a_manual_sync_and_the_backup():
@@ -585,7 +809,7 @@ def test_the_quota_holds_every_workload_plus_a_manual_sync_and_the_backup():
 
 # Backup preparation: the binding lands now, the target only at its step.
 
-def test_the_backup_driver_gets_its_cluster_role_here_but_only_its_own_secret():
+def test_the_backup_driver_role_narrows_direct_secret_get():
     cluster_role = one(BACKUP_RBAC, "ClusterRole", "backup-driver")["rules"]
     role = one(KB_BACKUP_RBAC, "Role", "backup-driver")
     assert role["metadata"]["namespace"] == "knowledge"
@@ -599,12 +823,9 @@ def test_the_backup_driver_gets_its_cluster_role_here_but_only_its_own_secret():
     assert not [d for d in load(BACKUP_RBAC) if d["metadata"].get("namespace") == "knowledge"]
 
 
-def test_the_backup_target_names_the_claim_postgres_will_make():
-    pg = checkout()["postgres"]
+def validate_backup_target(pg, backup):
     claim = pg["spec"]["volumeClaimTemplates"][0]["metadata"]["name"]
     assert BACKUP_TARGET == f"knowledge/{claim}-{pg['metadata']['name']}-0"
-    backup = one(BACKUP_CRONJOB, "CronJob")
-    assert BACKUP_TARGET not in plain(backup, "BACKUP_TARGETS").split(), "the target lands at its step"
     assert "knowledge" not in (plain(backup, "RESTIC_NONROOT_NAMESPACES") or "").split(), \
         "Postgres's files are uid 70, mode 0700: only a root restic reads them"
     assert BACKUP_TARGET in RUNBOOK.read_text()
@@ -625,6 +846,11 @@ def test_the_alert_watches_only_an_enabled_schedule():
     sel = '{namespace="knowledge", cronjob="knowledge-sync"}'
     assert f"kube_cronjob_spec_suspend{sel}) == 0" in expr
     assert f"kube_cronjob_status_last_successful_time{sel}" in expr
+    # A missing success series leaves the enabled schedule in the result of
+    # `unless`; a recent success removes it until the 24h comparison expires.
+    assert "unless on (namespace, cronjob) time() -" in expr and expr.endswith("< 86400")
+    assert alert["for"] == "6h"
+    assert "never" in alert["annotations"]["description"] and "30 hours" in alert["annotations"]["description"]
     assert set(alert["annotations"]) == {"summary", "description"}
 
 
@@ -685,9 +911,32 @@ def types(policy):
     return policy["spec"].get("policyTypes") or ["Ingress"] + (["Egress"] if "egress" in policy["spec"] else [])
 
 
-def admits(pod, other, port, protocol, kind, dst):
+def fixture_network():
+    # Companion rule shape, intentionally independent of its release in the
+    # actual checkout. Real activation checks the actual policies instead.
+    return policies() + ({
+        "metadata": {"namespace": "lab-mcp"},
+        "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "knowledge"}},
+                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "knowledge"}}}],
+            "ports": [{"port": 8080, "protocol": "TCP"}],
+        }]},
+    },)
+
+
+def validate_mcp_access(m, network):
+    (server,) = containers(m["mcp"])
+    assert {"secretRef": {"name": "lab-mcp"}} in server.get("envFrom", []) and TOKEN not in env(m["mcp"]), \
+        "lab-mcp must get the bearer from its Secret"
+    src = pod("lab-mcp", m["mcp"])
+    assert allowed(src, pod("knowledge", m["api"]), 8080, network=network), "lab-mcp needs its API egress rule"
+    for store, port in (("postgres", 5432), ("qdrant", 6333), ("qdrant", 6334)):
+        assert not allowed(src, pod("knowledge", m[store]), port, network=network)
+
+
+def admits(pod, other, port, protocol, kind, dst, network=None):
     rules, peers = ("ingress", "from") if kind == "Ingress" else ("egress", "to")
-    applying = [p for p in policies() if p["metadata"]["namespace"] == pod["ns"]
+    applying = [p for p in (policies() if network is None else network) if p["metadata"]["namespace"] == pod["ns"]
                 and selects(p["spec"]["podSelector"], pod["labels"]) and kind in types(p)]
     return not applying or any(
         (not r.get(peers) or any(peer_matches(x, pod["ns"], other) for x in r[peers]))
@@ -695,9 +944,9 @@ def admits(pod, other, port, protocol, kind, dst):
         for p in applying for r in p["spec"].get(rules) or [])
 
 
-def allowed(src, dst, port, protocol="TCP"):
-    return ("ns" not in src or admits(src, dst, port, protocol, "Egress", dst)) and (
-        "ns" not in dst or admits(dst, src, port, protocol, "Ingress", dst))
+def allowed(src, dst, port, protocol="TCP", *, network=None):
+    return ("ns" not in src or admits(src, dst, port, protocol, "Egress", dst, network)) and (
+        "ns" not in dst or admits(dst, src, port, protocol, "Ingress", dst, network))
 
 
 def pod(ns, obj):
@@ -839,6 +1088,30 @@ def test_pinned_upstream_behaviour_is_cited_at_the_pinned_versions():
 # The docs.
 
 RUNBOOK_STEPS = [name for name, _, _ in STEPS]
+
+
+def test_runbook_preserves_operator_gates():
+    text = RUNBOOK.read_text()
+    assert "python -m knowledge.provider --smoke" in text and "two 403s" in text and "chat/completions" not in text
+    assert "allow_safety_retention_openai" in text and "SOURCES.md" in text and "projects/read_one" in text
+    assert "restic stats" in text and "total_file_count" in text and "total_size" in text
+    assert "6 hours" in text and "30 hours" in text
+    assert "--cascade=foreground" in text and "VolumeSnapshot" in text
+    assert "/dashboard/" in text and "/collections" in text and "404" in text and "401" in text
+
+
+def test_secret_preparation_never_redirects_into_the_checkout():
+    text = RUNBOOK.read_text()
+    assert "umask 077" in text and "mktemp -d" in text and "trap" in text
+    assert "set -euo pipefail" in text and "sops filestatus" in text and "--value-stdin" in text
+    assert "--from-literal" not in text
+    assert not re.search(r">[^\n]*clusters/lab/[^\n]*\.sops\.yaml", text)
+
+
+def test_the_backup_role_documents_workload_creation_as_secret_access():
+    for path in (KB_BACKUP_RBAC, KB / "README.md", RUNBOOK):
+        text = path.read_text()
+        assert "direct GET" in text and re.search(r"trusted with\s+(?:every |all )?(?:namespace )?Secrets", text)
 
 
 def test_the_runbook_walks_the_steps_in_order():

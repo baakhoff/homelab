@@ -1,12 +1,10 @@
 # The sync: reads every enabled source in full, embeds what changed and
 # publishes each source as one complete snapshot to Postgres and Qdrant.
 #
-# suspend: true until docs/runbooks/knowledge.md step 6; steps 4 and 8 run it
-# once by hand (kubectl create job --from), which works while suspended.
-# Forbid and backoffLimit 0: one run at a time, and a failed run waits for the
-# next one rather than paying for the same calls again. Every fourth hour
-# from 06:40 to 22:40, each run ending by 00:40: never under the nightly
-# backup (02:00) or the weekly prune (Sunday 04:00).
+# The first manual run is while suspended; further sources use the schedule.
+# Forbid covers scheduled runs, not manual concurrency. See the runbook for
+# manual-run exclusion, emergency draining and backup maintenance. A regular
+# run starts every fourth hour from 06:40 to 22:40 (two-hour deadline).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -21,6 +19,9 @@ spec:
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 1
   jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: knowledge-sync
     spec:
       backoffLimit: 0
       activeDeadlineSeconds: 7200

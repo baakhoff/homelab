@@ -26,7 +26,7 @@ does not pass through.
 | `qdrant.yaml` | Qdrant and its Service |
 | `networkpolicy.yaml` | Deny by default, then each path below |
 | `alerts.yaml` | `KnowledgeSyncStale` |
-| `backup-rbac.yaml` | The backup driver's rights here, narrowed to its own Secret |
+| `backup-rbac.yaml` | The backup driver's rights here; its direct Secret GET is narrowed, but its Jobs can mount namespace Secrets |
 | `secret.sops.yaml` | `knowledge-runtime`, the owner's, from step 1 on |
 
 ## Who reaches it
@@ -70,9 +70,9 @@ scale to zero (`persistentVolumeClaimRetentionPolicy: Retain`).
 The backup's restic pod runs as root in the namespace of the volume it reads,
 and Postgres's files are uid 70, mode 0700. That is why the namespace
 enforces `baseline`, not `restricted`; every pod defined here meets
-`restricted` on its own, and the test checks each one. The driver's Role here
-has the rules of its ClusterRole with `secrets` narrowed to `restic-repo`, so
-it cannot read `knowledge-runtime`.
+`restricted` on its own, and the test checks each one. The driver's Role
+narrows direct GET to `restic-repo`. Its Job creation grant still lets a Job
+mount `knowledge-runtime`: the backup driver is trusted with namespace Secrets.
 
 ## Its logs and alerts
 
@@ -85,7 +85,8 @@ like every namespace's.
 Alerts: kube-prometheus-stack's `KubeJobFailed` (a failed sync),
 `KubeQuotaAlmostFull`/`KubeQuotaFullyUsed`/`KubeQuotaExceeded` and
 `KubeContainerWaiting` already cover this namespace. `alerts.yaml` adds
-`KnowledgeSyncStale`: the schedule is on and no sync has succeeded for a day.
+`KnowledgeSyncStale`: when scheduled, 6 hours pending if no success was
+recorded, or 24 hours since the last success plus 6 hours pending.
 
 ## Service checklist
 

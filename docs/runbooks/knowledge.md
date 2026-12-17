@@ -1,360 +1,489 @@
 # Knowledge base: turning it on and off
 
-The knowledge base (`clusters/lab/knowledge/README.md`, ADR 0012) merges
-switched off. It is turned on in eight commits, each opening one gate, in
-this order and no other; `tests/knowledge-manifests` fails a pull request
-whose manifests are in any state these steps do not pass through. Every
-commit goes through a pull request to `main` like any other; after Flux has
-applied it (or `flux reconcile kustomization flux-system --with-source`),
-run that step's checks before the next commit.
-
-The commands are for bash. In zsh, a `read -rsp 'prompt: ' VAR` line is
-`read -rs 'VAR?prompt: '`. No command
-here prints a key: keys go from a prompt or a generator straight into sops.
+The release in `clusters/lab/knowledge/` ships off. Open one gate per pull
+request to `main`, in the order below. After Flux applies each commit, verify
+that step before continuing. CI checks compatible settings and encrypted
+Secret structure; it cannot prove reconciliation order, credentials, provider
+policy, backups, or that an operator completed a check.
 
 ## Before you start
 
-- [ ] `images/knowledge`'s image workflow has finished green on `main` and
-      the package page lists `ghcr.io/baakhoff/knowledge:0.1.0`, public.
-- [ ] Everything is off:
+- Verify that the knowledge image containing the reviewed provider and source
+  changes was built and published on `main`. Use `PROVIDER.md` and `SOURCES.md`
+  from that exact release's `images/knowledge/` source tree.
+- Before Step 1, dispatch **knowledge manifests** with `store_smoke` set on
+  a revision containing these exact manifests. Require the disposable Linux
+  job to pass for both digest pins with manifest users, groups, writable
+  mounts and read-only roots. Its mounts are temporary, not Ceph; it does not
+  replace the live checks in Step 1. The companion application integration
+  run is not this check.
+- From an owner workstation, confirm the three workloads are at `0/0`, the
+  `knowledge-sync` CronJob is suspended, and there are no claims or Secrets:
 
 ```bash
 kubectl -n knowledge get deploy,statefulset,cronjob,pvc,secret
 ```
 
-The Deployment and both StatefulSets read `0/0`, the CronJob's `SUSPEND` is
-`True`, and there is no claim and no Secret.
+- Begin with a source principal that can read only synthetic documents. Do
+  not broaden its visibility until the retention and access checks pass and
+  that broader audience has been explicitly approved.
+- Commands below are owner-only. Use Bash from the checkout root, a trusted
+  terminal without tracing or session recording, `jq`, and SOPS with support
+  for `set --value-stdin`. Do not paste secret-bearing output into a session.
+
+### Stage credentials outside Git
+
+Load this Bash block once in the workstation shell. It writes any readable
+material to a private directory outside the checkout, verifies encryption
+status and a clean decrypt/MAC check without displaying the result, then
+installs only the verified ciphertext. A failure stops the step; do not stage
+anything. Cleanup runs on exit and normal signals; if the shell is killed
+forcibly, remove the private temporary directory before retrying.
 
 ```bash
-kubectl -n knowledge get networkpolicy,resourcequota,role,rolebinding
+stage_secret() (
+  set +x
+  set -euo pipefail
+  umask 077
+  local dst="$1" repo scratch tmp out install_tmp=''
+  shift
+  repo=$(git rev-parse --show-toplevel)
+  [[ $(pwd -P) == "$repo" ]]
+  [[ ! -L "$dst" && ! -d "$dst" ]]
+  scratch=$(cd /tmp && pwd -P)
+  case "$scratch/" in "$repo/"*) exit 1;; esac
+  tmp=$(mktemp -d "$scratch/knowledge-secret.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"; if [[ -n "$install_tmp" ]]; then rm -f -- "$install_tmp"; fi' EXIT
+  trap 'exit 1' HUP INT TERM
+  out="$tmp/secret.sops.yaml"
+  export SOPS_CONFIG="$repo/.sops.yaml"
+  "$@" "$out" "$repo/$dst" >/dev/null 2>&1
+  sops filestatus "$out" 2>/dev/null | jq -e '.encrypted == true' >/dev/null
+  sops decrypt "$out" >/dev/null 2>&1
+  install_tmp=$(mktemp "${dst%/*}/.knowledge-ciphertext.XXXXXXXX")
+  install -m 0600 "$out" "$install_tmp"
+  mv -f -- "$install_tmp" "$dst"
+  install_tmp=''
+)
+
+create_runtime() {
+  local out="$1" dst="$2" tmp="${1%/*}"
+  [[ ! -e "$dst" ]] || return 1
+  openssl rand -hex 24 | tr -d '\n' > "$tmp/PGPASSWORD"
+  openssl rand -hex 32 | tr -d '\n' > "$tmp/QDRANT_API_KEY"
+  openssl rand -hex 32 | tr -d '\n' > "$tmp/KNOWLEDGE_TOKEN"
+  kubectl create secret generic knowledge-runtime --namespace knowledge \
+    --from-file="$tmp/PGPASSWORD" --from-file="$tmp/QDRANT_API_KEY" \
+    --from-file="$tmp/KNOWLEDGE_TOKEN" --dry-run=client -o yaml > "$tmp/runtime.yaml"
+  sops encrypt --filename-override "$dst" "$tmp/runtime.yaml" > "$out"
+}
+
+copy_restic() {
+  local out="$1" dst="$2"
+  [[ ! -e "$dst" ]] || return 1
+  sops decrypt --output-type json clusters/lab/backup/restic-repo-vaultwarden.sops.yaml \
+    | jq -e '
+        select(.apiVersion == "v1" and .kind == "Secret" and .metadata.name == "restic-repo")
+        | (.data // (.stringData | map_values(@base64))) as $data
+        | select(($data | keys) == ["AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY","RESTIC_PASSWORD","RESTIC_REPOSITORY"])
+        | select(all($data[]; type == "string" and length > 0))
+        | {apiVersion:"v1", kind:"Secret", type:"Opaque", metadata:{name:"restic-repo", namespace:"knowledge"}, data:$data}
+      ' \
+    | sops encrypt --input-type json --output-type yaml --filename-override "$dst" > "$out"
+}
+
+set_runtime_key() {
+  local name="$1" out="$2" dst="$3" value
+  case "$name" in OPENROUTER_API_KEY|OUTLINE_API_KEY|PAPERLESS_API_TOKEN|KARAKEEP_API_KEY|VIKUNJA_API_TOKEN) ;; *) return 1;; esac
+  # Read from the terminal, even when diagnostic stderr is suppressed.
+  printf '%s: ' "$name" > /dev/tty
+  IFS= read -rs value < /dev/tty
+  printf '\n' > /dev/tty
+  [[ -n "$value" ]] || return 1
+  cp -- "$dst" "$out"
+  printf '%s' "$value" | base64 | tr -d '\n' | jq -Res 'select(length > 0)' \
+    | sops set --value-stdin "$out" "[\"data\"][\"$name\"]"
+}
+
+copy_mcp_bearer() {
+  local out="$1" dst="$2"
+  cp -- "$dst" "$out"
+  sops decrypt --extract '["data"]["KNOWLEDGE_TOKEN"]' clusters/lab/knowledge/secret.sops.yaml \
+    | jq -Res 'rtrimstr("\n") | select(test("^[A-Za-z0-9+/]+={0,2}$"))' \
+    | sops set --value-stdin "$out" '["data"]["KNOWLEDGE_TOKEN"]'
+}
 ```
 
-Six policies (`default-deny`, `knowledge`, `knowledge-egress`, `postgres`,
-`qdrant`, `restic-backup-egress`), the quota `knowledge`, and the Role and
-RoleBinding `backup-driver`.
-
-- [ ] Every proof below uses made-up text. Nothing private goes to the
-      provider until step 4, after the provider is approved.
+Treat this as workstation-only. Review the encrypted manifest shape in CI;
+never decrypt to the worktree to check it. Do not use an old key if a step fails.
 
 ## Step 1: Start the stores
 
-The Secret, with the three values the cluster makes up itself; the provider's
-key comes at step 3 and each source's key with its source:
+Generate the three runtime values. The provider and source keys come later:
 
 ```bash
-kubectl create secret generic knowledge-runtime \
-  --namespace knowledge \
-  --from-literal=PGPASSWORD="$(openssl rand -hex 24)" \
-  --from-literal=QDRANT_API_KEY="$(openssl rand -hex 32)" \
-  --from-literal=KNOWLEDGE_TOKEN="$(openssl rand -hex 32)" \
-  --dry-run=client -o yaml > clusters/lab/knowledge/secret.sops.yaml
-
-sops --encrypt --in-place clusters/lab/knowledge/secret.sops.yaml
+stage_secret clusters/lab/knowledge/secret.sops.yaml create_runtime
 ```
 
-Create it once: Postgres reads `PGPASSWORD` when its claim is first made and
-keeps it. In the same commit, `replicas: 1` in both `postgres.yaml` and
-`qdrant.yaml`. After Flux applies it:
+Set `replicas: 1` in both `postgres.yaml` and `qdrant.yaml` in the same commit.
+Postgres reads `PGPASSWORD` when the claim is initialized; do not replace it
+just by changing the Secret. After Flux applies it, check both StatefulSets
+and the claims. `postgres-0` and `qdrant-0` must be ready; `data-postgres-0`
+(5 GiB) and `storage-qdrant-0` (10 GiB) must be `Bound` on `ceph-block`.
 
 ```bash
-kubectl -n knowledge rollout status statefulset/postgres --timeout=5m
-kubectl -n knowledge rollout status statefulset/qdrant --timeout=5m
-kubectl -n knowledge get pods,pvc
+kubectl -n knowledge get statefulset,pod,pvc
 ```
 
-`postgres-0` and `qdrant-0` are `1/1 Running`; `data-postgres-0` (5Gi) and
-`storage-qdrant-0` (10Gi) are `Bound`, class `ceph-block`. Then Qdrant's
-locks, in one terminal:
+A local SQL query must succeed over TCP with the runtime credential, not the
+initialization socket. The remote shell reads the credential from its own env:
+
+```bash
+kubectl -n knowledge exec statefulset/postgres -- sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT 1"'
+```
+
+Require `1`. For Qdrant, forward the REST port to loopback only:
 
 ```bash
 kubectl -n knowledge port-forward statefulset/qdrant 6333:6333
 ```
 
-and in another:
+In another checkout-root Bash shell, this check prints only paths and status
+codes, uses finite timeouts, and neither follows redirects nor supplies keys in
+process arguments. `/readyz` must return `200`; unauthenticated `/collections`,
+`/dashboard` and `/dashboard/` must return `401`. With the key, `/collections`
+must return `200` and both dashboard paths must return `404`.
 
 ```bash
-curl -sS http://127.0.0.1:6333/readyz; echo
-curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:6333/collections
-curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:6333/dashboard
+(
+  set +x
+  set -euo pipefail
+  key=$(sops decrypt --extract '["data"]["QDRANT_API_KEY"]' clusters/lab/knowledge/secret.sops.yaml 2>/dev/null | base64 -d)
+  [[ "$key" =~ ^[a-f0-9]{64}$ ]]
+  probe() {
+    local path="$1" expected="$2" header="$3" status
+    status=$(printf '%s' "$header" | curl -q --noproxy '*' -sS --max-time 5 -H @- \
+      -o /dev/null -w '%{http_code}' "http://127.0.0.1:6333$path")
+    printf '%s %s\n' "$path" "$status"
+    [[ "$status" == "$expected" ]]
+  }
+  probe /readyz 200 ''
+  for path in /collections /dashboard /dashboard/; do probe "$path" 401 ''; done
+  probe /collections 200 "api-key: $key"
+  for path in /dashboard /dashboard/; do probe "$path" 404 "api-key: $key"; done
+)
 ```
 
-The first prints `all shards are ready`. The other two must not print `200`:
-no key, no collections, and no dashboard at all.
+Close the port-forward. Stop on any mismatch.
 
 ## Step 2: Add the database to the nightly backup
 
-The gate before anything is indexed: the database is in the nightly backup
-and one backup of it has succeeded. Three things, in one commit, as
-`clusters/lab/backup/README.md` describes for any volume:
-
-1. The backup's Secret for this namespace, copied without the values touching
-   the screen:
+Create the Secret in the target namespace:
 
 ```bash
-sops -d clusters/lab/backup/restic-repo-vaultwarden.sops.yaml \
-  | sed -E 's/^( +)namespace: vaultwarden$/\1namespace: knowledge/' \
-  > clusters/lab/backup/restic-repo-knowledge.sops.yaml
-grep -E '^ +namespace:' clusters/lab/backup/restic-repo-knowledge.sops.yaml
-sops --encrypt --in-place clusters/lab/backup/restic-repo-knowledge.sops.yaml
+stage_secret clusters/lab/backup/restic-repo-knowledge.sops.yaml copy_restic
 ```
 
-   The `grep` must print `namespace: knowledge` before you encrypt. The
-   driver's Role here (`backup-rbac.yaml`) can read this `restic-repo` and no
-   other Secret.
+In the same commit, append `knowledge/data-postgres-0` to `BACKUP_TARGETS`
+in `clusters/lab/backup/cronjob-backup.yaml` and add its row in the backup
+README. Qdrant is not a target. The driver's Role narrows direct GET to
+`restic-repo`, but Jobs it creates can mount other Secrets. The backup driver
+must be trusted with namespace Secrets, including provider and source keys.
 
-2. `knowledge/data-postgres-0` as the last line of `BACKUP_TARGETS` in
-   `clusters/lab/backup/cronjob-backup.yaml`.
-3. A row for it in the backup README's table of what is backed up.
-
-The next nightly run (02:00) does it. The morning after:
-
-```bash
-kubectl -n backup get jobs --sort-by=.metadata.creationTimestamp
-kubectl -n backup logs job/<the newest backup job> | grep -A6 -- '--- knowledge/'
-```
-
-The newest job is `Complete`, and the lines after
-`--- knowledge/data-postgres-0` run `snapshotting`, `cloning`, `backing up`
-and `ok`; the log ends `all targets backed up`. Until it does, stop here: a
-failure prints the cause after `ERROR:` and the backup README covers each.
+After the first run with the new target, follow the [backup runbook's
+repository verification](../../clusters/lab/backup/README.md#verification).
+Find the new run's `knowledge/data-postgres-0` section and record its
+`snapshot <id> saved` ID (not a log transcript). In the configured repository,
+use `restic snapshots --host lab --path /data/knowledge/data-postgres-0 --json`
+to verify its full ID, exact path, host and time. Check those against this run,
+not an earlier snapshot. Use `restic stats --mode restore-size --json <full-id>`
+and require both `total_file_count` and `total_size` greater than zero. Record
+only the ID, time and counts. A completed Job or `ok` is not proof: the driver
+can succeed on an empty fresh volume without saving a snapshot. No new
+nonempty snapshot for that exact target means stop here. These checks are
+backup evidence, not a test restore.
 
 ## Step 3: Approve the provider
 
-`KNOWLEDGE_ZDR_VERIFIED` is your statement that the provider key cannot send
-anything to an endpoint that keeps it. The code cannot check that, and a key
-being present is not that statement.
+Use the exact deployed release's `PROVIDER.md` checklist, not a model from a
+UI example. This is an operator attestation, not something inferred from a
+key, an HTTP response, or the manifest. Before setting the flag:
 
-At OpenRouter, outside the lab:
+1. Create a dedicated inference key with a small credit limit. Confirm this
+   exact key is directly assigned to the dedicated guardrail; do not supply
+   a management key to the service.
+2. In that guardrail, enable ZDR for Anthropic, Google, OpenAI, xAI and other
+   model groups. Deny Safety Retention explicitly: set
+   `allow_safety_retention_google`, `allow_safety_retention_openai` and
+   `allow_safety_retention_other` to `false`. Deny provisional providers,
+   paid/free model training and free
+   model publication. Set a small `limit_usd` and `reset_interval` together;
+   leave data regions unset or include `global`. Allow exactly the models
+   `openai/text-embedding-3-large` and `cohere/rerank-5-pro`, and exactly the
+   providers `azure` and `cohere`. In the eligibility preview, verify the
+   first model can route only to Azure and the second only to Cohere. If an
+   optional verified-ZDR setting is used, it must also pass the smoke.
+3. In the account, check Input & Output Logging and Broadcast are off or the
+   key is excluded from each logging/broadcast destination. Turn off OpenRouter
+   use of inputs/outputs and model training. Confirm there are no default
+   plugins or BYOK keys. Verify the account and guardrail settings together,
+   including any settings that could override or widen retention.
+4. In an isolated workstation environment with the released package and its
+   dependencies, load the dedicated key without echo from the secret store
+   into `OPENROUTER_API_KEY` for the smoke process only, and set
+   `KNOWLEDGE_ZDR_VERIFIED=true` for that process only. Run
+   `python -m knowledge.provider --smoke`. Require both pinned-route synthetic
+   positives and both separate `403` denials; check the documented success
+   output and zero exit. The two positives are billed. The two 403s alone do
+   not prove allowlist enforcement: confirm the denial reasons with the
+   guardrail configuration and provider-side evidence, without enabling
+   input/output logging. Stop if a denial could instead be a quota, routing,
+   permission or other policy error. Do not improvise other probes, send real
+   text, or weaken the guardrail. Remove any local key copy from the shell.
 
-1. A new API key used for nothing else, with a spending cap.
-2. A guardrail on that key: zero-data-retention endpoints only, and
-   Safety Retention allowed neither for Google nor for other providers.
-3. In the account's privacy settings, logging of inputs and outputs off.
-
-Then prove it on made-up text, from the workstation:
-
-```bash
-read -rsp 'OpenRouter key: ' OR_KEY; echo
-
-curl -sS https://openrouter.ai/api/v1/embeddings \
-  -H "Authorization: Bearer $OR_KEY" -H 'Content-Type: application/json' \
-  -d '{"model": "openai/text-embedding-3-large", "input": "A blue teapot stands on a shelf.", "provider": {"zdr": true}}' \
-  | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
-
-curl -sS https://openrouter.ai/api/v1/rerank \
-  -H "Authorization: Bearer $OR_KEY" -H 'Content-Type: application/json' \
-  -d '{"model": "cohere/rerank-5-pro", "query": "teapot", "documents": ["A red bicycle leans on a fence.", "A blue teapot stands on a shelf."], "top_n": 1, "provider": {"zdr": true}}' \
-  | python3 -c 'import json, sys; print(json.load(sys.stdin)["results"][0]["index"])'
-```
-
-The first prints `3072`, the second `1`. Then the refusal: pick a model whose
-page at OpenRouter lists no zero-retention endpoint, and ask it for one token
-without asking for ZDR:
-
-```bash
-curl -sS -o /dev/null -w '%{http_code}\n' https://openrouter.ai/api/v1/chat/completions \
-  -H "Authorization: Bearer $OR_KEY" -H 'Content-Type: application/json' \
-  -d '{"model": "<a model with no ZDR endpoint>", "messages": [{"role": "user", "content": "Say ok."}], "max_tokens": 1}'
-```
-
-It must print an error status, not `200`. A `200` means the guardrail is not
-on this key: fix it and prove both again. Then the key into the Secret, and
-the prompt's copy gone:
+Only after all checks pass, stage the same approved key:
 
 ```bash
-sops set clusters/lab/knowledge/secret.sops.yaml '["data"]["OPENROUTER_API_KEY"]' \
-  "\"$(printf %s "$OR_KEY" | base64 | tr -d '\n')\""
-unset OR_KEY
+stage_secret clusters/lab/knowledge/secret.sops.yaml set_runtime_key OPENROUTER_API_KEY
 ```
 
-In the same commit, `KNOWLEDGE_ZDR_VERIFIED` to `"true"` in both
-`deployment.yaml` and `cronjob.yaml`. Nothing starts: `kubectl -n knowledge
-get pods` still lists the two stores only. Run these proofs again whenever the
-key or its guardrail changes; when one fails, Rollback, Emergency stop.
+In the same commit, set `KNOWLEDGE_ZDR_VERIFIED: "true"` in `deployment.yaml`
+and `cronjob.yaml`. The only running pods are still the stores. Reattest on
+any change to the account, guardrail, key, or provider implementation. If
+trust is in doubt, use the emergency stop before investigating.
 
 ## Step 4: Index the first source
 
-One source at a time; Outline here. Its key is a principal of its own that
-can read and cannot write: in Outline, an API key made by a user used for
-nothing else, with the Viewer role and access to the collections that may be
-searched. A source whose service cannot give such a key stays off (More
-sources).
+Use the scopes in the released `SOURCES.md`. Start with Outline: a dedicated
+Viewer and a scoped key for `/api/documents.list` and `/api/documents.info`,
+with access only to the approved collections. If the service cannot provide
+narrow enough read-only access, leave it off.
 
 ```bash
-read -rsp 'Outline key: ' SRC_KEY; echo
-sops set clusters/lab/knowledge/secret.sops.yaml '["data"]["OUTLINE_API_KEY"]' \
-  "\"$(printf %s "$SRC_KEY" | base64 | tr -d '\n')\""
-unset SRC_KEY
+stage_secret clusters/lab/knowledge/secret.sops.yaml set_runtime_key OUTLINE_API_KEY
 ```
 
-In the same commit, `KNOWLEDGE_SOURCES` to `outline` in both `deployment.yaml`
-and `cronjob.yaml`. After Flux applies it, one sync by hand (the schedule
-stays suspended):
+Set `KNOWLEDGE_SOURCES: outline` in both workload manifests in the same
+commit. Once applied, verify the schedule is suspended and there is no
+active or pending sync Job or leftover sync Pod. Keep other manual runs
+blocked operationally; `Forbid` is not a lock on hand-created Jobs. Start one:
 
 ```bash
 kubectl -n knowledge create job --from=cronjob/knowledge-sync knowledge-sync-first
-kubectl -n knowledge get job knowledge-sync-first -w
 ```
 
-It reaches `Complete` (`1/1`) within two hours, or fails at the deadline.
-Either way:
-
-```bash
-kubectl -n knowledge logs job/knowledge-sync-first --tail=50
-```
-
-One JSON event per line, counts and timings, and nothing from a document: no
-title, no text, no id. Anything else in the log is a fault in the image;
-stop and roll back.
+Require `Complete` within two hours and inspect only content-free run
+counters. Stop on errors, unexpected content in logs, or a nonzero exit. Do
+not enable the API before a successful run.
 
 ## Step 5: Start the API
 
-`replicas: 1` in `deployment.yaml`. After Flux applies it:
+Set `replicas: 1` in `deployment.yaml`. After Flux applies it, require the
+rollout to be ready, then forward the port to loopback:
 
 ```bash
-kubectl -n knowledge rollout status deploy/knowledge --timeout=5m
 kubectl -n knowledge port-forward deploy/knowledge 8080:8080
 ```
 
-and in another terminal:
+Require `200` from `/healthz`, and an auth rejection from `/v1/status`
+without a bearer. With the bearer, require `200` and only the approved
+source, nonzero document and passage counts, and the expected sync time:
 
 ```bash
-curl -fsS http://127.0.0.1:8080/healthz; echo
-curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/v1/status
-TOKEN="$(sops -d --extract '["data"]["KNOWLEDGE_TOKEN"]' clusters/lab/knowledge/secret.sops.yaml | base64 -d)"
-curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/status; echo
-unset TOKEN
+(
+  set +x
+  set -euo pipefail
+  key=$(sops decrypt --extract '["data"]["KNOWLEDGE_TOKEN"]' clusters/lab/knowledge/secret.sops.yaml 2>/dev/null | base64 -d)
+  [[ "$key" =~ ^[a-f0-9]{64}$ ]]
+  printf 'Authorization: Bearer %s\n' "$key" | curl -q --noproxy '*' -fsS --max-time 5 -H @- http://127.0.0.1:8080/v1/status
+)
 ```
 
-The second prints an error status: no token, no answer. The last lists
-`outline` alone, with `documents` and `passages` above zero and a
-`synced_at` from step 4.
+Close the forward when done.
 
 ## Step 6: Schedule the sync
 
-`suspend: false` in `cronjob.yaml`. After Flux applies it:
-
-```bash
-kubectl -n knowledge get cronjob knowledge-sync
-```
-
-`SUSPEND` reads `False`. After the next slot (06:40, 10:40, 14:40, 18:40 or
-22:40), `LAST SCHEDULE` shows it and `kubectl -n knowledge get jobs` lists a
-`Complete` run. `KnowledgeSyncStale` stays silent while runs succeed.
+Before changing `suspend` to `false`, check that every manual Job has
+finished and that no sync Pod is still active or terminating. After Flux
+applies the change, `kubectl -n knowledge get cronjob knowledge-sync` should
+show `SUSPEND` as `False`. Require a successful scheduled run at the next
+slot (06:40, 10:40, 14:40, 18:40 or 22:40) before proceeding.
 
 ## Step 7: Turn on the lab-mcp tools
 
-Last, and only with lab-mcp 0.4.0 merged: it brings the tools and lab-mcp's
-egress rule to this namespace. lab-mcp's own copy of the token, never shown:
+Only after the lab-mcp release with the knowledge tools and the API egress
+rule is installed. Stage the same bearer in lab-mcp's encrypted Secret
+without showing it:
 
 ```bash
-T="$(sops -d --extract '["data"]["KNOWLEDGE_TOKEN"]' clusters/lab/knowledge/secret.sops.yaml)"
-sops set clusters/lab/lab-mcp/secret.sops.yaml '["data"]["KNOWLEDGE_TOKEN"]' "\"$T\""
-unset T
+stage_secret clusters/lab/lab-mcp/secret.sops.yaml copy_mcp_bearer
 ```
 
-Both files keep base64 under `data`, so the value moves as it is. In the same
-commit, in `clusters/lab/lab-mcp/deployment.yaml`, the address and a bump of
-`lab-mcp/secret`:
+In the same commit, bump `lab-mcp/secret` in lab-mcp's `deployment.yaml` and
+set the explicit env value (no port, path or trailing slash):
 
 ```yaml
 - name: KNOWLEDGE_URL
   value: http://knowledge.knowledge.svc.cluster.local
 ```
 
-After Flux applies it and lab-mcp has restarted, restart the Hermes gateway
-on the machine the agent runs on, so the agent loads the new tools. `knowledge_status` lists
-`outline`; `knowledge_search` answers a question whose answer is in Outline,
-with relative links.
+Verify the new lab-mcp pod is ready, then restart the Hermes gateway so the
+agent discovers the tools. `knowledge_status` should list only the approved
+source; test `knowledge_search` with synthetic content and relative links.
 
 ## Step 8: Add the next source
 
-Step 4 again for each source: its read-only key into the Secret under its
-name (`PAPERLESS_API_TOKEN`, `KARAKEEP_API_KEY`, `VIKUNJA_API_TOKEN`), its
-name appended to `KNOWLEDGE_SOURCES` in both files (`outline,paperless`), one
-commit. Before the sync by hand, check that no scheduled run is going:
+One approved read-only principal at a time. Use the released `SOURCES.md`
+for API scopes and the applicable token variable (`PAPERLESS_API_TOKEN`,
+`KARAKEEP_API_KEY`, `VIKUNJA_API_TOKEN`). Vikunja needs `tasks/read_all`,
+`tasks/read_one` and `projects/read_one` to check project visibility and
+archive state, plus only the approved project shares. Do not grant writes.
 
-```bash
-kubectl -n knowledge get jobs
-```
-
-No job may be `Running`; then `create job --from` as in step 4 under a new
-name, and `/v1/status` (step 5) lists the new source with its counts. The
-next source waits until this one is done.
+Confirm no old manual sync is active or pending, and do not launch a manual
+Job with the schedule on. Add the key as in Step 4 and append the source to
+both `KNOWLEDGE_SOURCES` values in one commit. Wait for Flux, then the next
+successful scheduled Job made from the new template. If an older scheduled
+Job was already running, its completion is not evidence for the new source.
+Verify the new counts and sync time via Step 5 before adding another source.
 
 ## Rollback
 
-**Emergency stop**, one commit, when anything is in doubt: `KNOWLEDGE_URL`
-emptied in lab-mcp's `deployment.yaml`, `suspend: true` in `cronjob.yaml`,
-`replicas: 0` in `deployment.yaml`. Nothing then runs but the two idle stores.
-Restart the Hermes gateway so the agent drops the tools. If the provider is in doubt, also revoke the key
-at OpenRouter, which takes effect at once and needs no commit; a new key
-means step 3 again.
+### Emergency stop
 
-**Step by step**, each undone in reverse: the tools (7), the schedule (6),
-the API (5), the sources (`KNOWLEDGE_SOURCES: ""`), then the stores
-(`replicas: 0` for both, together). The approval and the backup target stay:
-the claims are kept, and the nightly backup still reads Postgres's.
+If provider trust is in doubt, **revoke the dedicated key at OpenRouter at
+once**, without waiting for GitOps. If revocation cannot be confirmed,
+arrange an immediate owner-controlled network cutoff before investigating.
+This stops future provider calls, not requests already accepted. Do not
+start any manual sync. Save the exact approved source set and prior service
+stage for later recovery (not keys or source content).
 
-**For good**, one commit back to the merged state: everything above, plus
-`KNOWLEDGE_ZDR_VERIFIED: "false"`, `knowledge/data-postgres-0` out of
-`BACKUP_TARGETS` (and its README row), and
-`clusters/lab/backup/restic-repo-knowledge.sops.yaml` and
-`clusters/lab/knowledge/secret.sops.yaml` deleted. After Flux applies it:
+In one GitOps commit: clear lab-mcp's `KNOWLEDGE_URL` if present, set the API
+replicas to zero and the sync schedule to `suspend: true`, and set both
+`KNOWLEDGE_SOURCES: ""` and `KNOWLEDGE_ZDR_VERIFIED: "false"` in **both**
+workload manifests. Keep both stores running and backed up if already on.
+Do not wait for GitOps to cut a suspect key. If urgent, the owner can suspend
+and scale the workloads temporarily before the reconcile, but these live
+changes are not durable. Verify Flux applied all stop settings.
+
+Suspending a CronJob does not stop previously created Jobs. Delete **all**
+sync Jobs, manual and scheduled, with foreground cascading:
 
 ```bash
-kubectl -n knowledge delete pvc data-postgres-0 storage-qdrant-0
+kubectl -n knowledge delete jobs -l app.kubernetes.io/name=knowledge-sync --cascade=foreground --timeout=3m
 ```
 
-Revoke the provider and source keys in their services. The restic snapshots
-of the claim stay until removed by hand (`clusters/lab/backup/README.md`, a
-volume dropped from `BACKUP_TARGETS`).
+Then check that no sync Job or Pod is left, including pending or terminating
+Pods, and no API Pod is left. Also check for any manual Job created outside
+the labeled template, and drain it too. If a schedule raced the stop, repeat
+after confirming the new template and suspension are live. Do not report
+stopped until these checks are clean. Restart the Hermes gateway after the
+lab-mcp rollout if discovery was enabled.
+
+```bash
+kubectl -n knowledge get jobs,pods
+```
+
+### Planned pause or retirement
+
+For a planned staged pause, clear discovery first, suspend the schedule and
+drain sync Jobs as above, scale the API down, clear sources, then withdraw
+approval. Never launch a manual Job during rollback. If both stores remain
+up, keep backup enabled. To stop both stores, first complete **Quiesce the
+knowledge backup** below, then set both replicas to zero. Scaling alone
+retains both PVCs; it does not authorize deletion.
+
+For retirement, use the same quiescence and obtain the separate destructive
+approval below. Leave both stores at zero. Remove the runtime Secret only
+when retiring it, not when rebuilding with the same credentials. Revoke
+unneeded provider and source keys; remove the unused MCP bearer through the
+lab-mcp process. Existing restic snapshots remain subject to backup retention;
+retirement of the claims does not erase those copies.
 
 ## Restore
 
-The two stores are restored together, by rebuilding both from the sources;
-never one alone, and never Postgres from restic under a Qdrant it did not
-produce. The same holds after a disaster: the sources come back first
-(`docs/runbooks/disaster-recovery.md`), then this. Outside 01:00 to 03:00, so
-the nightly backup never finds the claim missing:
+Rebuild both derived stores together from the sources; never pair a restored
+Postgres with an unrelated Qdrant. Bring the source services back first if
+needed. A tested point-in-time restore of the Postgres backup is a separate
+procedure, not a substitute for this rebuild. Use the emergency stop and
+record the exact previously approved sources and prior service stage. Then:
 
-1. The emergency stop above.
-2. `replicas: 0` for both stores, one commit. After Flux applies it:
+### Quiesce the knowledge backup
+
+1. While the claims and stores still exist, record the last verified
+   nonempty backup for the exact Postgres path using Step 2 (ID, time and
+   counts). Verify it is still in the repository. Record each PVC's name/UID,
+   bound PV name/UID, storage class, reclaim policy, and that no backup exists
+   for the derived Qdrant claim. For a missing or unproven backup, stop;
+   escalate any decision to proceed with probable loss explicitly to the owner.
+2. Remove only `knowledge/data-postgres-0` and its README row, and remove
+   only `clusters/lab/backup/restic-repo-knowledge.sops.yaml`, in one GitOps
+   change. Confirm the live driver CronJob's Pod template no longer names
+   either knowledge claim, including via any extra target list. Do not
+   suspend or change the global backup schedule. Prevent any manual or
+   replayed backup with the old target list until recreation and re-enrollment.
+3. Check all `backup` namespace driver Jobs **and Pods**, including manual
+   runs, pending Pods and Jobs not counted under CronJob `ACTIVE`. Wait for
+   every old-template run that could still name this target to finish/exit;
+   ensure no such Job can retry or start later. A new-template backup of
+   other namespaces can continue. Check again after the drain and before
+   deletion. A wall-clock exclusion is not evidence.
+4. In `knowledge`, verify there is no target backup Job, restic Pod, clone PVC
+   or VolumeSnapshot left for either claim (driver names start `bk-` and have
+   the claim name and target hash; inspect owners and snapshot source rather
+   than guessing). Also verify there is no remaining bound snapshot content
+   or other backup artifact that could hold either volume. If anything is
+   left or unclear, stop and resolve it under the backup runbook before
+   continuing. Protect this target exclusion until both new claims are bound
+   and usable; do not affect another namespace's backup.
+
+### Destructive decision and rebuild
+
+1. After backup quiescence and sync/API shutdown, set both StatefulSet
+   replicas to zero and confirm both Pods are gone, neither PVC is mounted,
+   both storage identities still match the recorded ones, and no relevant
+   backup resources reappeared. Have the owner explicitly approve deleting
+   **these two PVCs** with the recorded backup evidence and consequences:
+   the Ceph volumes can be destroyed, Qdrant has no backup, index/sync state
+   will be lost, and reindexing incurs provider costs. Do not treat a restore
+   or retirement request as this confirmation.
+2. Only after that confirmation, delete the two named claims (never the
+   namespace or a selector). Wait for deletion, check reclaim completion for
+   the old PVs, and do not reuse them accidentally. For retirement, stop here.
 
 ```bash
-kubectl -n knowledge get pods
 kubectl -n knowledge delete pvc data-postgres-0 storage-qdrant-0
 ```
 
-   The first must list no pod before the second.
-3. `replicas: 1` for both stores, one commit; step 1's checks. Postgres
-   initialises an empty claim with the password already in the Secret.
-4. A sync by hand as in step 4 (every source in `KNOWLEDGE_SOURCES` in one
-   run). It embeds everything again, at the provider's price.
-5. The emergency stop undone: API, then schedule, then `KNOWLEDGE_URL`, with
-   steps 5 to 7's checks.
+3. Restore `replicas: 1` for both stores together, keeping source/approval
+   gates off, the API down and the sync suspended. Once Flux applies it,
+   verify new PVC/PV identities and Step 1's authenticated store checks.
+4. Re-enroll **only** the Postgres target and its encrypted backup Secret
+   using Step 2. Require a fresh, nonempty, target-specific saved snapshot
+   from the newly initialized claim before touching provider or source gates;
+   an old snapshot with the same path does not count.
+5. Reattest the provider using Step 3 (replace any revoked key). Restore exactly
+   the previously approved source list to both workloads, after rechecking
+   credentials and visibility, and run one manual sync with scheduling still
+   suspended. Verify success. Restore the prior API, schedule and discovery
+   stage in that order, with Steps 5–7's checks. Do not automatically expand
+   the source set or turn on something that was off before the incident.
 
 ## Monitoring
 
-- **Alerts:** `KnowledgeSyncStale` (`clusters/lab/knowledge/alerts.yaml`):
-  the schedule is on and no run has succeeded in a day. Already there:
-  `KubeJobFailed` for a failed run, `KubeQuotaAlmostFull` /
-  `KubeQuotaFullyUsed` / `KubeQuotaExceeded` for the quota,
-  `KubeContainerWaiting` for a pod that cannot start.
-- **State:** `kubectl -n knowledge get pods,cronjob,jobs,pvc`.
-- **Logs:** `kubectl -n knowledge logs job/<run>` or
-  `kubectl -n knowledge logs deploy/knowledge`; in Grafana, Loki's
-  `{namespace="knowledge"}`; in ClickHouse, the raw logs. Events carry no
-  content, so a failure says which step and how often, not which document.
-- **Spend:** the key's page at OpenRouter. The cap stops calls when reached;
-  the sync then fails, which fires `KubeJobFailed`.
+- **Alerts:** `KnowledgeSyncStale` is quiet when suspended. If enabled with
+  no recorded success it fires after 6 hours continuously pending. With a
+  recorded success it becomes pending at 24 hours since that success, then
+  fires 6 hours later (at least 30 hours since success). A missing success
+  metric is treated as no recorded success. The existing `KubeJobFailed`,
+  quota and container waiting rules cover their own conditions.
+- **State:** `kubectl -n knowledge get pods,cronjob,jobs,pvc`. Report only
+  content-free sync counters and timings in a troubleshooting session.
+- **Spend:** check the dedicated key's budget. A spent key or failed policy
+  probe is not permission to increase spend or loosen the guardrail.
 
 ## More sources
 
-The four sources are the only names `KNOWLEDGE_SOURCES` accepts. Another is,
-in order: an adapter in `images/knowledge` and a release; a read-only
-principal in the service; a door in its namespace (only where its policy
-already lists callers) and a rule in `knowledge-egress`; the names in
-`tests/knowledge-manifests`; then step 8. A source whose service gives no
-read-only key waits. Data with a different audience than lab-mcp's, or held
-only in the warehouse, is a separate decision with its own ADR.
+The four built-in sources are the only accepted names. A new kind requires a
+released adapter, a narrowly scoped read-only principal, and the minimal
+network-policy door before Step 8. An index with a different audience or new
+kind of private material is a separate decision, not a source-list edit.

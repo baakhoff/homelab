@@ -81,11 +81,11 @@ spec:
               memory: 512Mi
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "knowledge", "-d", "knowledge"]
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "knowledge", "-d", "knowledge"]
             periodSeconds: 10
           livenessProbe:
             exec:
-              command: ["pg_isready", "-U", "knowledge", "-d", "knowledge"]
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "knowledge", "-d", "knowledge"]
             periodSeconds: 30
             failureThreshold: 6
           volumeMounts:
