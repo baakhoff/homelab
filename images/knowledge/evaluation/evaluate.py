@@ -53,6 +53,15 @@ def label(row):
     return identifier(row["qid"]), (language, relevant)
 
 
+def question(row):
+    fields(row, "qid", "query")
+    query = row["query"]
+    require(isinstance(query, str) and 0 < len(query.strip()) <= 512, "invalid query")
+    query = query.strip()
+    query.encode("utf-8")  # Reject escaped surrogate code points before use.
+    return identifier(row["qid"]), query
+
+
 def ranked(row):
     fields(row, "qid", "latency_ms", "hits")
     elapsed = row["latency_ms"]

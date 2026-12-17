@@ -105,3 +105,72 @@ def test_both_runs_require_all_labels(tmp_path):
         result = cli("evaluate.py", labels, before, after)
         assert result.returncode == 2 and not result.stdout
         assert "query IDs do not match labels" in result.stderr
+
+
+def test_lexical_baseline_prefers_exact_id_and_handles_unicode(tmp_path):
+    corpus = jsonl(tmp_path / "corpus", [
+        {**ref("other"), "title": "ZX-19 ZX-19", "text": "The code ZX-19 is a reference."},
+        {**ref("ZX-19", "paperless"), "title": "Ведомость", "text": "Синяя печать."},
+        {**ref("A-1"), "title": "Печать", "text": "Запасная печать."},
+        {**ref("B-1"), "title": "Печать", "text": "Запасная печать."},
+    ])
+    questions = jsonl(tmp_path / "questions", [
+        {"qid": "exact", "query": "Find zx-19"},
+        {"qid": "unicode", "query": "ПЕЧАТЬ"},
+        {"qid": "miss", "query": "쑥"},
+    ])
+    for mode in ("words", "trigrams"):
+        result = cli("baseline.py", corpus, questions, "--mode", mode, "--limit", 2)
+        assert result.returncode == 0, result.stderr
+        rows = {row["qid"]: row for row in map(json.loads, result.stdout.splitlines())}
+        assert set(rows) == {"exact", "unicode", "miss"}
+        assert rows["exact"]["hits"][0] == ref("ZX-19", "paperless")
+        assert rows["unicode"]["hits"] == [ref("A-1"), ref("B-1")]
+        assert rows["miss"]["hits"] == []
+        assert all(row["latency_ms"] >= 0 for row in rows.values())
+        assert "Запасная" not in result.stdout and "Find" not in result.stdout
+
+
+def test_lexical_baseline_modes_have_different_rankings(tmp_path):
+    corpus = jsonl(tmp_path / "corpus", [
+        {**ref("only"), "title": "Печати", "text": ""},
+    ])
+    questions = jsonl(tmp_path / "questions", [{"qid": "q", "query": "печатями"}])
+    for mode, hits in (("words", []), ("trigrams", [ref("only")])):
+        result = cli("baseline.py", corpus, questions, "--mode", mode)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["hits"] == hits
+
+
+def test_bundled_synthetic_benchmark_runs_end_to_end(tmp_path):
+    data = EVAL / "synthetic"
+    corpus = {(row["source"], row["id"]): row for row in
+              map(json.loads, (data / "corpus.jsonl").read_text(encoding="utf-8").splitlines())}
+    labels = list(map(json.loads, (data / "labels.jsonl").read_text(encoding="utf-8").splitlines()))
+    by_qid = {row["qid"]: row for row in labels}
+    assert by_qid["en-cross"]["language"] == "en"
+    assert by_qid["ru-cross"]["language"] == "ru"
+    for row in labels:
+        for ref_ in row["relevant"]:
+            assert (ref_["source"], ref_["id"]) in corpus
+    runs = []
+    for mode in ("words", "trigrams"):
+        args = [data / "corpus.jsonl", data / "questions.jsonl", "--mode", mode]
+        result = cli("baseline.py", *args)
+        second = cli("baseline.py", *args)
+        assert result.returncode == second.returncode == 0, result.stderr
+        rankings = lambda raw: {r["qid"]: r["hits"] for r in map(json.loads, raw.splitlines())}
+        hits = rankings(result.stdout)
+        assert hits == rankings(second.stdout)
+        assert hits["en-id"][0] == by_qid["en-id"]["relevant"][0]
+        assert all(ref_ not in hits["en-cross"] for ref_ in by_qid["en-cross"]["relevant"])
+        assert all(ref_ not in hits["ru-cross"] for ref_ in by_qid["ru-cross"]["relevant"])
+        path = tmp_path / mode
+        path.write_text(result.stdout, encoding="utf-8")
+        runs.append(path)
+    result = cli("evaluate.py", data / "labels.jsonl", *runs)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["overall"]["baseline"]["count"] == len(labels)
+    assert {"en", "ru", "sr-Latn", "sr-Cyrl", "kk"} == report["by_language"].keys()
+    assert result.stdout == cli("evaluate.py", data / "labels.jsonl", *runs).stdout
