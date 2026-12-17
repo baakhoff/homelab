@@ -21,6 +21,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from knowledge import __main__ as server_entrypoint
 from knowledge import api, config, passages, retrieval, sources, storage, sync
 from knowledge import provider as prov
 from knowledge.config import Settings
@@ -107,6 +108,22 @@ def run_sync(deps, *args) -> int:
 
 
 @contextmanager
+def fresh_entrypoint_logging(monkeypatch):
+    """Let logging.basicConfig run as at process startup, not behind pytest's handlers."""
+    root, knowledge = logging.getLogger(), logging.getLogger("knowledge")
+    levels = root.level, knowledge.level
+    with monkeypatch.context() as isolated:
+        isolated.setattr(root, "handlers", [])
+        try:
+            yield
+        finally:
+            for handler in root.handlers:
+                handler.close()
+            root.setLevel(levels[0])
+            knowledge.setLevel(levels[1])
+
+
+@contextmanager
 def serving(deps):
     app = api.create_app(Settings.from_env(os.environ), deps, rate_per_minute=6000, burst=1000)
     with running(app) as url, httpx.Client(base_url=url, headers={"Authorization": f"Bearer {TOKEN}"},
@@ -179,6 +196,75 @@ def test_the_routes_refuse_every_other_destination(world):
 
 
 # -- the whole path -------------------------------------------------------------------
+
+@pytest.mark.parametrize("surface", ["embedding", "catalog", "point", "search", "retrieve"])
+def test_title_link_metadata_is_stripped_on_every_surface(world, stores, monkeypatch, surface):
+    open_gates(monkeypatch, "paperless")
+    title = "Guide https://files.example/manual"
+    raw_title = title + "?hint=title-query-canary#title-fragment-canary"
+    body = "Synthetic compass calibration."
+    doc_id = world.paperless(26091, raw_title, body)
+    deps = production(transport=world.routes)
+    assert run_sync(deps) == 0
+    # The adapter also prepends the raw title to its body; that copy must be cleaned too.
+    passage = f"{title}\n\n{title}\n\n{body}"
+
+    if surface == "embedding":
+        assert world.embedded() == [f"{title}\n\n{passage}"]
+    elif surface == "catalog":
+        vector = deps.provider().embed([body])[0]
+        with stores.store() as store:
+            (row,) = store.search(["paperless"], body, vector, 3)
+        assert row["title"] == title and row["text"] == passage
+        original = deps.sources(["paperless"])["paperless"].get(doc_id)
+        assert original["title"] == raw_title and row["fingerprint"] == storage.fingerprint(original)
+    elif surface == "point":
+        generation, = stores.generations("paperless")
+        key = store_module.passage_key(store_module.EMBEDDING_MODEL, "paperless", doc_id, title, passage)
+        point = str(store_module.point_id(key, generation))
+        stored = stores.qdrant("POST", "/points", {"ids": [point], "with_vector": ["bm25"], "with_payload": ["text"]})
+        assert [p["id"] for p in stored] == [point]
+        actual, expected = stored[0]["vector"]["bm25"], store_module.sparse.encode(f"{title}\n\n{passage}")
+        assert actual["indices"] == expected["indices"]
+        assert actual["values"] == pytest.approx(expected["values"])
+    else:
+        with serving(deps) as client:
+            (hit,) = hits(ask(client, surface, "compass calibration"))
+        assert hit["title"] == title and hit["text"] == passage
+        if surface == "retrieve":
+            assert world.reranked() == [passage]
+
+
+def test_edit_to_stripped_title_metadata_still_fails_freshness(world, stores, monkeypatch):
+    open_gates(monkeypatch, "paperless")
+    raw_title = "Guide https://files.example/manual?hint=first-canary"
+    doc_id = world.paperless(26091, raw_title, "Synthetic compass calibration.")
+    deps = production(transport=world.routes)
+    assert run_sync(deps) == 0
+    with serving(deps) as client:
+        assert [h["id"] for h in hits(ask(client, "search", "compass calibration"))] == [doc_id]
+        world.forget()
+        world.records["paperless"][doc_id]["title"] = raw_title.replace("first", "second")
+        for route in ("search", "retrieve"):
+            assert hits(ask(client, route, "compass calibration")) == []
+        assert not world.reranked()
+
+
+@pytest.mark.parametrize("title", [
+    "![](https://files.example/manual?hint=removed-title-canary)", "data:text/plain,empty%20title%20canary",
+])
+def test_a_title_cleaned_to_empty_never_falls_back_to_raw_text(world, stores, monkeypatch, title):
+    open_gates(monkeypatch, "paperless")
+    body = "Synthetic compass calibration."
+    world.paperless(26091, title, body)
+    deps = production(transport=world.routes)
+    assert run_sync(deps) == 0
+    assert world.embedded() == [body]
+    with serving(deps) as client:
+        for route in ("search", "retrieve"):
+            (hit,) = hits(ask(client, route, "compass calibration"))
+            assert hit["title"] == "" and hit["text"] == body
+
 
 def test_sync_then_search_and_retrieve_over_http(lab, caplog):
     world, deps, ids = lab
@@ -279,6 +365,79 @@ def test_a_task_in_a_project_archived_after_sync_reaches_neither_rerank_nor_answ
 
 
 # -- failures -------------------------------------------------------------------------
+
+def malformed_paperless_detail(world, monkeypatch, doc_id):
+    answer = world.answer
+
+    def malformed(call):
+        # Let the client read the full body before rejecting it. Returning
+        # HTTP 503 here can race the loopback server's body write and print
+        # a BrokenPipe traceback from the fixture, not the entrypoint.
+        if call["service"] == "paperless" and call["path"] == f"/api/documents/{doc_id}/":
+            return 200, {"error": "synthetic outage"}, {}
+        return answer(call)
+
+    monkeypatch.setattr(world, "answer", malformed)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_sync_entrypoint_logs_events_not_source_paths_or_cursors(world, stores, monkeypatch, capsys, fail):
+    open_gates(monkeypatch, "paperless,karakeep")
+    doc_id = world.paperless(26097, "Synthetic chart", "Compass calibration.")
+    monkeypatch.setattr(sources.Karakeep, "page", 1)
+    for i in range(2):
+        world.karakeep(f"bookmark-log-canary-{i}", "Notebook", "Synthetic notes.", "More notes.")
+    if fail:
+        malformed_paperless_detail(world, monkeypatch, doc_id)
+    deps = production(transport=world.routes)
+
+    with fresh_entrypoint_logging(monkeypatch):
+        assert run_sync(deps) == int(fail)
+
+    assert world.seen("paperless", f"/api/documents/{doc_id}/")
+    assert [r["query"].get("cursor") for r in world.seen("karakeep", "/api/v1/bookmarks")] == [None, "c1"]
+    stderr = capsys.readouterr().err
+    markers = (f"/api/documents/{doc_id}/", "cursor=c1", "bookmark-log-canary", "HTTP Request", "synthetic outage")
+    assert not [s for s in markers if s in stderr]
+    events = [json.loads(line) for line in stderr.splitlines()]
+    assert [e["event"] for e in events] == ["sync_source", "sync_source", "sync"]
+    assert events[-1]["outcome"] == ("failed" if fail else "ok")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_api_entrypoint_logs_events_not_source_paths_or_raw_diagnostics(world, stores, monkeypatch, capsys, fail):
+    open_gates(monkeypatch, "paperless")
+    doc_id = world.paperless(26097, "Synthetic chart", "Compass calibration.")
+    deps = production(transport=world.routes)
+    # Seed a snapshot before observing API startup and requests as a fresh process would.
+    with fresh_entrypoint_logging(monkeypatch):
+        assert run_sync(deps) == 0
+    capsys.readouterr()
+    world.forget()
+    if fail:
+        malformed_paperless_detail(world, monkeypatch, doc_id)
+
+    def serve(app):
+        with running(app) as url, httpx.Client(base_url=url, headers={"Authorization": f"Bearer {TOKEN}"},
+                                               trust_env=False, timeout=60) as client:
+            response = ask(client, "search", "compass calibration")
+            if fail:
+                assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
+                logging.getLogger("uvicorn.error").error("raw server log canary")
+            else:
+                assert [h["id"] for h in hits(response)] == [doc_id]
+
+    with fresh_entrypoint_logging(monkeypatch):
+        assert server_entrypoint.main(deps=deps, serve=serve) == 0
+
+    assert world.seen("paperless", f"/api/documents/{doc_id}/")
+    stderr = capsys.readouterr().err
+    markers = (f"/api/documents/{doc_id}/", "HTTP Request", "synthetic outage", "raw server log canary")
+    assert not [s for s in markers if s in stderr]
+    events = [json.loads(line) for line in stderr.splitlines()]
+    assert [e["event"] for e in events] == ["start", "api"]
+    assert events[-1]["outcome"] == ("unavailable" if fail else "ok")
+
 
 @pytest.mark.parametrize("failing", ["outline.get", "openrouter.embed", "openrouter.zdr"])
 def test_a_failing_dependency_stops_the_request(lab, failing):

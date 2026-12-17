@@ -9,6 +9,7 @@ import urllib.parse
 import uuid
 from typing import NamedTuple
 
+from knowledge.passages import clean_title
 from knowledge.storage import catalog, sparse
 from knowledge.storage.common import (
     DIMENSION,
@@ -113,6 +114,8 @@ def prepare(source: str, doc: dict) -> Prepared | None:
     if (not _ID.fullmatch(doc_id) or len(title) > 256 or not _safe_url(url) or not _timestamp(updated_at)
             or not isinstance(chunks, list)):
         raise StoreInvalid("invalid document")
+    # Keep the fingerprint over the original adapter fields, not the display title.
+    title = clean_title(title)
     points = {}
     for chunk in chunks:
         if not isinstance(chunk, str) or not chunk.strip() or len(chunk) > MAX_CHUNK:

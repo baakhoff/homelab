@@ -1,11 +1,15 @@
 """Retrieval: store candidates are re-read live before anything leaves the service."""
 import math
+import sys
+import weakref
+from dataclasses import replace
 
 import pytest
 
 import fakes
 from knowledge import retrieval
 from knowledge.deps import Deps
+from knowledge.passages import prepare
 from knowledge.retrieval import Unavailable, find, status
 
 
@@ -96,6 +100,61 @@ def test_each_document_is_read_once_and_rechecks_are_bounded(world):
     result = find(deps, "common word", ["outline"], 10, rerank=True)
     assert len(outline.gets) == len(set(outline.gets)) <= retrieval.MAX_RECHECKS
     assert result.checked == len(outline.gets)
+
+
+@pytest.mark.parametrize("retained", ["body", "noncandidate passage"])
+def test_reading_the_next_document_releases_unneeded_text(world, monkeypatch, retained):
+    deps, outline, _, store, _ = world
+    docs = {str(i): fakes.document(id=str(i), text=f"# Kept\n\nMatched {i}.\n\n# Other\n\nNoncandidate {i}.")
+            for i in range(3)}
+    store.override = [{"source": "outline", "id": doc["id"], "text": prepare(doc).passages[0],
+                       "score": 1.0, "fingerprint": fakes.fingerprint(doc)} for doc in docs.values()]
+    body_refs = {key: sys.getrefcount(doc["text"]) for key, doc in docs.items()}
+    others = []
+    observed = []
+
+    class Passage(str):
+        pass  # weak references let us check retention without keeping the generated text alive
+
+    def observed_prepare(doc):
+        prepared = prepare(doc)
+        matching, other = prepared.passages
+        tracked = Passage(other)
+        others.append(weakref.ref(tracked))
+        return replace(prepared, passages=[matching, tracked])
+
+    def get(doc_id):
+        observed.append({"body": any(sys.getrefcount(d["text"]) > body_refs[k] for k, d in docs.items()),
+                         "noncandidate passage": any(ref() is not None for ref in others)})
+        return dict(docs[doc_id])
+
+    monkeypatch.setattr(outline, "get", get)
+    monkeypatch.setattr(retrieval, "prepare", observed_prepare)
+    result = find(deps, "matched", ["outline"], 3, rerank=False)
+    assert (result.checked, result.dropped, len(result.hits)) == (3, 0, 3)
+    assert [o[retained] for o in observed] == [False, False, False]
+
+
+@pytest.mark.parametrize("stale_position", [0, 3])
+def test_interleaved_candidates_each_need_the_live_fingerprint(world, stale_position):
+    deps, outline, _, store, provider = world
+    net, ups = outline.docs["net"], outline.docs["ups"]
+    net["text"] = "# A\n\nFirst.\n\n# B\n\nSecond.\n\n# C\n\nThird."
+    first, second, stale = prepare(net).passages
+    (interleaved,) = prepare(ups).passages
+
+    def candidate(doc, text, score):
+        return {"source": doc["source"], "id": doc["id"], "text": text,
+                "score": score, "fingerprint": fakes.fingerprint(doc)}
+
+    store.override = [candidate(net, first, 6), candidate(ups, interleaved, 5), candidate(net, second, 4),
+                      candidate(net, first, 2)]
+    store.override.insert(stale_position, {**candidate(net, stale, 7), "fingerprint": "old"})
+    result = find(deps, "synthetic", ["outline"], 3, rerank=True)
+    assert outline.gets == ["net", "ups"]
+    assert provider.reranked[0][1] == [first, interleaved, second]
+    assert [h["text"] for h in result.hits] == [first, interleaved, second]
+    assert (result.candidates, result.checked, result.dropped) == (5, 2, 2)
 
 
 def test_search_returns_at_most_limit_hits_in_descending_order(world):

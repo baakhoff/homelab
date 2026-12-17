@@ -39,6 +39,15 @@ class Result:
     dropped: int = 0
 
 
+@dataclass
+class _Live:
+    title: str
+    url: str
+    updated_at: str
+    fingerprint: str
+    matching: set[str]
+
+
 def _real(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
@@ -90,7 +99,12 @@ def _verify(deps: Deps, adapters: dict, candidates: list[dict], result: Result) 
     """Re-read each candidate's document once (at most MAX_RECHECKS) and keep what still holds."""
     if not isinstance(adapters, dict) or not all(c["source"] in adapters for c in candidates):
         raise Unavailable("source")
-    live: dict[tuple[str, str], tuple[dict, set[str]] | None] = {}
+    wanted: dict[tuple[str, str], dict[str, set[str]]] = {}
+    for c in candidates:
+        key = (c["source"], c["id"])
+        wanted.setdefault(key, {}).setdefault(c["fingerprint"], set()).add(c["text"])
+
+    live: dict[tuple[str, str], _Live | None] = {}
     out, seen = [], set()
     for c in candidates:
         key = (c["source"], c["id"])
@@ -98,32 +112,41 @@ def _verify(deps: Deps, adapters: dict, candidates: list[dict], result: Result) 
             if len(live) >= MAX_RECHECKS:
                 result.dropped += 1
                 continue
-            live[key] = _reread(deps, adapters[c["source"]], c)
+            live[key] = _reread(deps, adapters[key[0]], key, wanted[key])
             result.checked += 1
         entry = live[key]
-        if entry is None or c["text"] not in entry[1] or (*key, c["text"]) in seen:
+        identity = (*key, c["text"])
+        if (entry is None or c["fingerprint"] != entry.fingerprint or c["text"] not in entry.matching
+                or identity in seen):
             result.dropped += 1
             continue
-        seen.add((*key, c["text"]))
-        doc = entry[0]
-        out.append({"source": doc["source"], "id": doc["id"], "title": " ".join(doc["title"].split()),
-                    "text": c["text"], "url": doc["url"], "updated_at": doc["updated_at"],
+        seen.add(identity)
+        out.append({"source": key[0], "id": key[1], "title": entry.title,
+                    "text": c["text"], "url": entry.url, "updated_at": entry.updated_at,
                     "score": float(c["score"])})
     return out
 
 
-def _reread(deps: Deps, adapter, candidate: dict) -> tuple[dict, set[str]] | None:
-    """The live document and its passages, or None when it is gone, changed or excluded."""
-    doc = _call("source", adapter.get, candidate["id"])
+def _reread(deps: Deps, adapter, key: tuple[str, str], wanted: dict[str, set[str]]) -> _Live | None:
+    """Keep only live metadata and exact candidate passages; release the body before the next read."""
+    source, doc_id = key
+    doc = _call("source", adapter.get, doc_id)
     if doc is None:
         return None
     try:
-        check_document(doc, candidate["source"])
+        check_document(doc, source)
     except ContractError:
         return None
-    if doc["id"] != candidate["id"] or _call("source", deps.fingerprint, doc) != candidate["fingerprint"]:
+    if doc["id"] != doc_id:
         return None
-    return doc, set(prepare(doc).passages)
+    fingerprint = _call("source", deps.fingerprint, doc)
+    if not isinstance(fingerprint, str) or fingerprint not in wanted:
+        return None
+    prepared = prepare(doc)
+    matching = wanted[fingerprint].intersection(prepared.passages)
+    if not matching:
+        return None
+    return _Live(prepared.title, doc["url"], doc["updated_at"], fingerprint, matching)
 
 
 def _check_order(order: object, count: int, limit: int) -> list[tuple[int, float]]:

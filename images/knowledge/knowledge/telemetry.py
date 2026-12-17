@@ -32,8 +32,12 @@ _log = logging.getLogger("knowledge")
 
 
 def configure() -> None:
-    """Write events, and the server's own lines, to stderr one message per line."""
-    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
+    """At standalone startup, write only fixed-field telemetry to stderr."""
+    handler = logging.StreamHandler(sys.stderr)
+    # Filter on the handler: ancestor logger levels do not filter propagated records.
+    handler.addFilter(lambda record: record.name == _log.name)
+    logging.basicConfig(level=logging.WARNING, format="%(message)s", handlers=[handler])
+    _log.setLevel(logging.INFO)
 
 
 def emit(event: str, **fields: object) -> None:

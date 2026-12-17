@@ -38,7 +38,13 @@ _BOUNDARIES = tuple(re.compile(p) for p in (
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _IMAGE = re.compile(r"!\[([^\]\n]*)\]\([^)\n]*\)")
-_DATA_URI = re.compile(r"data:[\w/+.-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=]*")
+# Recognize an inline URI, not a label like "data: rows" or a URL path component.
+_DATA_TOKEN = r"[A-Za-z0-9!#$%&*+.^_`|~-]+"
+_DATA_CHARS = r"[^\s<>\"'()\[\]{}]"
+_DATA_URI = re.compile(
+    rf"(?<![\w/-])data:(?:{_DATA_TOKEN}/{_DATA_TOKEN})?(?:;{_DATA_TOKEN}={_DATA_TOKEN})*(?:;base64)?,"
+    rf"(?:{_DATA_CHARS}+|\({_DATA_CHARS}*\))*", re.I,
+)
 # A web link keeps its scheme, host and path; credentials, query and fragment go.
 _LINK = re.compile(r"((?:https?|ftp)://)(?:[^\s/?#@]*@)?([^\s?#<>()\[\]\"']*)(?:[?#][^\s<>()\[\]\"']*)?", re.I)
 
@@ -72,6 +78,7 @@ class Prepared:
     """The passages of one document, or why it has none."""
     passages: list[str]
     reason: str | None  # None, "secret", "empty" or "too_many_passages"
+    title: str = ""
 
 
 class ContractError(ValueError):
@@ -119,8 +126,18 @@ def check_document(doc: object, source: str) -> None:
 def clean(text: str) -> str:
     """Normalise text for indexing and strip what should never be indexed."""
     text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
-    text = _LINK.sub(r"\1\2", _DATA_URI.sub("", _IMAGE.sub(r"\1", _CONTROL.sub("", text))))
+    text = _DATA_URI.sub("", _CONTROL.sub("", text))
+    text = _LINK.sub(r"\1\2", _IMAGE.sub(r"\1", text))
     return "\n".join(line.rstrip() for line in text.split("\n")).strip()
+
+
+def _bounded_title(cleaned: str) -> str:
+    return " ".join(cleaned.split())[:MAX_TITLE_CHARS].rstrip()
+
+
+def clean_title(title: str) -> str:
+    """Canonical title for storage and display, cleaned before bounding."""
+    return _bounded_title(clean(title))
 
 
 def prepare(doc: dict) -> Prepared:
@@ -128,12 +145,13 @@ def prepare(doc: dict) -> Prepared:
     title, text = clean(doc["title"]), clean(doc["text"])
     if _SECRET_TITLE.fullmatch(title) or _SECRET.search(title) or _SECRET.search(text):
         return Prepared([], "secret")
+    title = _bounded_title(title)
     out = chunk(title, text)
     if not out:
         return Prepared([], "empty")
     if len(out) > MAX_PASSAGES_PER_DOCUMENT:
         return Prepared([], "too_many_passages")
-    return Prepared(out, None)
+    return Prepared(out, None, title)
 
 
 def chunk(title: str, text: str) -> list[str]:

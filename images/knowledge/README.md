@@ -80,12 +80,14 @@ OpenAPI, docs or metrics route.
 For each request the service embeds the query, asks the stores for up to
 3 candidates per wanted hit (6 for `retrieve`, at most 60), and re-reads
 each candidate's document from its source, once per document and at most
-30 documents. A candidate is kept only when the live record still exists,
-matches the adapter contract, has the fingerprint the index holds, is not
-excluded (below), and still yields that exact passage. The hit's title,
-link and timestamp come from the live record. Only kept passages reach the
-reranker. A dependency that fails, or answers outside its contract, makes
-the request a 503 with no content.
+30 documents. Each candidate must match the fingerprint of the live
+record's six original adapter fields and an exact regenerated passage.
+The record must still exist, meet the adapter contract and pass the
+exclusions below. Between reads, the service retains only hit metadata
+and matching candidate passages, not entire bodies or all their passages.
+The hit's cleaned title, link and timestamp come from the live record.
+Only kept passages reach the reranker. A dependency that fails, or
+answers outside its contract, makes the request a 503 with no content.
 
 A source that answers 403 or 404 on a re-read is treated as "gone" and the
 passage is dropped. A 403 shows only that this one read was refused. It does
@@ -112,17 +114,30 @@ no store and does no re-reads.
 
 ### Passages and exclusions
 
-Text is cut along its Markdown headings (outside code fences). Each
-passage starts with the title and heading path, then up to 1,600
-characters in total, split at paragraph, line, sentence (Latin, Cyrillic
-and CJK punctuation) or word boundaries, with about 200 characters of
-overlap; text with no boundary at all is cut hard, and nothing is dropped.
-Empty sections give nothing and a repeated passage is kept once.
+Text is cut at Markdown headings outside code fences. The title and
+heading path are context, capped together at 300 characters; a longer
+prefix ends in an ellipsis and omits the heading tail. Empty sections do
+not produce their own passages. Each passage fits within 1,600 characters
+including context. The cleaned body is split at paragraph, line, sentence
+(Latin, Cyrillic and CJK punctuation) or word boundaries, with up to about
+200 characters of overlap. Text without a boundary is cut hard, not
+truncated at the end of the body. Duplicate passages are kept once.
 
-Before cutting, links lose credentials, queries and fragments, images keep
-their alt text, inline `data:` content and control characters go. A record
-is not indexed when it holds a common credential format (private keys,
-cloud and Git host tokens, chat bot tokens, JWTs, `password: ...`-style
+Before cutting, recognized web and FTP links lose credentials, queries
+and fragments; recognized Markdown images keep their alt text. The cleaner
+also removes control characters and recognizes inline `data:` URI tokens
+with plain, percent-encoded or base64 payloads, including when the media
+type is omitted. It does not decode the payload or parse all HTML and
+Markdown. Whitespace, quotes and markup delimiters can end a match; split,
+obfuscated or malformed forms may not be removed, and adjacent punctuation
+may be treated as part of the URI.
+
+The same cleaned title, capped at 256 characters after cleaning, is used
+for passage context, the catalog, dense and sparse indexing, and API hits.
+An empty cleaned title stays empty. Passage keys use this title so sync
+does not reuse an embedding for different input. A record is not indexed
+when its cleaned text or title matches a common credential format (private
+keys, cloud and Git host tokens, chat bot tokens, JWTs, `password: ...`-style
 assignments with a real-looking value) or is titled as a secret store
 ("Passwords", "API keys", "Recovery codes"). The match is deliberately
 narrow so that text about passwords stays searchable; it is a safety net,
@@ -130,11 +145,12 @@ not a guarantee. Keep secrets out of the indexed sources.
 
 ## Logs
 
-Every request and every sync source logs one JSON line of fixed words and
-counters, for example
+Each handled status, search or retrieve request, and each source processed
+by sync, logs a JSON line of fixed words and counters, for example
 `{"event":"api","route":"search","outcome":"ok","ms":41,"hits":3,"candidates":9,"checked":4,"dropped":1}`.
-No query, text, title, id, link, exception message or credential is ever
-logged; uvicorn's access log is off.
+The API and sync entrypoints write only these fixed-field telemetry lines
+through their stderr log handler, not raw HTTP client or server logs.
+Uvicorn's access log is off. This does not control logs from other services.
 
 ## Limits
 

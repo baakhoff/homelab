@@ -10,6 +10,7 @@ import pytest
 
 from knowledge import passages
 from knowledge.passages import MAX_PASSAGE_CHARS, check_document, chunk, clean, prepare
+from knowledge.storage import store
 
 
 def doc(**fields):
@@ -190,6 +191,29 @@ def test_images_keep_their_alt_text_and_inline_data_is_dropped():
     assert clean(text) == "Rack photo and <img src=\"\">"
 
 
+@pytest.mark.parametrize("uri", [
+    "data:text/plain,plain-canary",
+    "data:text/plain;charset=UTF-8,percent%20canary%2C%29",
+    "data:,default-media-type-canary",
+    "data:;charset=UTF-8,default-type-with-parameter-canary",
+    "data:;base64,QUJDRA==",
+    "DATA:application/octet-stream;BASE64,QUJDRA==",
+    "data:text/plain,plain(canary)tail",
+])
+def test_inline_data_uris_go_from_titles_and_bodies(uri):
+    sample = doc(title=f"Memo {uri} continues", text=f'Before <a href="{uri}">link</a> and ![alt]({uri}) after.')
+    prepared = prepare(sample)
+    assert prepared.passages == ['Memo continues\n\nBefore <a href="">link</a> and alt after.']
+    assert prepared.title == "Memo continues"
+
+
+def test_data_uri_cleaning_keeps_prose_and_respects_inline_delimiters():
+    assert clean("Data: field labels, metadata:spec, https://files.example/data:text/plain,example") == (
+        "Data: field labels, metadata:spec, https://files.example/data:text/plain,example"
+    )
+    assert clean("Read [it](data:text/plain,one%20two) then continue.") == "Read [it]() then continue."
+
+
 def test_control_characters_go_and_unicode_is_composed():
     assert clean("Cafe\u0301\x00\x07 ok\t\n") == "Caf\u00e9 ok"
 
@@ -239,6 +263,28 @@ def test_a_signed_link_is_indexed_without_its_signature():
     assert result.passages == ["Synthetic note\n\nGet https://files.example/f.zip"]
 
 
+@pytest.mark.parametrize(("raw", "title"), [
+    ("\u0344" * 140 + " https://files.example/test?hint=title-canary",
+     "\u0308\u0301" * (passages.MAX_TITLE_CHARS // 2)),
+    # On normalization the userinfo straddles the limit. A premature cut loses its terminating @.
+    ("\u0344" * 110 + " https://" + "user-info-canary-" * 3 + "@files.example/test?hint=title-canary",
+     "\u0308\u0301" * 110 + " https://files.example/test"),
+])
+def test_normalization_that_expands_a_title_still_gives_one_bounded_title(raw, title):
+    sample = doc(title=raw)
+    check_document(sample, "outline")
+    (passage,) = prepare(sample).passages
+    assert passage == f"{title}\n\nBody text."
+    stored = store.prepare("outline", {**sample, "chunks": [passage]})
+    assert stored is not None and stored.title == stored.row[1] == title
+    assert stored.row[-1] == store.fingerprint(sample)
+
+
+def test_title_exclusion_still_checks_beyond_the_display_bound():
+    sample = doc(title="\u0344" * 140 + " password: " + "Synthetic12345")
+    assert prepare(sample).reason == "secret"
+
+
 def test_an_empty_record_is_reported_as_empty():
     assert prepare(doc(text="\n# Heading only\n")).reason == "empty"
 
@@ -250,4 +296,4 @@ def test_a_record_cut_into_too_many_passages_is_excluded():
 
 def test_prepare_is_chunk_of_the_cleaned_text():
     sample = doc(title="Gu\u0131de", text="# A\n\nSee https://x.example/p?q=1 now.")
-    assert prepare(sample) == passages.Prepared(chunk(sample["title"], clean(sample["text"])), None)
+    assert prepare(sample) == passages.Prepared(chunk(sample["title"], clean(sample["text"])), None, sample["title"])
