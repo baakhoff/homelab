@@ -27,5 +27,10 @@ default.
   formats are not indexed.
 - Logs are telemetry events of fixed words and counters, never content.
 - The image: Python 3.13 slim base pinned by digest, exact pins as binary
-  wheels, non-root, read-only root; CI tests it against PostgreSQL 18 and
-  Qdrant 1.16.3 with no internet and publishes only the tested image.
+  wheels, non-root, read-only root; only the package and its pins are built
+  in. CI runs every test in the image against throwaway PostgreSQL 18 and
+  Qdrant 1.16.3 (the cluster's pinned images) that share one loopback with
+  the tests and have no network, and publishes only the tested image.
+- An end-to-end test runs the real modules through sync and the HTTP API
+  against synthetic sources and provider on loopback; `production()` takes
+  an optional HTTP transport for that, unset in the pods.

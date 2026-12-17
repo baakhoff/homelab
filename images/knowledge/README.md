@@ -15,10 +15,13 @@ One image, two commands:
 | `python -m knowledge.sync --dry-run` | scans the sources and prints volumes; no provider, no store |
 
 This directory holds the service's own code. The provider client
-(`knowledge/provider.py`), the stores (`knowledge/storage`) and the source
-adapters (`knowledge/sources`) are separate modules with their own docs,
-reached only through the interfaces in `knowledge/deps.py`; the entry
-points import them at startup, never on import.
+(`knowledge/provider.py`, [PROVIDER.md](PROVIDER.md)), the stores
+(`knowledge/storage/`, [STORAGE.md](STORAGE.md)) and the source adapters
+(`knowledge/sources.py`, [SOURCES.md](SOURCES.md)) are separate modules
+with their own docs, reached only through the interfaces in
+`knowledge/deps.py`; the entry points import them at startup, never on
+import. The offline evaluation tools are in [evaluation/](evaluation/README.md)
+and are not part of the image.
 
 ## Gates
 
@@ -84,6 +87,11 @@ link and timestamp come from the live record. Only kept passages reach the
 reranker. A dependency that fails, or answers outside its contract, makes
 the request a 503 with no content.
 
+A source that answers 403 or 404 on a re-read is treated as "gone" and the
+passage is dropped. A 403 shows only that this one read was refused. It does
+not show what the key can or cannot read: to confirm a key's reach, read its
+user or role assignment and the source's sharing policy in that source.
+
 ## Sync
 
 `python -m knowledge.sync` needs both `KNOWLEDGE_SOURCES` and
@@ -134,24 +142,44 @@ logged; uvicorn's access log is off.
   source. There are no per-user permissions.
 - The secret filter is a heuristic.
 - Re-reads are sequential: a search costs up to 30 source requests.
-- Nothing here has been run against the real provider, stores or sources.
+- Nothing here has been run against the real provider or sources. The
+  tests against real PostgreSQL and Qdrant run only in CI.
 
 ## Testing
 
-Synthetic only: in-memory stand-ins for the provider, stores and sources,
-and a real uvicorn server on loopback. From this directory:
+Synthetic only, from this directory:
 
 ```sh
 uv run --no-project --python 3.13 --with-requirements requirements.txt \
   --with-requirements requirements-test.txt python -B -m pytest -p no:cacheprovider tests ci
 ```
 
-CI (`.github/workflows/knowledge-image.yml`) builds the image, runs every
-test inside it against throwaway PostgreSQL 18 and Qdrant 1.16.3
-containers on a network with no route out (`KNOWLEDGE_TEST_STORES=true`),
-starts the real server with no network to check it over loopback, and on
-`main` publishes the tested image as `ghcr.io/<owner>/knowledge:<VERSION>`,
-never over an existing tag.
+- Unit and HTTP contract tests use in-memory stand-ins and a real uvicorn
+  server on loopback.
+- `tests/test_integration.py` builds the real modules with `production()`
+  and runs sync, `/v1/status`, `/v1/search` and `/v1/retrieve` against
+  synthetic Outline, Paperless, Karakeep, Vikunja and OpenRouter services
+  (`tests/world.py`), reached through the one HTTP transport `production()`
+  accepts. It covers edits, archiving, deletion and 403s before the next
+  sync, failing sources and providers, the ZDR policy per model, closed
+  gates, failed syncs and the size limits the modules share. A socket guard
+  fails any test that leaves loopback.
+- Store tests run against loopback fakes everywhere, and against real
+  stores only with `KNOWLEDGE_TEST_STORES=true`; locally they skip.
+
+CI (`.github/workflows/knowledge-image.yml`) builds the image and runs
+every test inside it. PostgreSQL 18 and Qdrant 1.16.3, the cluster's images
+pinned by digest, run as throwaway containers. PostgreSQL has no network;
+Qdrant and the tests join its network namespace, so all three share one
+loopback and nothing else. The test container gets `KNOWLEDGE_TEST_STORES=true`,
+`KNOWLEDGE_TEST_DISPOSABLE=true`, `PGHOST=127.0.0.1`, `PGPORT=5432`,
+`PGDATABASE=knowledge_test`, `PGUSER=knowledge_test` and
+`QDRANT_URL=http://127.0.0.1:6333`, with random per-run credentials.
+Production settings are unchanged. The tests, `evaluation/` and the test
+pins are mounted read only, never built in, and any skipped test fails the
+step. CI then starts the real server with no network to check it over
+loopback. On `main` it publishes the tested image as
+`ghcr.io/<owner>/knowledge:<VERSION>`, never over an existing tag.
 
 ## Upgrading
 
