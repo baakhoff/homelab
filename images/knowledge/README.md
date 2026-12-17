@@ -141,7 +141,8 @@ logged; uvicorn's access log is off.
 - Single household principal: whoever holds the token sees every enabled
   source. There are no per-user permissions.
 - The secret filter is a heuristic.
-- Re-reads are sequential: a search costs up to 30 source requests.
+- Search and retrieve re-read up to 30 distinct documents sequentially.
+  Each Vikunja task can require a second request to check its project.
 - Each source scan has hard caps: 20 000 documents, 128 MiB of kept
   documents in memory, 1 MiB of text per document and 8 MiB per source
   answer. A source past any of them fails its whole scan, and sync keeps
