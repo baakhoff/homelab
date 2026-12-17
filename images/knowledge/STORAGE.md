@@ -30,8 +30,8 @@ caller can compare it with the live document.
 Two identities:
 
 - The **passage key** is a content address: a UUID from SHA-256 of (model, source, document id,
-  title, passage). It decides reuse: the same key means the same embedding input, so it is never
-  embedded twice.
+  title, passage). The same key means the same embedding input, so a stored vector with that key
+  may be reused instead of embedding the passage again; which stored vectors qualify is below.
 - The **point id** is a UUID from SHA-256 of (passage key, generation). Every point belongs to
   exactly one generation of one source, and no two generations share a point.
 
@@ -58,10 +58,13 @@ call, so the abandoned attempt never publishes.
 
 Any failure before the flip (invalid or duplicate document, a document from another source, a
 scan or provider exception, a short or unconfirmed Qdrant write) leaves the published snapshot
-untouched and searchable. A rerun reuses the vectors the failed attempt finished. If the Qdrant
-cleanup after the flip fails, `replace()` raises; the stale points are invisible to search and
-the next successful run deletes them. An empty iterable publishes an empty snapshot: callers
-must only call `replace()` after a complete scan.
+untouched and searchable. The next attempt reuses the vectors the failed attempt finished. Only
+the active generation and the immediately preceding one are donors, so after two failed attempts
+in a row the older attempt's vectors are not reused; those passages, and any whose donor point is
+missing, altered or invalid, are embedded again. If the Qdrant cleanup after the flip fails,
+`replace()` raises; the stale points are invisible to search and the next successful run deletes
+them. An empty iterable publishes an empty snapshot: callers must only call `replace()` after a
+complete scan.
 
 ## Searching
 
@@ -85,8 +88,10 @@ Ranking limits:
 
 - **IDF is collection-wide.** Qdrant counts document frequency over every point in the
   collection: other sources, failed attempts and generations not yet cleaned up all count. The
-  filters decide which points are returned, not how they score, so the same published snapshot
-  can rank differently after another source syncs or a scan fails. Membership never changes.
+  filters decide which points are eligible, not how they score: IDF never makes an unpublished
+  point or another source's point eligible, and which published ids are eligible does not depend
+  on it. Scores do, so the returned top `limit` and its order can change after another source
+  syncs or a scan fails.
 - **Ties have no defined order.** Qdrant sums RRF scores in single precision and defines no order
   among equal scores; documents ranked (1st, 2nd) and (2nd, 1st) by the two retrievers tie, and
   the result keeps Qdrant's order for them. An exact identifier match raises the BM25 rank, but a

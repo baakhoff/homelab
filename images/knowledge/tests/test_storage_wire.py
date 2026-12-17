@@ -229,6 +229,7 @@ POINT = "00000000-0000-0000-0000-000000000001"
     {"points": [{"id": 7, "score": 1.0, "payload": {}}]},
     {"points": [{"id": POINT, "score": "1", "payload": {}}]},
     {"points": [{"id": POINT, "score": True, "payload": {}}]},
+    {"points": [{"id": POINT, "score": 10 ** 400, "payload": {}}]},
     {"points": [{"id": POINT, "score": 1.0, "payload": []}]},
     {"points": [{"id": POINT, "score": 1.0}]},
 ])

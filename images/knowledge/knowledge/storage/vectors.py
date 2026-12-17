@@ -165,7 +165,13 @@ class Vectors:
                 pid, score, payload = uuid.UUID(point["id"]), point["score"], point["payload"]
             except (KeyError, TypeError, ValueError, AttributeError):
                 raise _malformed() from None
-            if type(score) not in (int, float) or not math.isfinite(score) or not isinstance(payload, dict):
+            if type(score) not in (int, float) or not isinstance(payload, dict):
                 raise _malformed()
-            hits.append((pid, float(score), payload))
+            try:
+                score = float(score)
+            except OverflowError:
+                raise _malformed() from None
+            if not math.isfinite(score):
+                raise _malformed()
+            hits.append((pid, score, payload))
         return hits[:limit]
