@@ -29,7 +29,7 @@ metadata:
 spec:
   serviceName: qdrant
   # 0 until docs/runbooks/knowledge.md step 1, together with Postgres.
-  replicas: 0
+  replicas: 1
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
     whenScaled: Retain
