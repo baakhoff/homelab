@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+    name: restic-repo
+    namespace: knowledge
+data:
+    AWS_ACCESS_KEY_ID: ENC[AES256_GCM,data:hZB5C7KLLpp4UFUvtfuDA2sSUMnpDRBGNMq4yw==,iv:j9QfZ3AYGGErgFcglvPtg2R7181/izCno7Wv6OBwYA8=,tag:fNwZvcpqw6tAXaM3eQWGeA==,type:str]
+    AWS_SECRET_ACCESS_KEY: ENC[AES256_GCM,data:Ua8keH7JhsRyIQocuDVHnPhmzyzi5Mrejdsy9ud/tupdcGegvMXF/36j9RS44EiOpNzEVLxBFaM=,iv:x07IdeB/w7ltYR586fB8nrbFAtY+q04DHBKvY2kMsyM=,tag:pm98GxwARwh68Rl/OufGjA==,type:str]
+    RESTIC_PASSWORD: ENC[AES256_GCM,data:QrVqGxGXW52HBjcsbi53hkC547rCSxGXUueZ442VvAdUBLwU6sLmfhSBLjoC8SdGC0fnzYhtYE4MO24Y,iv:Uo5+B7FFmyZCiJstNCXYSLi+J2QOi2Ei2N0H5J5n43U=,tag:YzaQHmQGIU9xj3PzLlj1qw==,type:str]
+    RESTIC_REPOSITORY: ENC[AES256_GCM,data:MF16nUOTpDqmJyv6CZer7keVkA4vuIEVxUys/Cueb1tLaOfx1cSu670mK7ckFIjUFGytYGn+bIjIsF6LWbrWxEaBpf58BwaI3pOyuc73IPHw1jIj,iv:8puvcF9oGAPrTXcQdeUM76MH9MzC8wu0So/JiUsHTI0=,tag:ct75XN35q6qAE8RWSt4fDQ==,type:str]
+sops:
+    age:
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSA2Z09VSXRkNjRCZWRwZzho
+            YW5Gc3poeW5KQXJPSm9HTkpMK3h4WHgrdFUwCmJhamJrSjJWVHRwRWVHZVdDWXhl
+            SC84b3JwaHZEd29NQjZBeU83WjQ5RlUKLS0tIEtkcERNdWxHMXF3c0ZGaElaV2ph
+            WnV5aFJkUzk3KzZjbEo2TDZzV2tFcGMKQiCBtklz6eVUYAQXn/5g8I5G0AYbaeuY
+            h5Tai4gZCCgopwzwhbj496CPvmRZUWJSwqE2R3saXOmEvr1GtdfaAA==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: age12mpq9jh86v2jrttmjqjmw2xfkcs98s8555cr2nz8654w4rwjs3ms8293q7
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSB2SkZvS1BGSWtyemcxaXUv
+            bmRhTk9JOFE3SDhjUStNajJIUXB3WXFoQ3g4CmVkWGF6YStJTlNVQ2F0TmJIdkFJ
+            aVl2TEVOU1R5NHY5VWZSa0c2TXY2RUUKLS0tIFF0dXh6NS9UN0RocDZQSU91VkVL
+            SWQ5eFBRMkozbFp1d0RSWnpqbFV4OUkKyjJRwYhr6tXTZ9yO32iTSiV213mcQbv0
+            oG8qOKCl/SYZYdOX9POUZdD9GH1EGPHPj4Q8bl/g9m+6jsH+4d/XMw==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: age1cs7j6rqdtw698l29az54ltjepnflpa5apg3zwx45ehdtwtfe89kqvj5mee
+    encrypted_regex: ^(data|stringData)$
+    lastmodified: "2026-12-18T09:46:54Z"
+    mac: ENC[AES256_GCM,data:Ad9zPLCVukDfPScTU7Ss7h/ISMq0lfrhPm7dhAwmXJHqD5Cgi94XXDWkthnhxy0P6E0fdBad0jtIWQc87PfbOfJBzwMB0D+gsT2JT0fWPndVYx3NoFePieJ/x7ToDaa6lentMJULZYO6tvgOtWBfiILzFb3hpuJY/bBWWzgo+uw=,iv:CYNkfvAyrAmHqeccaG3/+Q6vUBf3g6qVcSe3il/O4hs=,tag:EulNd0wS+io+McbsuOkMJg==,type:str]
+    version: 3.13.3
