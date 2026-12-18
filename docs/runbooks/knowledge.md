@@ -1,6 +1,6 @@
 # Knowledge base: turning it on and off
 
-The release in `clusters/lab/knowledge/` ships off. Use separate pull
+The initial release in `clusters/lab/knowledge/` shipped off. Use separate pull
 requests to `main` in the order below, including the two changes in Step 2.
 After Flux applies each commit, verify that step before continuing. CI checks
 compatible settings and encrypted Secret structure; it cannot prove which
@@ -84,10 +84,14 @@ copy_restic() {
   [[ ! -e "$dst" ]] || return 1
   sops decrypt --output-type json clusters/lab/backup/restic-repo-vaultwarden.sops.yaml \
     | jq -e '
-        select(.apiVersion == "v1" and .kind == "Secret" and .metadata.name == "restic-repo")
-        | (.data // (.stringData | map_values(@base64))) as $data
-        | select(($data | keys) == ["AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY","RESTIC_PASSWORD","RESTIC_REPOSITORY"])
-        | select(all($data[]; type == "string" and length > 0))
+        select(.apiVersion == "v1" and .kind == "Secret" and .metadata.name == "restic-repo" and .metadata.namespace == "vaultwarden")
+        | select((.data == null) != (.stringData == null))
+        | (.data // .stringData) as $source
+        | select(($source | type) == "object")
+        | ($source | del(.HC_URL, .HC_PRUNE_URL)) as $fields
+        | select(($fields | keys) == ["AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY","RESTIC_PASSWORD","RESTIC_REPOSITORY"])
+        | select(all($fields[]; type == "string" and length > 0))
+        | (if .data != null then $fields else ($fields | map_values(@base64)) end) as $data
         | {apiVersion:"v1", kind:"Secret", type:"Opaque", metadata:{name:"restic-repo", namespace:"knowledge"}, data:$data}
       ' \
     | sops encrypt --input-type json --output-type yaml --filename-override "$dst" > "$out"

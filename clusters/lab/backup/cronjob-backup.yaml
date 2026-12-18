@@ -139,6 +139,7 @@ spec:
                     data/data-clickhouse-0
                     agents/slot-2
                     agents/slot-3
+                    knowledge/data-postgres-0
                 # More targets, from another Flux source (clusters/lab/private/):
                 # the ConfigMap backup-extra, if it exists, backed up after the
                 # ones above. Its namespaces need a RoleBinding and a

@@ -164,11 +164,12 @@ whose loss would hurt most are written first:
 | 27 | `forgejo/forgejo-data` | the git server: the repositories that live only there, users and issues; the GitHub mirrors could be pulled again |
 | 28 | `data/data-clickhouse-0` | the warehouse's history |
 | 29-30 | `agents/slot-2`, `agents/slot-3` | session transcripts and unpushed work |
+| 31 | `knowledge/data-postgres-0` | the knowledge base's documents, passages and sync state; Qdrant vectors are rebuilt from the sources |
 
-Firefly is second because the household's books are the next thing that
-cannot be rebuilt, and because an agent can now delete through the Firefly
+Firefly is near the front because the household's books cannot be rebuilt,
+and because an agent can now delete through the Firefly
 broker (`clusters/lab/firefly-broker/`) - the backup is the only undo.
-ClickHouse is last because it is the largest and the least urgent: the
+ClickHouse is near the end because it is large and less urgent: the
 services' own data is in their own volumes, and what only ClickHouse holds
 is history - every snapshot ever taken, Home Assistant's state changes, the
 logs. Its snapshot is crash-consistent, which MergeTree survives the way it
@@ -176,8 +177,8 @@ survives a power cut: parts are written whole and renamed into place.
 
 The agent volumes were an exclusion at first - "a git clone, a login and
 caches". What that missed is that each one holds every Claude Code session's
-full transcript, and whatever work is not pushed yet. They go last because
-they are the largest set, and their restic pod is different: `agents`
+full transcript, and whatever work is not pushed yet. They go near the end
+because they are the largest set. Their restic pod is different: `agents`
 enforces the `restricted` Pod Security profile, which refuses a root pod, so
 the driver runs restic there as uid 1000 under that profile
 (`RESTIC_NONROOT_NAMESPACES`) - enough to read every file, since the agents
