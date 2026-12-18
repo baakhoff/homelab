@@ -7,10 +7,12 @@ passages, each checked against the live source first. The code is
 `images/knowledge` (`ghcr.io/baakhoff/knowledge`); why it is built this way is
 [ADR 0012](../../../docs/decisions/0012-knowledge-base-is-a-gated-derived-index.md).
 
-**Everything here is off when it merges:** both stores and the API at
-`replicas: 0`, the sync `suspend: true`, both gates closed
-(`KNOWLEDGE_ZDR_VERIFIED: "false"`, `KNOWLEDGE_SOURCES: ""`), no claim, no
-Secret, nothing in the backup. Follow the ordered gates in
+**Step 2: stores and backup configuration.** PostgreSQL and Qdrant each
+request one replica. Only PostgreSQL is a nightly backup target. Verify a
+nonempty snapshot before proceeding. The API stays at `replicas: 0`, sync
+is suspended and lab-mcp discovery is off. Both gates remain closed
+(`KNOWLEDGE_ZDR_VERIFIED: "false"`, `KNOWLEDGE_SOURCES: ""`). Follow
+the ordered gates in
 [the runbook](../../../docs/runbooks/knowledge.md), including staging the
 backup Secret before enrolling the target. `tests/knowledge-manifests` checks
 that each checkout is compatible with the runbook; it cannot prove the order
