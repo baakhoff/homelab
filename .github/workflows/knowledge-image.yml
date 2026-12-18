@@ -139,8 +139,9 @@ jobs:
 
       # Every test, as the pod would run it, with the stores' tests enabled
       # against the containers above, on their loopback. The tests, the
-      # evaluation tools they exercise and the test pins are mounted read
-      # only. A test that skips did not run, so a skip fails the step.
+      # evaluation tools they exercise, the test pins and PROVIDER.md (which a
+      # provider test checks against the code) are mounted read only. A test
+      # that skips did not run, so a skip fails the step.
       - name: Run every test inside the image
         run: |
           docker run --rm \
@@ -160,6 +161,7 @@ jobs:
             --mount "type=bind,src=$PWD/images/knowledge/pytest.ini,dst=/app/pytest.ini,readonly" \
             --mount "type=bind,src=$PWD/images/knowledge/requirements-test.txt,dst=/app/requirements-test.txt,readonly" \
             --mount "type=bind,src=$PWD/images/knowledge/evaluation,dst=/app/evaluation,readonly" \
+            --mount "type=bind,src=$PWD/images/knowledge/PROVIDER.md,dst=/app/PROVIDER.md,readonly" \
             knowledge:tests sh -ec '
               python -m pytest -q -p no:cacheprovider -rs tests > /tmp/pytest.txt || { cat /tmp/pytest.txt; exit 1; }
               cat /tmp/pytest.txt

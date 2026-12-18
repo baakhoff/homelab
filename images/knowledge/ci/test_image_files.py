@@ -30,7 +30,8 @@ QDRANT = "docker.io/qdrant/qdrant:v1.16.3@sha256:0425e3e03e7fd9b3dc95c4214546afe
 STORE_ENV = {"KNOWLEDGE_TEST_STORES": "true", "KNOWLEDGE_TEST_DISPOSABLE": "true", "PGHOST": "127.0.0.1",
              "PGPORT": "5432", "PGDATABASE": "knowledge_test", "PGUSER": "knowledge_test",
              "QDRANT_URL": "http://127.0.0.1:6333"}
-MOUNTED = ("tests", "pytest.ini", "requirements-test.txt", "evaluation")  # read only, never built in
+# Read only, never built in. PROVIDER.md is there because a provider test checks it against the code.
+MOUNTED = ("tests", "pytest.ini", "requirements-test.txt", "evaluation", "PROVIDER.md")
 START, EVERY_TEST = "Start PostgreSQL 18 and Qdrant 1.16.3 on one loopback", "Run every test inside the image"
 SWITCHES = {"--rm", "--detach", "--read-only"}
 MAIN_GATE = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
