@@ -83,7 +83,7 @@ most 8 MiB, checked against `Content-Length` and while reading.
   without `provider`, or with `null` or any other provider, fails, and so does any other
   spelling of the model. The alias belongs to the pinned route
   (`openai/text-embedding-3-large` on `azure`): a module pinned to another model or
-  endpoint accepts none, and reranking has none. `data` holds exactly one item per input,
+  endpoint accepts none. `data` holds exactly one item per input,
   none with `error`, each with
   `object` `"embedding"` and an integer `index` that is in range and not repeated.
   OpenRouter's schema makes `index` optional, so there is one exception: when one text was
@@ -93,7 +93,12 @@ most 8 MiB, checked against `Content-Length` and while reading.
   all zero.
 - Rerank: a top-level object with no `error`, `model` present and equal to
   `cohere/rerank-5-pro`, and `provider`, if present, equal to `Cohere` (a `null` or any
-  other value is a contradiction and fails). `results` holds exactly `limit` items, none
+  other value is a contradiction and fails). One other pair is accepted: `model` exactly
+  `rerank-v5.0-pro` with `provider` present and exactly `Cohere`, an id Cohere was seen to
+  answer with. That id without `provider`, or with `null` or any other provider, fails, and
+  so does any other spelling or variant of the model, such as `rerank-v5.0-fast`. The alias
+  belongs to the pinned route (`cohere/rerank-5-pro` on `cohere`): a module pinned to
+  another model or endpoint accepts none. `results` holds exactly `limit` items, none
   with `error`, each with an in-range, unrepeated integer `index`, a numeric
   `relevance_score` from 0 to 1, and a `document.text` equal to the passage sent at that
   index. Scores must not increase down the list.

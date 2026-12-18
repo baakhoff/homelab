@@ -35,6 +35,10 @@ def embeddings(n):
     return {"object": "list", "model": prov.EMBED_MODEL, "data": data}
 
 
+def ranking():
+    return {"model": prov.RERANK_MODEL, "results": [{"index": 1, "relevance_score": 0.7, "document": {"text": "b"}}]}
+
+
 class Server:
     """A loopback HTTP/1.1 server; routes maps (method, path) to handler(h, body)."""
 
@@ -123,8 +127,7 @@ def bare(error):
 
 def test_round_trip_over_http(server):
     server.json(("POST", "/api/v1/embeddings"), embeddings(2))
-    rerank = {"model": prov.RERANK_MODEL, "results": [{"index": 1, "relevance_score": 0.7, "document": {"text": "b"}}]}
-    server.json(("POST", "/api/v1/rerank"), rerank)
+    server.json(("POST", "/api/v1/rerank"), ranking())
     p = provider(server)
     assert p.embed(["a", "b"]) == [vector(0), vector(1)]
     assert p.rerank("q", ["a", "b"], 1) == [(1, 0.7)]
@@ -182,6 +185,47 @@ def test_azures_id_without_azure_fails_over_http(server, provider_field):
     with pytest.raises(prov.ProviderError) as info:
         provider(server).embed([CANARY, "b"])
     assert str(info.value) == "embedding answer names another model"
+    bare(info.value)
+
+
+CANONICAL_RERANK_REQUEST = {
+    "model": "cohere/rerank-5-pro",
+    "query": "q",
+    "documents": ["a", "b"],
+    "top_n": 1,
+    "provider": {"only": ["cohere"], "allow_fallbacks": False, "zdr": True, "data_collection": "deny"},
+}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(ranking(), id="canonical id, provider omitted"),
+        pytest.param({**ranking(), "provider": "Cohere"}, id="canonical id, Cohere"),
+        pytest.param({**ranking(), "model": "rerank-v5.0-pro", "provider": "Cohere"}, id="Cohere's id, Cohere"),
+    ],
+)
+def test_rerank_answer_ids_over_http(server, answer):
+    server.json(("POST", "/api/v1/rerank"), answer)
+    assert provider(server).rerank("q", ["a", "b"], 1) == [(1, 0.7)]
+    ((_method, path, _headers, body),) = server.posts()
+    assert path == "/api/v1/rerank"
+    assert json.loads(body) == CANONICAL_RERANK_REQUEST
+
+
+@pytest.mark.parametrize(
+    "provider_field",
+    [
+        pytest.param({}, id="provider omitted"),
+        pytest.param({"provider": None}, id="provider null"),
+        pytest.param({"provider": "Azure"}, id="another provider"),
+    ],
+)
+def test_cohere_id_without_cohere_fails_over_http(server, provider_field):
+    server.json(("POST", "/api/v1/rerank"), {**ranking(), "model": "rerank-v5.0-pro", **provider_field})
+    with pytest.raises(prov.ProviderError) as info:
+        provider(server).rerank("q", [CANARY, "b"], 1)
+    assert str(info.value) == "rerank answer names another model"
     bare(info.value)
 
 

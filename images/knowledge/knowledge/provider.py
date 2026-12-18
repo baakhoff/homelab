@@ -45,11 +45,12 @@ class _Route(NamedTuple):
 
 _EMBED = _Route("/api/v1/embeddings", EMBED_MODEL, "azure", "Azure")
 _RERANK = _Route("/api/v1/rerank", RERANK_MODEL, "cohere", "Cohere")
-# The one other model id an answer may carry: an id Azure was seen to answer with on the
-# pinned embedding route, valid only with that provider named in the answer. Keyed by the
+# The one other model id an answer may carry on each pinned route: the id its provider was
+# seen to answer with, valid only with that provider named in the answer. Keyed by the
 # whole route, spelled out, so a changed pin accepts no alias.
 _ANSWER_ALIASES = {
     _Route("/api/v1/embeddings", "openai/text-embedding-3-large", "azure", "Azure"): "text-embedding-3-large",
+    _Route("/api/v1/rerank", "cohere/rerank-5-pro", "cohere", "Cohere"): "rerank-v5.0-pro",
 }
 
 
