@@ -1,0 +1,10 @@
+{"qid":"en-id","language":"en","relevant":[{"source":"paperless","id":"ZX-407"}]}
+{"qid":"en-cross","language":"en","relevant":[{"source":"outline","id":"note-018"}]}
+{"qid":"en-thermo","language":"en","relevant":[{"source":"karakeep","id":"en-thermometer"}]}
+{"qid":"ru-cross","language":"ru","relevant":[{"source":"karakeep","id":"en-thermometer"}]}
+{"qid":"ru-bell","language":"ru","relevant":[{"source":"outline","id":"note-018"}]}
+{"qid":"ru-inflect","language":"ru","relevant":[{"source":"paperless","id":"ru-stamp"}]}
+{"qid":"ru-multiple","language":"ru","relevant":[{"source":"paperless","id":"ru-stamp"},{"source":"vikunja","id":"ru-stamp-task"}]}
+{"qid":"sr-latn","language":"sr-Latn","relevant":[{"source":"outline","id":"sr-lamp"}]}
+{"qid":"sr-cyrl","language":"sr-Cyrl","relevant":[{"source":"paperless","id":"sr-mask"}]}
+{"qid":"kk","language":"kk","relevant":[{"source":"vikunja","id":"kk-ribbon"}]}
