@@ -260,13 +260,16 @@ key, an HTTP response, or the manifest. Before setting the flag:
    into `OPENROUTER_API_KEY` for the smoke process only, and set
    `KNOWLEDGE_ZDR_VERIFIED=true` for that process only. Run
    `python -m knowledge.provider --smoke`. Require both pinned-route synthetic
-   positives and both separate `403` denials; check the documented success
-   output and zero exit. The two positives are billed. The two 403s alone do
-   not prove allowlist enforcement: confirm the denial reasons with the
-   guardrail configuration and provider-side evidence, without enabling
-   input/output logging. Stop if a denial could instead be a quota, routing,
-   permission or other policy error. Do not improvise other probes, send real
-   text, or weaken the guardrail. Remove any local key copy from the shell.
+   positives and a separate denial on each probe: `403`, or a `404` the smoke
+   prints as `HTTP 404 observed with guardrail model-refusal wording`; any
+   other answer fails the smoke. Check the documented success output and zero
+   exit. The two positives are billed. The two 403s alone, or that 404 in
+   place of either, do not prove allowlist enforcement: confirm the denial
+   reasons with the guardrail configuration and provider-side evidence,
+   without enabling input/output logging. Stop if a denial could instead be a
+   quota, routing, privacy, data-policy, permission or other policy error. Do
+   not improvise other probes, send real text, or weaken the guardrail.
+   Remove any local key copy from the shell.
 
 Only after all checks pass, stage the same approved key:
 

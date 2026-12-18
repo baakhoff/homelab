@@ -1,6 +1,7 @@
 """Unit tests for knowledge.provider, with an injected in-memory transport only."""
 
 import ast
+import gzip
 import json
 import types
 from pathlib import Path
@@ -1091,6 +1092,446 @@ def test_smoke_takes_no_input(env, argv, capsys):
     fake = smoke_fake()
     assert prov.main(argv, transport=fake.transport()) == 2
     assert fake.requests == []
+
+
+# --- a guardrail-specific 404 on a denial probe ------------------------------
+# The live 404's words and full key sets were not kept, only some categories and fields, so
+# every wording here is synthetic. The rule is intentionally narrow and was chosen on these
+# synthetic cases: an integer error.code 404, a message whose every clause is either a
+# refusal of the model by the guardrail or data-policy context, and a string
+# metadata.failed_routing_step that is never compared with a known value. A string
+# top-level user_id is tolerated, not observed.
+
+PROBES = [("openai/text-embedding-3-small", "azure"), ("cohere/rerank-5-fast", "cohere")]
+SEEN = {
+    403: "HTTP 403 observed, cause not checked",
+    404: "HTTP 404 observed with guardrail model-refusal wording, cause not checked",
+}
+DATA_POLICY = "Endpoints must match your data policy."
+GUARDRAIL_MESSAGE = "Model denied by your guardrail. " + DATA_POLICY
+LIMIT = 16 << 10
+
+
+def guardrail_404(message=GUARDRAIL_MESSAGE, step="synthetic-step-7", **top):
+    return {"error": {"code": 404, "message": message, "metadata": {"failed_routing_step": step}}, **top}
+
+
+def with_error(**over):
+    body = guardrail_404()
+    body["error"].update(over)
+    return body
+
+
+def with_metadata(**over):
+    body = guardrail_404()
+    body["error"]["metadata"].update(over)
+    return body
+
+
+def padded(size):
+    raw = json.dumps(guardrail_404()).encode()
+    return raw + b" " * (size - len(raw))
+
+
+def probe_answer(spec):
+    """403 (with denial()'s body), an httpx.Response as is, raw bytes or JSON for a 404."""
+    if isinstance(spec, httpx.Response):
+        return spec
+    if spec == 403:
+        return denial(403)
+    if isinstance(spec, bytes):
+        return httpx.Response(404, content=spec)
+    return httpx.Response(404, json=spec)
+
+
+def answering(inner, pinned, spec):
+    def handler(request):
+        if json.loads(request.content)["model"] == pinned:
+            return inner(request)
+        return spec(request) if callable(spec) else probe_answer(spec)
+
+    return handler
+
+
+def probe_fake(first, second, **over):
+    """smoke_fake whose first and second denial probes answer as given."""
+    fake = smoke_fake(**over)
+    pins = (("/api/v1/embeddings", prov.EMBED_MODEL), ("/api/v1/rerank", prov.RERANK_MODEL))
+    for (path, pinned), spec in zip(pins, (first, second)):
+        fake.answers[path] = answering(fake.answers[path], pinned, spec)
+    return fake
+
+
+def seen_lines(*statuses):
+    return [f"seen probe {model} via {slug}: {SEEN[s]}" for (model, slug), s in zip(PROBES, statuses)]
+
+
+def failed_line(position, status=404):
+    model = PROBES[position][0]
+    return f"smoke FAILED: denial probe {model} answered HTTP {status}, expected 403 or a recognized guardrail 404"
+
+
+def test_the_probe_routes_are_the_two_unapproved_models_only():
+    assert [(route.model, route.slug) for route, _ in prov._PROBES] == PROBES
+    assert {route for route, _ in prov._PROBES}.isdisjoint({prov._EMBED, prov._RERANK})
+
+
+@pytest.mark.parametrize("first, second", [(403, 403), (403, 404), (404, 403), (404, 404)])
+def test_smoke_takes_403_or_a_guardrail_404_on_each_probe_in_any_order(env, first, second, capsys):
+    spec = {403: 403, 404: guardrail_404()}
+    fake = probe_fake(spec[first], spec[second])
+    assert prov.main(["--smoke"], transport=fake.transport()) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2:4] == seen_lines(first, second)
+    assert lines[4:] == [
+        "smoke saw the expected four answers; exit 0 covers only those answers.",
+        "Not checked by this smoke; confirm each by hand before enabling:",
+        *prov.OPERATOR_CHECKS,
+        prov.STOP,
+    ]
+    sent = [json.loads(r.content)["model"] for r in fake.posts()]
+    assert sent == [prov.EMBED_MODEL, prov.RERANK_MODEL] + [model for model, _ in PROBES]
+
+
+def test_smoke_takes_a_guardrail_404_pair_with_both_aliases(env, capsys):
+    aliases = {"embed_over": {"model": AZURE_ID, "provider": "Azure"}, "rerank_over": {"model": COHERE_ID, "provider": "Cohere"}}
+    fake = probe_fake(guardrail_404(), guardrail_404(), **aliases)
+    assert prov.main(["--smoke"], transport=fake.transport()) == 0
+    assert capsys.readouterr().out.splitlines()[2:4] == seen_lines(404, 404)
+
+
+RECOGNIZED = {
+    "refusal, then data policy": guardrail_404(),
+    "data policy, then refusal": guardrail_404(DATA_POLICY + " Model denied by your guardrail."),
+    "refusal alone": guardrail_404("Model denied by your guardrail"),
+    "same sentence as data policy": guardrail_404("Endpoints must match your data policy, model denied by guardrail"),
+    "some model id, quoted": guardrail_404("Model 'example/other-model' is blocked by this guardrail; " + DATA_POLICY),
+    "plural, capitals, spacing": guardrail_404("MODELS  ARE\tRESTRICTED BY GUARDRAIL"),
+    "not permitted to use the model": guardrail_404("Not permitted to use the requested model under this guardrail."),
+    "denied by the model allowlist": guardrail_404("Request denied by the guardrail's model allowlist."),
+    "not on the model whitelist": guardrail_404("The model is not on this guard rail's model whitelist."),
+    "user_id beside the error": guardrail_404(user_id="user-synthetic"),
+    "model id without a slash": guardrail_404("Model rerank-v5.0-pro was denied by this guardrail. " + DATA_POLICY),
+    "banned": guardrail_404("Model banned by your guardrail."),
+    "guardrail named in the routing step": guardrail_404("Model denied. " + DATA_POLICY, step="synthetic_guardrail_7"),
+    "not allowed by the guardrail": guardrail_404("Model is not allowed by guardrail. " + DATA_POLICY),
+    "not permitted under the guardrail": guardrail_404("Model is not permitted under guardrail."),
+    "guardrail-named model id, direct link": guardrail_404("Model 'example/guardrail-7' is denied by your guardrail. " + DATA_POLICY),
+    "no endpoints found, data policy": guardrail_404("Model denied by your guardrail. No endpoints found matching your data policy."),
+    "exactly 16 KiB": padded(LIMIT),
+}
+
+
+@pytest.mark.parametrize("case", sorted(RECOGNIZED))
+def test_smoke_recognizes_guardrail_model_refusal_wording(env, case, capsys):
+    fake = probe_fake(RECOGNIZED[case], RECOGNIZED[case])
+    assert prov.main(["--smoke"], transport=fake.transport()) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2:4] == seen_lines(404, 404) and lines[-1] == prov.STOP
+
+
+REJECTED = {
+    # generic 404s
+    "not found": {"error": {"code": 404, "message": "Not Found"}},
+    "no route": {"error": {"code": 404, "message": "no route"}},
+    "html page": b"<html><body>Not Found</body></html>",
+    "empty body": b"",
+    # wording that is not a guardrail model refusal
+    "data policy alone": guardrail_404(DATA_POLICY),
+    "bare guardrail refusal": guardrail_404("Blocked by your guardrail. " + DATA_POLICY),
+    "no eligible endpoints alone": guardrail_404("No eligible endpoints for this guardrail."),
+    "model only mentioned": guardrail_404("Model: example/other-model. Guardrail applied. " + DATA_POLICY),
+    "allowed models listed": guardrail_404("Allowed models for this guardrail: example/a, example/b."),
+    "model allowlist named": guardrail_404("This guardrail has a model allowlist."),
+    "provider refused": guardrail_404("Provider azure is denied by your guardrail."),
+    "provider beside the refusal": guardrail_404("Model denied by your guardrail for this provider."),
+    "refusal negated": guardrail_404("Model is not denied by your guardrail."),
+    "no model refused": guardrail_404("No model was blocked by your guardrail."),
+    "contracted negation": guardrail_404("Model wasn't restricted by your guardrail."),
+    "allowlist refusal negated": guardrail_404("Not denied by the guardrail's model allowlist."),
+    "guardrail negated": guardrail_404("Model denied, but not by your guardrail."),
+    "no guardrail": guardrail_404("Model denied: no guardrail assigned."),
+    "conditional refusal": guardrail_404("Model would be denied by your guardrail."),
+    "hedged guardrail": guardrail_404("Model denied if your guardrail is set."),
+    "request refused": guardrail_404("Request denied by your guardrail; model example/a."),
+    "something else refused": guardrail_404("Data policy denied by your guardrail for this model."),
+    "guardrail in another sentence": guardrail_404("Model denied. See the guardrails page."),
+    "negation shaped as a model id": guardrail_404("Model not-really denied by your guardrail."),
+    "guardrail step, no model refusal": guardrail_404(DATA_POLICY, step="synthetic_guardrail_7"),
+    "guardrail step negated": guardrail_404("Model denied. " + DATA_POLICY, step="no_guardrail"),
+    "refusal only in the step": guardrail_404("Blocked by your guardrail.", step="model_denied"),
+    "the model's metadata refused": guardrail_404("Not allowed to use this model's metadata under the guardrail."),
+    "the model documentation refused": guardrail_404("We are not allowed to access the model documentation under this guardrail."),
+    "the model endpoint refused": guardrail_404("Not allowed to access the model endpoint under this guardrail."),
+    "refused by data policy, guardrail aside": guardrail_404("Model denied by data policy (see guardrail settings)."),
+    "refused by data policy, guardrail step": guardrail_404("Model denied by data policy.", step="synthetic_guardrail_7"),
+    "guardrail itself negated": guardrail_404("Model is not allowed, but not by your guardrail."),
+    "guardrail only inside the model id": guardrail_404("Model 'example/guardrail-7' is denied. " + DATA_POLICY),
+    "guardrail step disabled": guardrail_404("Model denied. " + DATA_POLICY, step="guardrail_disabled"),
+    "disabled guardrail step": guardrail_404("Model denied. " + DATA_POLICY, step="disabled_guardrail"),
+    "disabled step contradicts direct refusal": guardrail_404(step="guardrail_disabled"),
+    # another possible cause named
+    "insufficient funds as data policy": guardrail_404("Model denied by your guardrail. Data policy: insufficient funds."),
+    "payment required as data policy": guardrail_404("Model denied by your guardrail. Data policy: payment required."),
+    "insufficient funds too": guardrail_404("Model denied by your guardrail. Insufficient funds."),
+    "payment required too": guardrail_404("Model denied by your guardrail. Payment required."),
+    "insufficient balance too": guardrail_404("Model denied by your guardrail, insufficient balance."),
+    "any other sentence too": guardrail_404("Model denied by your guardrail. Try again later."),
+    "budget too": guardrail_404("Model denied by your guardrail. Budget limit reached."),
+    "region too": guardrail_404("Model denied by your guardrail in this region."),
+    "content check too": guardrail_404("Model blocked by guardrail: input flagged by moderation."),
+    "price too": guardrail_404("Model restricted by guardrail max price."),
+    "routing too": guardrail_404("Model denied by guardrail during routing."),
+    "account too": guardrail_404("Model denied by guardrail and account policy."),
+    "not found too": guardrail_404("Model denied by guardrail or not found."),
+    "conflicting routing step": guardrail_404(step="provider_filter"),
+    # structure
+    "code as text": with_error(code="404"),
+    "code as float": with_error(code=404.0),
+    "code true": with_error(code=True),
+    "code 403": with_error(code=403),
+    "message not text": with_error(message=[GUARDRAIL_MESSAGE]),
+    "metadata not object": with_error(metadata="synthetic-step-7"),
+    "no metadata": {"error": {"code": 404, "message": GUARDRAIL_MESSAGE}},
+    "no routing step": with_error(metadata={}),
+    "routing step not text": with_metadata(failed_routing_step=7),
+    "reason given": with_metadata(reason="synthetic"),
+    "other metadata": with_metadata(provider_name="Azure"),
+    "other error field": with_error(type="synthetic"),
+    "error not object": {"error": GUARDRAIL_MESSAGE},
+    "no error": {"message": GUARDRAIL_MESSAGE},
+    "list": [guardrail_404()],
+    "embeddings beside the error": {**guardrail_404(), "object": "list", "data": []},
+    "results beside the error": {**guardrail_404(), "results": []},
+    "model beside the error": {**guardrail_404(), "model": "openai/text-embedding-3-small"},
+    "user_id not text": guardrail_404(user_id=7),
+    # bytes
+    "duplicate key": json.dumps(guardrail_404()).replace('"code": 404', '"code": 404, "code": 404').encode(),
+    "not a number": json.dumps(guardrail_404()).replace('"code": 404', '"code": NaN').encode(),
+    "broken json": json.dumps(guardrail_404()).encode()[:-1],
+    "trailing data": json.dumps(guardrail_404()).encode() + b" x",
+    "not utf-8": json.dumps(guardrail_404()).encode().replace(b"Model", b"\xffodel"),
+    "one byte over 16 KiB": padded(LIMIT + 1),
+}
+
+
+@pytest.mark.parametrize("position", [0, 1], ids=["first probe", "second probe"])
+@pytest.mark.parametrize("case", sorted(REJECTED))
+def test_smoke_fails_closed_on_any_other_404(env, case, position, capsys):
+    specs = [guardrail_404(), guardrail_404()]
+    specs[position] = REJECTED[case]
+    fake = probe_fake(*specs)
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2:] == seen_lines(404)[:position] + [failed_line(position), prov.STOP]
+    assert len(fake.posts()) == 3 + position  # nothing after the failed probe
+
+
+@pytest.mark.parametrize("status", [200, 400, 401, 402, 408, 429, 500, 502])
+def test_a_guardrail_body_does_not_count_on_another_status(env, status, capsys):
+    fake = probe_fake(httpx.Response(status, json=with_error(code=status)), 403)
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    assert capsys.readouterr().out.splitlines()[2:] == [failed_line(0, status), prov.STOP]
+
+
+class Chunks(httpx.SyncByteStream):
+    """A body in the given chunks, counting how many the client pulled."""
+
+    def __init__(self, *chunks):
+        self.chunks, self.pulled = chunks, 0
+
+    def __iter__(self):
+        for chunk in self.chunks:
+            self.pulled += 1
+            yield chunk
+
+
+def test_a_404_split_into_chunks_counts_up_to_16_kib(env, capsys):
+    raw = padded(LIMIT)
+    body = Chunks(raw[:9000], raw[9000:])
+    assert prov.main(["--smoke"], transport=probe_fake(httpx.Response(404, stream=body), 403).transport()) == 0
+    assert body.pulled == 2
+
+
+def test_an_undeclared_404_over_16_kib_stops_at_the_chunk_that_would_not_fit(env, capsys):
+    raw = padded(LIMIT)
+    body = Chunks(raw[:9000], raw[9000:] + b" ", b" ", b" ")
+    assert prov.main(["--smoke"], transport=probe_fake(httpx.Response(404, stream=body), 403).transport()) == 1
+    assert capsys.readouterr().out.splitlines()[2] == failed_line(0)
+    assert body.pulled == 2
+
+
+UNREAD_404 = {
+    "gzip": {"Content-Encoding": "gzip"},
+    "identity then gzip": {"Content-Encoding": "identity, gzip"},
+    "declared over 16 KiB": {"Content-Length": str(LIMIT + 1)},
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNREAD_404))
+def test_an_encoded_or_declared_oversize_404_is_not_read(env, case, capsys):
+    raw = json.dumps(guardrail_404()).encode()
+    body = Body(gzip.compress(raw) if "gzip" in case else raw)
+    fake = probe_fake(httpx.Response(404, headers=UNREAD_404[case], stream=body), 403)
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    assert capsys.readouterr().out.splitlines()[2] == failed_line(0)
+    assert body.read is False
+
+
+def test_a_probes_403_body_is_still_never_read(env, capsys):
+    bodies = [Body(b"\x1f\x8b" + CANARY.encode() * 4096), Body(b"{" + CANARY.encode())]
+    first = httpx.Response(403, headers={"Content-Encoding": "gzip", "Content-Length": str(1 << 30)}, stream=bodies[0])
+    fake = probe_fake(first, httpx.Response(403, stream=bodies[1]))
+    assert prov.main(["--smoke"], transport=fake.transport()) == 0
+    assert capsys.readouterr().out.splitlines()[2:4] == seen_lines(403, 403)
+    assert [b.read for b in bodies] == [False, False]
+
+
+def test_a_404_with_late_headers_is_not_read(env, clock, capsys):
+    body = Body(json.dumps(guardrail_404()).encode())
+
+    def late(request):
+        clock.now += 21
+        return httpx.Response(404, stream=body)
+
+    assert prov.main(["--smoke"], transport=probe_fake(late, 403).transport()) == 1
+    out = capsys.readouterr().out
+    assert "too slow" in out and "observed" not in out and body.read is False
+
+
+def test_a_404_that_ends_late_does_not_count(env, clock, capsys):
+    body = Body(json.dumps(guardrail_404()).encode(), clock, 21)
+    fake = probe_fake(httpx.Response(404, stream=body), 403)
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    out = capsys.readouterr().out
+    assert "too slow" in out and "observed" not in out and body.read is True
+
+
+class LateClose(Body):
+    """A 404 body whose close, after its last byte, spends the time budget."""
+
+    def close(self):
+        self.clock.now += 21
+
+
+class LateExit(httpx.MockTransport):
+    """Spends the time budget when the client closes it after a probe's answer."""
+
+    def __init__(self, handler, clock):
+        super().__init__(handler)
+        self.clock, self.answered = clock, False
+
+    def handle_request(self, request):
+        response = super().handle_request(request)
+        self.answered = request.method == "POST" and json.loads(request.content)["model"] in dict(PROBES)
+        return response
+
+    def __exit__(self, exc_type=None, exc_value=None, traceback=None):
+        if self.answered:
+            self.clock.now += 21
+            self.answered = False
+        return super().__exit__(exc_type, exc_value, traceback)
+
+
+def test_a_404_whose_body_closes_late_does_not_count(env, clock, capsys):
+    fake = probe_fake(httpx.Response(404, stream=LateClose(json.dumps(guardrail_404()).encode(), clock)), 403)
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2].startswith("smoke FAILED: OpenRouter answer too slow") and lines[3:] == [prov.STOP]
+    assert len(fake.posts()) == 3
+
+
+@pytest.mark.parametrize("status, code", [(404, 1), (403, 0)])
+def test_a_404_counts_only_if_the_client_also_closes_in_time(env, clock, status, code, capsys):
+    fake = probe_fake(guardrail_404() if status == 404 else 403, 403)
+    assert prov.main(["--smoke"], transport=LateExit(fake, clock)) == code
+    lines = capsys.readouterr().out.splitlines()
+    if status == 404:
+        assert lines[2].startswith("smoke FAILED: OpenRouter answer too slow") and lines[3:] == [prov.STOP]
+        assert len(fake.posts()) == 3
+    else:  # a 403 is handled as before: never read, and no check after the client closes
+        assert lines[2:4] == seen_lines(403, 403) and len(fake.posts()) == 4
+
+
+def test_a_404_that_times_out_stays_bare(env, capsys):
+    def stall(request):
+        raise httpx.ReadTimeout(f"read timed out {CANARY} {KEY}", request=request)
+
+    assert prov.main(["--smoke"], transport=probe_fake(stall, 403).transport()) == 1
+    out = capsys.readouterr().out
+    assert out.splitlines()[2:] == ["smoke FAILED: OpenRouter answer too slow", prov.STOP]
+    assert CANARY not in out and KEY not in out
+
+
+@pytest.mark.parametrize("recognized", [True, False])
+def test_no_404_text_reaches_the_output(env, recognized, capsys):
+    message = f"Model '{CANARY}' is denied by your guardrail. Model {KEY} is denied by your guardrail." if recognized else f"{CANARY} {KEY} denied"
+    fake = probe_fake(guardrail_404(message, step=CANARY), guardrail_404(message, step=CANARY))
+    assert prov.main(["--smoke"], transport=fake.transport()) == (0 if recognized else 1)
+    out = capsys.readouterr()
+    assert CANARY not in out.out + out.err and KEY not in out.out + out.err
+
+
+def test_a_probe_failure_on_a_404_stays_bare(env):
+    fake = probe_fake(guardrail_404(f"{CANARY} {KEY}"), 403)
+    with pytest.raises(prov.ProviderError) as info:
+        prov._smoke(make(env, fake))
+    assert str(info.value) == failed_line(0).removeprefix("smoke FAILED: ")
+    assert_bare(info.value)
+
+
+@pytest.mark.parametrize("route", [prov._EMBED, prov._RERANK, prov._Route("/api/v1/embeddings", "x/y", "azure", "Azure")])
+def test_only_the_two_probe_routes_may_read_a_404(env, route):
+    fake = Fake(embed=httpx.Response(404, json=guardrail_404()), rerank=httpx.Response(404, json=guardrail_404()))
+    with pytest.raises(prov.ProviderError, match="^not a denial probe route$"):
+        make(env, fake)._probe(route, {"input": ["a"], "encoding_format": "float"})
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("path", ["/api/v1/embeddings", "/api/v1/rerank"])
+def test_service_calls_never_read_a_guardrail_404(env, path):
+    body = Body(json.dumps(guardrail_404()).encode())
+    answer = httpx.Response(404, stream=body)
+    p = make(env, Fake(embed=answer) if path.endswith("embeddings") else Fake(rerank=answer))
+    with pytest.raises(prov.ProviderError, match=f"^OpenRouter answered HTTP 404 on {path}$"):
+        p.embed(["a"]) if path.endswith("embeddings") else p.rerank("q", ["a", "b"], 1)
+    assert body.read is False
+
+
+@pytest.mark.parametrize("path", ["/api/v1/embeddings", "/api/v1/rerank"])
+def test_smoke_fails_when_a_pinned_model_answers_a_guardrail_404(env, path, capsys):
+    fake = smoke_fake()
+    fake.answers[path] = lambda request: httpx.Response(404, json=guardrail_404())
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-2:] == [f"smoke FAILED: OpenRouter answered HTTP 404 on {path}", prov.STOP]
+    assert "observed" not in " ".join(lines)
+
+
+def test_a_guardrail_404_on_a_probes_zdr_check_is_never_read(env, capsys):
+    body = Body(json.dumps(guardrail_404()).encode())
+    fake = probe_fake(guardrail_404(), guardrail_404())
+
+    def zdr(request):
+        if len([r for r in fake.requests if r.method == "GET"]) == 3:
+            return httpx.Response(404, stream=body)
+        return httpx.Response(200, json=SMOKE_LISTING)
+
+    fake.zdr = zdr
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    assert capsys.readouterr().out.splitlines()[2:] == ["smoke FAILED: ZDR list answered HTTP 404", prov.STOP]
+    assert body.read is False and len(fake.posts()) == 2
+
+
+def test_checks_name_the_404_and_every_other_cause_to_rule_out():
+    assert len(prov.OPERATOR_CHECKS) == 3
+    for cause in ("403", "404", "budget", "region", "content checks", "routing", "privacy", "data policy"):
+        assert cause in prov.OPERATOR_CHECKS[2]
+    assert "404" in prov.STOP and "KNOWLEDGE_ZDR_VERIFIED unset" in prov.STOP
+
+
+def test_the_provider_module_still_parses_as_python_3_9():
+    ast.parse(Path(prov.__file__).read_text(encoding="utf-8"), feature_version=(3, 9))
 
 
 def test_operator_doc_requires_zdr_only_and_matches_the_code():

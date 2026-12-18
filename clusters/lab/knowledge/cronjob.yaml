@@ -42,7 +42,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: sync
-              image: ghcr.io/baakhoff/knowledge:0.1.2
+              image: ghcr.io/baakhoff/knowledge:0.1.3
               command: [python, -m, knowledge.sync]
               securityContext:
                 allowPrivilegeEscalation: false

@@ -341,6 +341,164 @@ def test_closed_port_fails_closed(server):
     bare(info.value)
 
 
+# --- the synthetic smoke's denial probes over loopback ----------------------------------
+
+PROBES = (("openai/text-embedding-3-small", "azure"), ("cohere/rerank-5-fast", "cohere"))
+SMOKE_LISTING = {
+    "data": LISTING["data"]
+    + [{**entry, "model_id": model} for entry, (model, _) in zip(LISTING["data"], PROBES)]
+}
+# Synthetic wording only: no provider's verbatim text is assumed.
+GUARDRAIL_404 = {
+    "error": {
+        "code": 404,
+        "message": "Model is blocked by this guardrail; endpoints follow the data policy.",
+        "metadata": {"failed_routing_step": "synthetic-step"},
+    }
+}
+SEEN_404 = "HTTP 404 observed with guardrail model-refusal wording, cause not checked"
+LIMIT = 16 << 10
+
+
+def smoke_routes(server, probe):
+    """Both pinned models answer as expected; each probe model gets probe(h, model)."""
+    server.json(("GET", "/api/v1/endpoints/zdr"), SMOKE_LISTING)
+
+    def embed(h, body):
+        request = json.loads(body)
+        if request["model"] != prov.EMBED_MODEL:
+            return probe(h, request["model"])
+        h.reply(200, embeddings(len(request["input"])))
+
+    def rerank(h, body):
+        request = json.loads(body)
+        if request["model"] != prov.RERANK_MODEL:
+            return probe(h, request["model"])
+        result = {"index": 1, "relevance_score": 0.8, "document": {"text": request["documents"][1]}}
+        h.reply(200, {"model": prov.RERANK_MODEL, "results": [result]})
+
+    server.routes[("POST", "/api/v1/embeddings")] = embed
+    server.routes[("POST", "/api/v1/rerank")] = rerank
+
+
+def probe_models(server):
+    return [json.loads(body)["model"] for _, _, _, body in server.posts()[2:]]
+
+
+def test_smoke_accepts_the_guardrail_404_pair_over_http(server, capsys):
+    smoke_routes(server, lambda h, _model: h.reply(404, GUARDRAIL_404))
+    code = prov.main(["--smoke"], transport=Loopback(server.port))
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2:4] == [f"seen probe {model} via {slug}: {SEEN_404}" for model, slug in PROBES]
+    assert code == 0 and lines[-1] == prov.STOP
+    assert probe_models(server) == [model for model, _ in PROBES]
+
+
+def failed(model, status=404):
+    return f"smoke FAILED: denial probe {model} answered HTTP {status}, expected 403 or a recognized guardrail 404"
+
+
+def run_smoke(server, capsys):
+    code = prov.main(["--smoke"], transport=Loopback(server.port))
+    return code, capsys.readouterr().out.splitlines()
+
+
+def padded(size):
+    raw = json.dumps(GUARDRAIL_404).encode()
+    return raw + b" " * (size - len(raw))
+
+
+def test_smoke_reads_a_probes_404_up_to_16_kib_over_http(server, capsys):
+    smoke_routes(server, lambda h, _model: h.reply(404, padded(LIMIT)))
+    code, lines = run_smoke(server, capsys)
+    assert (code, lines[2:4]) == (0, [f"seen probe {model} via {slug}: {SEEN_404}" for model, slug in PROBES])
+
+
+def test_smoke_mixes_403_and_a_guardrail_404_over_http(server, capsys):
+    replies = {PROBES[0][0]: (403, {"error": {"code": 403, "message": CANARY}}), PROBES[1][0]: (404, GUARDRAIL_404)}
+    smoke_routes(server, lambda h, model: h.reply(*replies[model]))
+    code, lines = run_smoke(server, capsys)
+    assert code == 0 and lines[2:4] == [
+        f"seen probe {PROBES[0][0]} via azure: HTTP 403 observed, cause not checked",
+        f"seen probe {PROBES[1][0]} via cohere: {SEEN_404}",
+    ]
+    assert CANARY not in "\n".join(lines)
+
+
+def chunked_over_limit(h, _model):
+    h.send_response(404)
+    h.send_header("Transfer-Encoding", "chunked")
+    h.end_headers()
+    raw = padded(LIMIT + 1)
+    try:
+        for start in range(0, len(raw), 0x1000):
+            piece = raw[start : start + 0x1000]
+            h.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+        h.wfile.write(b"0\r\n\r\n")
+    except OSError:
+        pass  # the client hung up at its cap, as it should
+
+
+NOT_RECOGNIZED_OVER_HTTP = {
+    "generic 404": lambda h, _model: h.reply(404, {"error": {"code": 404, "message": "no route"}}),
+    "declared over 16 KiB": lambda h, _model: h.reply(404, padded(LIMIT + 1)),
+    "undeclared over 16 KiB": chunked_over_limit,
+    "gzip": lambda h, _model: h.reply(404, gzip.compress(json.dumps(GUARDRAIL_404).encode()), [("Content-Encoding", "gzip")]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_RECOGNIZED_OVER_HTTP))
+def test_smoke_fails_closed_on_another_404_over_http(server, case, capsys):
+    smoke_routes(server, NOT_RECOGNIZED_OVER_HTTP[case])
+    code, lines = run_smoke(server, capsys)
+    assert (code, lines[2:]) == (1, [failed(PROBES[0][0]), prov.STOP])
+    assert probe_models(server) == [PROBES[0][0]]
+
+
+def test_a_probes_404_redirect_is_not_followed(server, capsys):
+    smoke_routes(server, lambda h, _model: h.reply(307, b"", [("Location", "/x")]))
+    server.json(("POST", "/x"), GUARDRAIL_404, 404)
+    code, lines = run_smoke(server, capsys)
+    assert (code, lines[2:]) == (1, [failed(PROBES[0][0], 307), prov.STOP])
+    assert [path for _, path, _, _ in server.posts()] == ["/api/v1/embeddings", "/api/v1/rerank", "/api/v1/embeddings"]
+
+
+def test_a_probes_404_that_never_ends_hits_the_read_timeout(server, monkeypatch, capsys):
+    monkeypatch.setattr(prov, "_TIMEOUT", httpx.Timeout(0.3))
+    release = threading.Event()
+    raw = json.dumps(GUARDRAIL_404).encode()
+
+    def unfinished(h, _model):
+        h.send_response(404)
+        h.send_header("Content-Length", str(len(raw) + 64))
+        h.end_headers()
+        h.wfile.write(raw)
+        h.wfile.flush()
+        release.wait(5)  # holds the connection open until the test is done
+        h.close_connection = True
+
+    smoke_routes(server, unfinished)
+    start = time.monotonic()
+    try:
+        code, lines = run_smoke(server, capsys)
+    finally:
+        release.set()
+    assert time.monotonic() - start < 2
+    assert (code, lines[2:]) == (1, ["smoke FAILED: OpenRouter answer too slow", prov.STOP])
+
+
+def test_no_404_text_reaches_output_or_logs(server, caplog, capsys):
+    caplog.set_level(logging.DEBUG)
+    message = f"Model '{CANARY}' is denied by your guardrail. Endpoints must match your data policy."
+    error = {"code": 404, "message": message, "metadata": {"failed_routing_step": CANARY}}
+    smoke_routes(server, lambda h, _model: h.reply(404, {"error": error}))
+    code, lines = run_smoke(server, capsys)
+    assert code == 0 and lines[2:4] == [f"seen probe {model} via {slug}: {SEEN_404}" for model, slug in PROBES]
+    assert caplog.records
+    for text in ["\n".join(lines), *(record.getMessage() for record in caplog.records)]:
+        assert CANARY not in text and KEY not in text
+
+
 def test_nothing_sensitive_reaches_the_logs(server, caplog):
     caplog.set_level(logging.DEBUG)
     server.json(("POST", "/api/v1/embeddings"), {"error": {"code": 500, "message": CANARY}}, 500)
