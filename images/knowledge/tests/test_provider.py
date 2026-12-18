@@ -458,13 +458,14 @@ def test_embed_rejects_malformed_answers(env, case):
         make(env, Fake(embed=BAD_EMBED_ANSWERS[case])).embed(["a", "b"])
 
 
-# --- Azure's own id for the pinned embedding model ---------------------------
+# --- one alias per pinned route: Azure's and Cohere's own ids -----------------
 
 AZURE_ID = "text-embedding-3-large"
+COHERE_ID = "rerank-v5.0-pro"
 
 
-def test_azures_id_is_the_only_alias_and_only_for_the_pinned_route():
-    assert prov._ANSWER_ALIASES == {prov._EMBED: AZURE_ID}
+def test_each_alias_belongs_to_one_spelled_out_pinned_route():
+    assert prov._ANSWER_ALIASES == {prov._EMBED: AZURE_ID, prov._RERANK: COHERE_ID}
 
 
 REFUSED_EMBED_IDS = {
@@ -550,23 +551,29 @@ def test_a_changed_embedding_pin_accepts_no_alias(env, pin, answered, accepted):
     assert json.loads(post.content)["provider"]["only"] == [route.slug]
 
 
-def test_a_module_edited_to_another_pin_accepts_no_alias(env):
+def repinned(name, pinned, new):
+    """The module's own source with one pin constant edited, as a later change might."""
     module = ast.parse(Path(prov.__file__).read_text(encoding="utf-8"))
     (pin,) = [
         node
         for node in module.body
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "EMBED_MODEL" for t in node.targets)
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
     ]
-    assert ast.literal_eval(pin.value) == "openai/text-embedding-3-large"
-    pin.value = ast.copy_location(ast.Constant("openai/text-embedding-3-small"), pin.value)
-    repinned = types.ModuleType("repinned_provider")
-    exec(compile(module, "<repinned>", "exec"), vars(repinned))
+    assert ast.literal_eval(pin.value) == pinned
+    pin.value = ast.copy_location(ast.Constant(new), pin.value)
+    edited = types.ModuleType("repinned_provider")
+    exec(compile(module, "<repinned>", "exec"), vars(edited))
+    return edited
+
+
+def test_a_module_edited_to_another_pin_accepts_no_alias(env):
+    edited = repinned("EMBED_MODEL", "openai/text-embedding-3-large", "openai/text-embedding-3-small")
     fake = Fake(
         zdr=listing(entry(model_id="openai/text-embedding-3-small")),
         embed=embed_body(2, model=AZURE_ID, provider="Azure"),
     )
-    with pytest.raises(repinned.ProviderError) as info:
-        repinned.Provider(transport=fake.transport()).embed(["a", "b"])
+    with pytest.raises(edited.ProviderError) as info:
+        edited.Provider(transport=fake.transport()).embed(["a", "b"])
     assert str(info.value) == "embedding answer names another model"
     assert json.loads(fake.posts()[0].content)["model"] == "openai/text-embedding-3-small"
 
@@ -780,12 +787,97 @@ def test_rerank_rejects_malformed_answers(env, case):
         make(env, Fake(rerank=BAD_RERANK_ANSWERS[case])).rerank("q", PASSAGES, 2)
 
 
-@pytest.mark.parametrize("model, provider", [("rerank-5-pro", "Cohere"), (AZURE_ID, "Azure"), (AZURE_ID, "Cohere")])
-def test_rerank_accepts_no_alias(env, model, provider):
-    answer = rerank_answer([(2, 0.9), (0, 0.5)], model=model, provider=provider)
+TOP_TWO = [(2, 0.9), (0, 0.5)]
+REFUSED_RERANK_IDS = {
+    "pinned id without its prefix, Cohere": rerank_answer(TOP_TWO, model="rerank-5-pro"),
+    "Azure's id, Azure": rerank_answer(TOP_TWO, model=AZURE_ID, provider="Azure"),
+    "Azure's id, Cohere": rerank_answer(TOP_TWO, model=AZURE_ID),
+    "Cohere's id, provider missing": {k: v for k, v in rerank_answer(TOP_TWO, model=COHERE_ID).items() if k != "provider"},
+    "Cohere's id, provider null": rerank_answer(TOP_TWO, model=COHERE_ID, provider=None),
+    "Cohere's id, provider lowercase": rerank_answer(TOP_TWO, model=COHERE_ID, provider="cohere"),
+    "Cohere's id, provider padded": rerank_answer(TOP_TWO, model=COHERE_ID, provider="Cohere "),
+    "Cohere's id, provider in a list": rerank_answer(TOP_TWO, model=COHERE_ID, provider=["Cohere"]),
+    "Cohere's id, another provider": rerank_answer(TOP_TWO, model=COHERE_ID, provider="Azure"),
+    "model null, Cohere": rerank_answer(TOP_TWO, model=None),
+    "model in a list, Cohere": rerank_answer(TOP_TWO, model=[COHERE_ID]),
+    "model in another case, Cohere": rerank_answer(TOP_TWO, model="Rerank-v5.0-Pro"),
+    "model padded, Cohere": rerank_answer(TOP_TWO, model=COHERE_ID + " "),
+    "model with a prefix, Cohere": rerank_answer(TOP_TWO, model="cohere/" + COHERE_ID),
+    "model with a suffix, Cohere": rerank_answer(TOP_TWO, model=COHERE_ID + "-2026"),
+    "another version, Cohere": rerank_answer(TOP_TWO, model="rerank-v5-pro"),
+    "older model, Cohere": rerank_answer(TOP_TWO, model="rerank-v3.5"),
+    "fast variant, Cohere": rerank_answer(TOP_TWO, model="rerank-v5.0-fast"),
+    "canonical fast model, Cohere": rerank_answer(TOP_TWO, model="cohere/rerank-5-fast"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_RERANK_IDS))
+def test_rerank_refuses_every_other_model_and_provider_pair(env, case):
+    with pytest.raises(prov.ProviderError) as info:
+        make(env, Fake(rerank=REFUSED_RERANK_IDS[case])).rerank("q", PASSAGES, 2)
+    assert str(info.value) == "rerank answer names another model"
+
+
+COHERE_ANSWERS_STILL_CHECKED = {
+    "too few": (rerank_answer([(2, 0.9)], model=COHERE_ID), "rerank answer has the wrong count"),
+    "ascending": (rerank_answer([(0, 0.5), (2, 0.9)], model=COHERE_ID), "rerank answer is not ordered by descending score"),
+    "duplicate index": ({**bad_result(1, index=2), "model": COHERE_ID}, "answer index is missing, out of range or repeated"),
+    "score above one": ({**bad_result(0, relevance_score=1.5), "model": COHERE_ID}, "rerank score is not a number from 0 to 1"),
+    "document of another passage": (
+        {**bad_result(1, document={"text": "p1"}), "model": COHERE_ID},
+        "rerank result does not echo its passage",
+    ),
+    "item error": ({**bad_result(1, error={"message": "x"}), "model": COHERE_ID}, "rerank answer is malformed or carries an error"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(COHERE_ANSWERS_STILL_CHECKED))
+def test_cohere_id_skips_none_of_the_other_answer_checks(env, case):
+    answer, message = COHERE_ANSWERS_STILL_CHECKED[case]
+    assert answer["model"] == COHERE_ID and answer["provider"] == "Cohere"
     with pytest.raises(prov.ProviderError) as info:
         make(env, Fake(rerank=answer)).rerank("q", PASSAGES, 2)
+    assert str(info.value) == message
+
+
+@pytest.mark.parametrize(
+    "pin, answered, accepted",
+    [
+        pytest.param({"model": "cohere/rerank-5-fast"}, "cohere/rerank-5-fast", True, id="model, own id"),
+        pytest.param({"model": "cohere/rerank-5-fast"}, COHERE_ID, False, id="model, old alias"),
+        pytest.param({"model": "cohere/rerank-5-fast"}, "rerank-v5.0-fast", False, id="model, bare id"),
+        pytest.param({"slug": "cohere/eu"}, "cohere/rerank-5-pro", True, id="endpoint, own id"),
+        pytest.param({"slug": "cohere/eu"}, COHERE_ID, False, id="endpoint, old alias"),
+    ],
+)
+def test_a_changed_rerank_pin_accepts_no_alias(env, pin, answered, accepted):
+    route = prov._RERANK._replace(**pin)
+    env.setattr(prov, "_RERANK", route)
+    fake = Fake(
+        zdr=listing({**RERANK_ENTRY, "model_id": route.model, "tag": route.slug}),
+        rerank=rerank_answer(TOP_TWO, model=answered, provider="Cohere"),
+    )
+    if accepted:
+        assert make(env, fake).rerank("q", PASSAGES, 2) == TOP_TWO
+    else:
+        with pytest.raises(prov.ProviderError) as info:
+            make(env, fake).rerank("q", PASSAGES, 2)
+        assert str(info.value) == "rerank answer names another model"
+    (post,) = fake.posts()
+    assert json.loads(post.content)["model"] == route.model
+    assert json.loads(post.content)["provider"]["only"] == [route.slug]
+
+
+def test_a_module_edited_to_another_rerank_pin_accepts_no_alias(env):
+    edited = repinned("RERANK_MODEL", "cohere/rerank-5-pro", "cohere/rerank-5-fast")
+    fake = Fake(
+        zdr=listing({**RERANK_ENTRY, "model_id": "cohere/rerank-5-fast"}),
+        rerank=rerank_answer(TOP_TWO, model=COHERE_ID, provider="Cohere"),
+    )
+    with pytest.raises(edited.ProviderError) as info:
+        edited.Provider(transport=fake.transport()).rerank("q", PASSAGES, 2)
     assert str(info.value) == "rerank answer names another model"
+    assert json.loads(fake.posts()[0].content)["model"] == "cohere/rerank-5-fast"
 
 
 def test_rerank_index_stays_required_even_for_one_passage(env):
@@ -865,18 +957,18 @@ def denial(status):
     return httpx.Response(status, json={"error": {"code": status, "message": CANARY + " budget limit reached"}})
 
 
-def smoke_fake(probe_status=403, top=1, **embed_over):
+def smoke_fake(probe_status=403, top=1, embed_over=None, rerank_over=None):
     def embed(request):
         body = json.loads(request.content)
         if body["model"] != prov.EMBED_MODEL:
             return denial(probe_status)
-        return httpx.Response(200, json=embed_body(len(body["input"]), **embed_over))
+        return httpx.Response(200, json=embed_body(len(body["input"]), **(embed_over or {})))
 
     def rerank(request):
         body = json.loads(request.content)
         if body["model"] != prov.RERANK_MODEL:
             return denial(probe_status)
-        answer = rerank_body([(top, 0.8)])
+        answer = rerank_body([(top, 0.8)], **(rerank_over or {}))
         answer["results"][0]["document"] = {"text": body["documents"][top]}
         return httpx.Response(200, json=answer)
 
@@ -943,20 +1035,31 @@ def test_smoke_does_not_count_a_late_403(env, clock, capsys):
     assert "too slow" in out and "observed" not in out
 
 
-def test_smoke_accepts_azures_model_id_like_the_service(env, capsys):
-    fake = smoke_fake(model="text-embedding-3-large", provider="Azure")
+def test_smoke_accepts_both_aliases_like_the_service(env, capsys):
+    fake = smoke_fake(
+        embed_over={"model": AZURE_ID, "provider": "Azure"}, rerank_over={"model": COHERE_ID, "provider": "Cohere"}
+    )
     assert prov.main(["--smoke"], transport=fake.transport()) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == "ok   embeddings: 2 finite nonzero vectors of 3072 from openai/text-embedding-3-large via azure"
-    assert sum(line.endswith(": HTTP 403 observed, cause not checked") for line in lines) == 2
+    assert lines[:4] == [
+        "ok   embeddings: 2 finite nonzero vectors of 3072 from openai/text-embedding-3-large via azure",
+        "ok   rerank: cohere/rerank-5-pro via cohere ranked the synthetic passages as expected",
+        "seen probe openai/text-embedding-3-small via azure: HTTP 403 observed, cause not checked",
+        "seen probe cohere/rerank-5-fast via cohere: HTTP 403 observed, cause not checked",
+    ]
     assert lines[-1] == prov.STOP
-    sent = json.loads(fake.posts()[0].content)
-    assert sent["model"] == "openai/text-embedding-3-large"
-    assert sent["provider"] == {"only": ["azure"], "allow_fallbacks": False, "zdr": True, "data_collection": "deny"}
+    policy = {"allow_fallbacks": False, "zdr": True, "data_collection": "deny"}
+    sent = [json.loads(r.content) for r in fake.posts()]
+    assert [(body["model"], body["provider"]) for body in sent] == [
+        ("openai/text-embedding-3-large", {"only": ["azure"], **policy}),
+        ("cohere/rerank-5-pro", {"only": ["cohere"], **policy}),
+        ("openai/text-embedding-3-small", {"only": ["azure"], **policy}),
+        ("cohere/rerank-5-fast", {"only": ["cohere"], **policy}),
+    ]
 
 
 def test_smoke_refuses_azures_model_id_without_azure(env, capsys):
-    fake = smoke_fake(model="text-embedding-3-large")
+    fake = smoke_fake(embed_over={"model": "text-embedding-3-large"})
     assert prov.main(["--smoke"], transport=fake.transport()) == 1
     lines = capsys.readouterr().out.splitlines()
     assert lines == ["smoke FAILED: embedding answer names another model", prov.STOP]

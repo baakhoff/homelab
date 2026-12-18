@@ -3,6 +3,18 @@
 All notable changes to the knowledge image. The version is in `VERSION`
 and is the image's tag.
 
+## 0.1.2 (unreleased)
+
+- The provider accepts one more rerank answer: `model` `rerank-v5.0-pro`
+  together with `provider` exactly `Cohere`, on the pinned
+  `cohere/rerank-5-pro` route only. The service and
+  `python -m knowledge.provider --smoke` both use it; both stopped at
+  `rerank answer names another model` on such an answer before. That id
+  without `Cohere`, any other id or provider (`rerank-v5.0-fast`
+  included), and an answer failing any other check still fail, and a
+  changed pin accepts no alias. The embedding alias, the request, its ZDR
+  policy and every other check are unchanged.
+
 ## 0.1.1 (unreleased)
 
 - The provider accepts one more embedding answer: `model`
