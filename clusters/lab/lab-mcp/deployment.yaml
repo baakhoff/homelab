@@ -34,7 +34,7 @@ spec:
           # The tag is images/lab-mcp/VERSION. A code change bumps both in
           # one commit; until the new image is built the old pod keeps
           # serving, because the rollout waits for the new one to be ready.
-          image: ghcr.io/baakhoff/lab-mcp:0.3.0
+          image: ghcr.io/baakhoff/lab-mcp:0.4.0
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -58,6 +58,10 @@ spec:
             # Secret: it is no secret, and `env` wins over `envFrom`.
             - name: GEOMETRY_WORKER_URL
               value: http://geometry.geometry.svc.cluster.local
+            # Keep knowledge off until its API and dedicated bearer are ready.
+            # Explicit env takes precedence over any value from the Secret.
+            - name: KNOWLEDGE_URL
+              value: ""
             # "true" lets models_package_save add revisions to Manyfold;
             # "false" keeps it off. Separate from MANYFOLD_SAVE_ENABLED.
             - name: MANYFOLD_PACKAGE_SAVE_ENABLED

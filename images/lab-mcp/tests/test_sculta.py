@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from lab_mcp import core, geometry, sculta, tools
+from lab_mcp import core, geometry, knowledge, sculta, tools
 from lab_mcp.app import PRIVATE_TOOLS, PROJECTED_TOOLS, _logged
 
 SIX = ["sculta_eval", "sculta_preview", "sculta_export", "sculta_process", "sculta_inspect", "sculta_spec"]
@@ -202,12 +202,12 @@ NEW = ["metrics_query", "notes_backlinks", "notes_archive", "files_inspect", "mo
 PACKAGE = {"models_package_save", "models_package_verify"}
 
 
-def test_the_private_tools_are_the_nine_the_six_new_ones_the_package_and_the_geometry_tools():
-    assert PRIVATE_TOOLS == {*SIX, "models_search", "models_get", "models_save", *NEW, *PACKAGE, *geometry.TOOL_NAMES}
-    assert len(PRIVATE_TOOLS) == 15 + 2 + 25
+def test_private_tools_and_conditional_registration():
+    always_private = {*SIX, "models_search", "models_get", "models_save", *NEW, *PACKAGE}
+    assert PRIVATE_TOOLS == always_private | geometry.TOOL_NAMES | knowledge.TOOL_NAMES
     names = [fn.__name__ for fn in tools.TOOLS]
-    # The geometry tools are registered only with GEOMETRY_WORKER_URL set (tests/test_geometry.py).
-    assert len(names) == len(set(names)) and PRIVATE_TOOLS - geometry.TOOL_NAMES <= set(names)
+    # The geometry and knowledge groups each have a discovery gate.
+    assert len(names) == len(set(names)) and always_private <= set(names)
 
 
 def test_only_the_sculta_tools_models_save_and_the_geometry_tools_note_runs_for_the_warehouse():
@@ -712,8 +712,11 @@ def test_the_private_tools_log_sizes_and_kinds_only(name, capsys):
     line = json.loads(output)
     assert not any(secret in output for secret in SECRETS)
     assert line["tool"] == name and line["ok"] is False and line["error"] == "ToolError"
-    assert line["args"] == {"code": "<11 chars>", "file": "<15 chars>", "name": "<16 chars>", "size": 512,
-                            "center": True, "scale": "<3 items>", "token": "<11 chars>"}
+    if name in knowledge.TOOL_NAMES:
+        assert set(line) == {"event", "tool", "ok", "ms", "error"}
+    else:
+        assert line["args"] == {"code": "<11 chars>", "file": "<15 chars>", "name": "<16 chars>", "size": 512,
+                                "center": True, "scale": "<3 items>", "token": "<11 chars>"}
 
 
 @pytest.mark.parametrize("name", sorted(PRIVATE_TOOLS))

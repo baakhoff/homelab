@@ -85,6 +85,7 @@ async def lab_services() -> str:
         "selected cover without writing; api_call on models stays read only.",
         "",
         *([geometry.SERVICE_NOTE, ""] if geometry.enabled() else []),
+        *([knowledge.SERVICE_NOTE, ""] if knowledge.enabled() else []),
         "Files: tools that produce a file save it in a scratch workspace on the server (files_list shows it). "
         f"The person downloads one with GET {core.PUBLIC_URL}/files/NAME and uploads one with "
         f"PUT {core.PUBLIC_URL}/files/NAME, both with the same Authorization header as this server. "
@@ -1401,7 +1402,7 @@ async def pdf_ocr(file: str, languages: str = "eng+rus", save_as: str = "") -> s
 
 # --- 3D models: the model library (Manyfold), then Sculta -------------------------
 
-from . import geometry  # noqa: E402
+from . import geometry, knowledge  # noqa: E402
 from .inspection import files_inspect  # noqa: E402
 from .metrics import metrics_query  # noqa: E402
 from .models import MODEL_TOOLS, models_preview, models_verify  # noqa: E402

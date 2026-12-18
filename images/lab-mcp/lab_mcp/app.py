@@ -13,10 +13,11 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
-from . import core, geometry, sculta, tools
+from . import core, geometry, knowledge, sculta, tools
 
 INSTRUCTIONS = """\
 Tools for the household's home server ("the lab"): notes, tasks, saved links,
@@ -42,7 +43,7 @@ PRIVATE_TOOLS = frozenset({
     "models_search", "models_get", "models_save",
     "metrics_query", "notes_backlinks", "notes_archive", "files_inspect", "models_verify", "models_preview",
     "models_package_save", "models_package_verify",
-}) | geometry.TOOL_NAMES
+}) | geometry.TOOL_NAMES | knowledge.TOOL_NAMES
 # The tools whose log lines the warehouse keeps as runs, each with a run_id.
 # pipelines/dbt/models/ods/sculta_runs.sql lists the seven named here; the
 # geometry tools' run fields are in README.md ("What a geometry call logs").
@@ -116,16 +117,17 @@ def _size_only(value: Any) -> Any:
 def _logged(fn: Any) -> Any:
     private = fn.__name__ in PRIVATE_TOOLS
     projected = fn.__name__ in PROJECTED_TOOLS
+    knowledge_tool = fn.__name__ in knowledge.TOOL_NAMES
 
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         started = time.monotonic()
         facts: dict[str, Any] = {"run_id": secrets.token_hex(8)} if projected else {}
-        shown = {
+        arg_fields = {} if knowledge_tool else {"args": {
             key: (_size_only(value) if private else f"<{len(str(value))} chars>" if key in _QUIET
                   else _hide_geometry_names(str(value))[:300])
             for key, value in kwargs.items() if value not in (None, "", [], {})
-        }
+        }}
         extra: dict[str, Any] = {}
         noted = sculta.RUN.set(facts) if private else None
         try:
@@ -135,9 +137,9 @@ def _logged(fn: Any) -> Any:
                 facts.setdefault("failure_kind", "tool_error")
             if private and facts:
                 extra["run"] = facts
-            core.log(tool=fn.__name__, ok=False, ms=round((time.monotonic() - started) * 1000), args=shown,
+            core.log(tool=fn.__name__, ok=False, ms=round((time.monotonic() - started) * 1000),
                      error=type(exc).__name__ if private else _hide_geometry_names(f"{type(exc).__name__}: {exc}")[:300],
-                     **extra)
+                     **arg_fields, **extra)
             if isinstance(exc, core.ToolError):
                 raise
             if private:
@@ -148,8 +150,9 @@ def _logged(fn: Any) -> Any:
                 sculta.RUN.reset(noted)
         if private and facts:
             extra["run"] = facts
-        core.log(tool=fn.__name__, ok=True, ms=round((time.monotonic() - started) * 1000), args=shown,
-                 chars=len(result) if isinstance(result, str) else None, **extra)
+        if not knowledge_tool:
+            extra["chars"] = len(result) if isinstance(result, str) else None
+        core.log(tool=fn.__name__, ok=True, ms=round((time.monotonic() - started) * 1000), **arg_fields, **extra)
         return result
 
     return wrapper
@@ -171,19 +174,33 @@ class TokenDoor:
         await self.app(scope, receive, send)
 
 
+class _KnowledgeMCPServer(MCPServer):
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        if name in knowledge.TOOL_NAMES and not knowledge.valid_arguments(name, arguments):
+            # The SDK normally coerces types and includes rejected input in validation errors.
+            return CallToolResult(is_error=True, content=[TextContent(type="text", text=knowledge.INVALID_ARGUMENTS)])
+        return await super().call_tool(name, arguments, context)
+
+
 def build_app() -> Any:
     token = os.environ.get("MCP_TOKEN", "").strip()
     if len(token) < 24:
         raise SystemExit("MCP_TOKEN must be set, and at least 24 characters long")
     core.WORK.mkdir(parents=True, exist_ok=True)
 
-    server = MCPServer("lab", instructions=INSTRUCTIONS)
+    knowledge_enabled = knowledge.enabled()
+    server_type = _KnowledgeMCPServer if knowledge_enabled else MCPServer
+    server = server_type("lab", instructions=INSTRUCTIONS)
     for name in ("httpx", "mcp.server.mcpserver.server"):
         logging.getLogger(name).addFilter(_QUIET_FOR_PRIVATE)
     for name in ("uvicorn.access", "uvicorn.error"):
         logging.getLogger(name).addFilter(_NO_GEOMETRY_NAMES)
     for fn in tools.TOOLS:
         server.tool(structured_output=False)(_logged(fn))
+    if knowledge_enabled:
+        read_only = ToolAnnotations(readOnlyHint=True)
+        for fn in knowledge.KNOWLEDGE_TOOLS:
+            server.tool(structured_output=False, annotations=read_only)(_logged(fn))
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> Response:

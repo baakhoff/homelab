@@ -263,6 +263,17 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # Knowledge API only; the matching ingress rule lives with that service.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: knowledge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: knowledge
+      ports:
+        - protocol: TCP
+          port: 8080
     # The public internet, and only it: every private range is cut out, so
     # a URL handed to web_read cannot be pointed at the house or the cluster.
     - to:
