@@ -145,6 +145,46 @@ def test_round_trip_over_http(server):
             assert json.loads(body)["provider"]["zdr"] is True
 
 
+CANONICAL_REQUEST = {
+    "model": "openai/text-embedding-3-large",
+    "input": ["a", "b"],
+    "encoding_format": "float",
+    "provider": {"only": ["azure"], "allow_fallbacks": False, "zdr": True, "data_collection": "deny"},
+}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(embeddings(2), id="canonical id, provider omitted"),
+        pytest.param({**embeddings(2), "provider": "Azure"}, id="canonical id, Azure"),
+        pytest.param({**embeddings(2), "model": "text-embedding-3-large", "provider": "Azure"}, id="Azure's id, Azure"),
+    ],
+)
+def test_embedding_answer_ids_over_http(server, answer):
+    server.json(("POST", "/api/v1/embeddings"), answer)
+    assert provider(server).embed(["a", "b"]) == [vector(0), vector(1)]
+    ((_method, path, _headers, body),) = server.posts()
+    assert path == "/api/v1/embeddings"
+    assert json.loads(body) == CANONICAL_REQUEST
+
+
+@pytest.mark.parametrize(
+    "provider_field",
+    [
+        pytest.param({}, id="provider omitted"),
+        pytest.param({"provider": None}, id="provider null"),
+        pytest.param({"provider": "OpenAI"}, id="another provider"),
+    ],
+)
+def test_azures_id_without_azure_fails_over_http(server, provider_field):
+    server.json(("POST", "/api/v1/embeddings"), {**embeddings(2), "model": "text-embedding-3-large", **provider_field})
+    with pytest.raises(prov.ProviderError) as info:
+        provider(server).embed([CANARY, "b"])
+    assert str(info.value) == "embedding answer names another model"
+    bare(info.value)
+
+
 def test_zdr_redirect_is_not_followed(server):
     server.json(("GET", "/api/v1/endpoints/zdr"), b"", 302, [("Location", "/x")])
     server.json(("GET", "/x"), LISTING)

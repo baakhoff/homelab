@@ -125,7 +125,7 @@ def test_only_the_package_is_copied_in():
 
 def test_version_and_changelog_agree():
     version = (IMAGE / "VERSION").read_text().strip()
-    assert version == "0.1.0"
+    assert version == "0.1.1"
     assert re.search(rf"^## {re.escape(version)}\b", (IMAGE / "CHANGELOG.md").read_text(), re.M)
 
 

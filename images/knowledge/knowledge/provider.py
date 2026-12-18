@@ -45,6 +45,12 @@ class _Route(NamedTuple):
 
 _EMBED = _Route("/api/v1/embeddings", EMBED_MODEL, "azure", "Azure")
 _RERANK = _Route("/api/v1/rerank", RERANK_MODEL, "cohere", "Cohere")
+# The one other model id an answer may carry: an id Azure was seen to answer with on the
+# pinned embedding route, valid only with that provider named in the answer. Keyed by the
+# whole route, spelled out, so a changed pin accepts no alias.
+_ANSWER_ALIASES = {
+    _Route("/api/v1/embeddings", "openai/text-embedding-3-large", "azure", "Azure"): "text-embedding-3-large",
+}
 
 
 def _enabled() -> bool:
@@ -230,11 +236,20 @@ def _require_zdr(listing, route: _Route) -> None:
         raise ProviderError("ZDR endpoint is not marked free of Safety Retention")
 
 
+def _named_by_alias(answer: dict, route: _Route) -> bool:
+    """The route's one alias, exactly, with the route's provider named explicitly."""
+    alias = _ANSWER_ALIASES.get(route)
+    model, provider = answer.get("model"), answer.get("provider")
+    if alias is None or type(model) is not str or type(provider) is not str:
+        return False
+    return model == alias and provider == route.provider_name
+
+
 def _envelope(answer, route: _Route, items: str, kind: str) -> list:
-    """The shared answer checks: no error, the exact model, no other provider, item objects."""
+    """The shared answer checks: no error, the model or its route's alias, no other provider, item objects."""
     if not isinstance(answer, dict) or "error" in answer:
         raise ProviderError(f"{kind} answer is malformed or carries an error")
-    if answer.get("model") != route.model:
+    if answer.get("model") != route.model and not _named_by_alias(answer, route):
         raise ProviderError(f"{kind} answer names another model")
     if answer.get("provider", route.provider_name) != route.provider_name:
         raise ProviderError(f"{kind} answer names another provider")
