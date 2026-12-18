@@ -3,6 +3,17 @@
 All notable changes to the knowledge image. The version is in `VERSION`
 and is the image's tag.
 
+## 0.1.1 (unreleased)
+
+- The provider accepts one more embedding answer: `model`
+  `text-embedding-3-large` together with `provider` exactly `Azure`, on the
+  pinned `openai/text-embedding-3-large` route only. The service and
+  `python -m knowledge.provider --smoke` both use it; both stopped at
+  `embedding answer names another model` on such an answer before. That
+  id without `Azure`, any other id or provider, and any rerank alias still
+  fail, and a changed pin accepts no alias. The request, its ZDR policy
+  and every other check are unchanged.
+
 ## 0.1.0 (unreleased)
 
 First version: the service's own code, behind gates that are all off by

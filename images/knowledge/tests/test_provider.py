@@ -1,6 +1,9 @@
 """Unit tests for knowledge.provider, with an injected in-memory transport only."""
 
+import ast
 import json
+import types
+from pathlib import Path
 
 import httpx
 import pytest
@@ -455,6 +458,119 @@ def test_embed_rejects_malformed_answers(env, case):
         make(env, Fake(embed=BAD_EMBED_ANSWERS[case])).embed(["a", "b"])
 
 
+# --- Azure's own id for the pinned embedding model ---------------------------
+
+AZURE_ID = "text-embedding-3-large"
+
+
+def test_azures_id_is_the_only_alias_and_only_for_the_pinned_route():
+    assert prov._ANSWER_ALIASES == {prov._EMBED: AZURE_ID}
+
+
+REFUSED_EMBED_IDS = {
+    "Azure's id, provider missing": embed_body(2, model=AZURE_ID),
+    "Azure's id, provider null": embed_body(2, model=AZURE_ID, provider=None),
+    "Azure's id, provider lowercase": embed_body(2, model=AZURE_ID, provider="azure"),
+    "Azure's id, provider padded": embed_body(2, model=AZURE_ID, provider="Azure "),
+    "Azure's id, provider in a list": embed_body(2, model=AZURE_ID, provider=["Azure"]),
+    "Azure's id, another provider": embed_body(2, model=AZURE_ID, provider="OpenAI"),
+    "model missing, Azure": {k: v for k, v in embed_body(2, provider="Azure").items() if k != "model"},
+    "model null, Azure": embed_body(2, model=None, provider="Azure"),
+    "model in a list, Azure": embed_body(2, model=[AZURE_ID], provider="Azure"),
+    "model a number, Azure": embed_body(2, model=3, provider="Azure"),
+    "model in another case, Azure": embed_body(2, model="Text-Embedding-3-Large", provider="Azure"),
+    "model padded, Azure": embed_body(2, model=AZURE_ID + " ", provider="Azure"),
+    "model with another prefix, Azure": embed_body(2, model="azure/" + AZURE_ID, provider="Azure"),
+    "model with a suffix, Azure": embed_body(2, model=AZURE_ID + "-2024", provider="Azure"),
+    "another bare model, Azure": embed_body(2, model="text-embedding-3-small", provider="Azure"),
+    "another canonical model, Azure": embed_body(2, model="openai/text-embedding-3-small", provider="Azure"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_EMBED_IDS))
+def test_embed_refuses_every_other_model_and_provider_pair(env, case):
+    with pytest.raises(prov.ProviderError) as info:
+        make(env, Fake(embed=REFUSED_EMBED_IDS[case])).embed(["a", "b"])
+    assert str(info.value) == "embedding answer names another model"
+
+
+@pytest.mark.parametrize("provider", [None, "azure", "OpenAI", ["Azure"]])
+def test_embed_refuses_the_canonical_id_with_a_contradicting_provider(env, provider):
+    with pytest.raises(prov.ProviderError) as info:
+        make(env, Fake(embed=embed_body(2, provider=provider))).embed(["a", "b"])
+    assert str(info.value) == "embedding answer names another provider"
+
+
+AZURE_ANSWERS_STILL_CHECKED = {
+    "too few": (embed_body(1, model=AZURE_ID, provider="Azure"), "embedding answer has the wrong shape or count"),
+    "object mismatch": (
+        embed_body(2, model=AZURE_ID, provider="Azure", object="chat.completion"),
+        "embedding answer has the wrong shape or count",
+    ),
+    "short vector": ({**bad_item(embedding=vector(1, 1536)), "model": AZURE_ID, "provider": "Azure"},
+                     "embedding has the wrong shape"),
+    "zero vector": ({**bad_item(embedding=[0.0] * 3072), "model": AZURE_ID, "provider": "Azure"},
+                    "embedding is not a finite nonzero vector"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(AZURE_ANSWERS_STILL_CHECKED))
+def test_azures_id_skips_none_of_the_other_answer_checks(env, case):
+    answer, message = AZURE_ANSWERS_STILL_CHECKED[case]
+    with pytest.raises(prov.ProviderError) as info:
+        make(env, Fake(embed=answer)).embed(["a", "b"])
+    assert str(info.value) == message
+
+
+@pytest.mark.parametrize(
+    "pin, answered, accepted",
+    [
+        pytest.param({"model": "openai/text-embedding-3-small"}, "openai/text-embedding-3-small", True, id="model, own id"),
+        pytest.param({"model": "openai/text-embedding-3-small"}, AZURE_ID, False, id="model, old alias"),
+        pytest.param({"model": "openai/text-embedding-3-small"}, "text-embedding-3-small", False, id="model, bare id"),
+        pytest.param({"slug": "azure/eu"}, "openai/text-embedding-3-large", True, id="endpoint, own id"),
+        pytest.param({"slug": "azure/eu"}, AZURE_ID, False, id="endpoint, old alias"),
+    ],
+)
+def test_a_changed_embedding_pin_accepts_no_alias(env, pin, answered, accepted):
+    route = prov._EMBED._replace(**pin)
+    env.setattr(prov, "_EMBED", route)
+    fake = Fake(
+        zdr=listing(entry(model_id=route.model, tag=route.slug)),
+        embed=embed_body(2, model=answered, provider="Azure"),
+    )
+    if accepted:
+        assert make(env, fake).embed(["a", "b"]) == [vector(0), vector(1)]
+    else:
+        with pytest.raises(prov.ProviderError) as info:
+            make(env, fake).embed(["a", "b"])
+        assert str(info.value) == "embedding answer names another model"
+    (post,) = fake.posts()
+    assert json.loads(post.content)["model"] == route.model
+    assert json.loads(post.content)["provider"]["only"] == [route.slug]
+
+
+def test_a_module_edited_to_another_pin_accepts_no_alias(env):
+    module = ast.parse(Path(prov.__file__).read_text(encoding="utf-8"))
+    (pin,) = [
+        node
+        for node in module.body
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "EMBED_MODEL" for t in node.targets)
+    ]
+    assert ast.literal_eval(pin.value) == "openai/text-embedding-3-large"
+    pin.value = ast.copy_location(ast.Constant("openai/text-embedding-3-small"), pin.value)
+    repinned = types.ModuleType("repinned_provider")
+    exec(compile(module, "<repinned>", "exec"), vars(repinned))
+    fake = Fake(
+        zdr=listing(entry(model_id="openai/text-embedding-3-small")),
+        embed=embed_body(2, model=AZURE_ID, provider="Azure"),
+    )
+    with pytest.raises(repinned.ProviderError) as info:
+        repinned.Provider(transport=fake.transport()).embed(["a", "b"])
+    assert str(info.value) == "embedding answer names another model"
+    assert json.loads(fake.posts()[0].content)["model"] == "openai/text-embedding-3-small"
+
+
 def without_index(body):
     for item in body["data"]:
         del item["index"]
@@ -664,6 +780,14 @@ def test_rerank_rejects_malformed_answers(env, case):
         make(env, Fake(rerank=BAD_RERANK_ANSWERS[case])).rerank("q", PASSAGES, 2)
 
 
+@pytest.mark.parametrize("model, provider", [("rerank-5-pro", "Cohere"), (AZURE_ID, "Azure"), (AZURE_ID, "Cohere")])
+def test_rerank_accepts_no_alias(env, model, provider):
+    answer = rerank_answer([(2, 0.9), (0, 0.5)], model=model, provider=provider)
+    with pytest.raises(prov.ProviderError) as info:
+        make(env, Fake(rerank=answer)).rerank("q", PASSAGES, 2)
+    assert str(info.value) == "rerank answer names another model"
+
+
 def test_rerank_index_stays_required_even_for_one_passage(env):
     # Unlike embeddings, OpenRouter's rerank result schema requires index.
     answer = {**rerank_answer([(0, 0.9)]), "results": [{"relevance_score": 0.9, "document": {"text": "p0"}}]}
@@ -741,12 +865,12 @@ def denial(status):
     return httpx.Response(status, json={"error": {"code": status, "message": CANARY + " budget limit reached"}})
 
 
-def smoke_fake(probe_status=403, top=1):
+def smoke_fake(probe_status=403, top=1, **embed_over):
     def embed(request):
         body = json.loads(request.content)
         if body["model"] != prov.EMBED_MODEL:
             return denial(probe_status)
-        return httpx.Response(200, json=embed_body(len(body["input"])))
+        return httpx.Response(200, json=embed_body(len(body["input"]), **embed_over))
 
     def rerank(request):
         body = json.loads(request.content)
@@ -817,6 +941,26 @@ def test_smoke_does_not_count_a_late_403(env, clock, capsys):
     assert prov.main(["--smoke"], transport=fake.transport()) == 1
     out = capsys.readouterr().out
     assert "too slow" in out and "observed" not in out
+
+
+def test_smoke_accepts_azures_model_id_like_the_service(env, capsys):
+    fake = smoke_fake(model="text-embedding-3-large", provider="Azure")
+    assert prov.main(["--smoke"], transport=fake.transport()) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "ok   embeddings: 2 finite nonzero vectors of 3072 from openai/text-embedding-3-large via azure"
+    assert sum(line.endswith(": HTTP 403 observed, cause not checked") for line in lines) == 2
+    assert lines[-1] == prov.STOP
+    sent = json.loads(fake.posts()[0].content)
+    assert sent["model"] == "openai/text-embedding-3-large"
+    assert sent["provider"] == {"only": ["azure"], "allow_fallbacks": False, "zdr": True, "data_collection": "deny"}
+
+
+def test_smoke_refuses_azures_model_id_without_azure(env, capsys):
+    fake = smoke_fake(model="text-embedding-3-large")
+    assert prov.main(["--smoke"], transport=fake.transport()) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == ["smoke FAILED: embedding answer names another model", prov.STOP]
+    assert [r.url.path for r in fake.posts()] == ["/api/v1/embeddings"]
 
 
 def test_smoke_fails_when_the_ranking_is_wrong(env, capsys):

@@ -78,7 +78,13 @@ most 8 MiB, checked against `Content-Length` and while reading.
 
 - Embeddings: a top-level object with no `error`, `object` equal to `"list"`, `model`
   present and equal to `openai/text-embedding-3-large`, and `provider`, if present, equal
-  to `Azure`. `data` holds exactly one item per input, none with `error`, each with
+  to `Azure`. One other pair is accepted: `model` exactly `text-embedding-3-large` with
+  `provider` present and exactly `Azure`, an id Azure was seen to answer with. That id
+  without `provider`, or with `null` or any other provider, fails, and so does any other
+  spelling of the model. The alias belongs to the pinned route
+  (`openai/text-embedding-3-large` on `azure`): a module pinned to another model or
+  endpoint accepts none, and reranking has none. `data` holds exactly one item per input,
+  none with `error`, each with
   `object` `"embedding"` and an integer `index` that is in range and not repeated.
   OpenRouter's schema makes `index` optional, so there is one exception: when one text was
   sent and exactly one item comes back, that item may leave `index` out. An `index` that is
