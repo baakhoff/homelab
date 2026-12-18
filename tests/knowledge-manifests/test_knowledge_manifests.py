@@ -41,7 +41,7 @@ FILES = {
 # The owner's, encrypted, added at the first activation step and never before.
 SECRET_FILE = "secret.sops.yaml"
 SECRET = "knowledge-runtime"
-API_IMAGE = "ghcr.io/baakhoff/knowledge:0.1.2"
+API_IMAGE = "ghcr.io/baakhoff/knowledge:0.1.3"
 PG_IMAGE = ("docker.io/library/postgres:18.7-alpine3.25"
             "@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5")
 # docker-library/postgres's commit for 18.7 (official-images library/postgres GitCommit).

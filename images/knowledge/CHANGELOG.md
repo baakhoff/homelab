@@ -3,6 +3,31 @@
 All notable changes to the knowledge image. The version is in `VERSION`
 and is the image's tag.
 
+## 0.1.3 (unreleased)
+
+- `python -m knowledge.provider --smoke` accepts a guardrail-specific HTTP
+  404 on a denial probe, as well as the 403, and prints it as
+  `HTTP 404 observed with guardrail model-refusal wording, cause not
+  checked`. Before, it stopped at `denial probe
+  openai/text-embedding-3-small answered HTTP 404, expected 403`. Only
+  the probes' own requests read a 404, within 16 KiB, identity-encoded,
+  strictly parsed and within the time budget, closing included; the body
+  is never printed or logged. Only some fields and categories of the live
+  404s were kept, not their words or complete key sets, so the rule is
+  intentionally narrow and was chosen on synthetic cases: `error` with
+  only an integer `code` 404, a string `message` and `metadata` holding
+  only a string `failed_routing_step` (a string `user_id` beside it is
+  tolerated, not observed), and a message whose every clause either
+  refuses the model directly or is the one neutral note that endpoints
+  match the data policy, with the guardrail linked to the refusal (not
+  just inside a model ID) or as the step's last word, neither negated nor
+  disabled, and no word for another cause. Any other 404 or status fails
+  the smoke before the next probe. A match shows the refusal's wording,
+  not that the model allowlist caused it. Check 3 and the stop line now
+  cover a 404 and name routing, privacy and data policy among the causes
+  to rule out. The service, the 403 handling, the ZDR check and every
+  request are unchanged.
+
 ## 0.1.2 (unreleased)
 
 - The provider accepts one more rerank answer: `model` `rerank-v5.0-pro`

@@ -60,9 +60,9 @@ connection or to connect (TLS included) and 15 s for each wait while sending the
 reading the answer. A call, meaning the ZDR list check when one is due plus the request,
 also has a 20-second budget. The budget is checked before each request starts, when the
 answer's headers arrive, after each chunk of the answer and when the answer ends. A call
-found past it fails, even with a complete answer or a 403, and a request that would start
-with no time left is never sent. Each step's timeout is also cut to the time left when its
-request starts.
+found past it fails, even with a complete answer, a 403 or a probe's 404, and a request
+that would start with no time left is never sent. Each step's timeout is also cut to the
+time left when its request starts.
 
 There is no hard wall-clock limit. httpx cannot cancel a step that is already waiting, and
 several steps (connecting, sending the body, waiting for headers) can run between two
@@ -71,7 +71,8 @@ slow read after the last check adds at most the time left when that request bega
 more than 15 s.
 
 **Size limits.** Answers must be `identity`-encoded (compressed answers are refused) and at
-most 8 MiB, checked against `Content-Length` and while reading.
+most 8 MiB, checked against `Content-Length` and while reading. No other status's body is
+read, except the 404 of a smoke denial probe, under the same rules but at most 16 KiB.
 
 **Answer checks.** Only HTTP 200 is accepted. JSON is parsed strictly: duplicate keys,
 `NaN`, `Infinity` and numbers that overflow are rejected. Then:
@@ -124,7 +125,8 @@ The module writes no logs. `repr(Provider())` is `Provider()`.
 - The module cannot read account settings, the guardrail or the key's limits: that needs
   a management key, which the service must never hold.
 - The smoke below shows that the key works and that both pinned endpoints answer
-  correctly, and it reports whether two other models were refused with HTTP 403. It
+  correctly, and it reports whether two other models were refused with HTTP 403, or with
+  an HTTP 404 worded as a guardrail refusing the model. It
   cannot tell why they were refused, so it proves nothing about the model allowlist. It
   also cannot prove the guardrail's assignment to the key or the Safety Retention, logging,
   broadcast, plugin or BYOK settings. Those are checked by reading them.
@@ -209,33 +211,64 @@ from the module. It makes four requests, each after its own ZDR list check:
 
 Both probe models have a ZDR endpoint without Safety Retention, and the probes carry the
 same pinned policy as real requests, so a wrong guardrail still sends one synthetic
-sentence only to a ZDR endpoint with fallbacks off. Each probe must be refused with HTTP
-403. Any other answer, including success, fails the smoke, and so does a 403 that arrives
-after the time budget. The two real calls go first, so a dead key fails there.
+sentence only to a ZDR endpoint with fallbacks off. Each probe must be refused, with
+either HTTP 403 or a guardrail-specific HTTP 404 (below); the two probes may differ. Any
+other answer, including success or any other 404, fails the smoke before the next probe,
+and so does a refusal that arrives after the time budget. The two real calls go first, so a
+dead key fails there.
 
 A 403 is only an observation. OpenRouter uses 403 for model and provider allowlists,
 budget limits, data-region limits and content checks alike, and documents no field that
 tells them apart for these APIs. A budget can also run out between the real calls and the
-probes. The smoke never reads or prints the body of a refusal.
+probes. The smoke never reads or prints the body of a 403.
 
-A run that saw the expected answers exits 0 and prints:
+A 404 counts only on a probe's own request, never on the ZDR list check or the two real
+calls. Of the 404s seen on the probes, only some fields and categories were kept: an
+integer `code` of `404`, a message that read as a model restriction beside data-policy
+wording with the guardrail named, a string `failed_routing_step` and no `reason`. Their
+words and complete key sets were not kept. The rule is intentionally narrow, chosen on
+synthetic cases: a JSON object with only `error` (a string `user_id` beside it is
+tolerated, not observed); `error` with only an integer `code` of `404`, a string `message`
+and a `metadata` object holding only a string `failed_routing_step`, whose value is never
+compared with a known step. Every clause of the message must either refuse the model
+directly ("model … denied", "blocked", "not allowed" and the like, "not allowed to use the
+model", or a refusal by the guardrail's model allowlist) or be the one neutral data-policy
+note, endpoints matching the data policy ("endpoints must match your data policy", "no
+endpoints found matching your data policy") with nothing else in that clause. The guardrail
+must be linked to the refusal ("by" or "under" the guardrail, or its model allowlist; the
+word inside a model ID does not count), or else be the step's last word, after at most one
+qualifier and before an optional number. A negated or disabled step such as
+`no_guardrail` or `guardrail_disabled` rules out even a direct refusal in the message.
+Any other clause (such as insufficient funds or payment required, alone or
+after "data policy:"), a refusal by the data policy, a refused model document or endpoint,
+a word for another cause anywhere (provider, region, budget, credits, limits, content
+checks, price, account, routing, "not found"), and a generic, malformed, compressed or over
+16 KiB body do not count. The smoke reads only that body, within 16 KiB and the time budget
+(including closing the connection), follows no redirect and retries nothing; it keeps only
+whether the body matched and never prints or logs any of it. A matching 404 shows that a
+refusal with that wording was observed, not that the model allowlist caused it: routing,
+privacy and data-policy settings can also leave a model without an endpoint, so it proves
+the allowlist no more than a 403 does.
+
+A run that saw the expected answers exits 0 and prints (here with a 403 and a 404):
 
 ```text
 ok   embeddings: 2 finite nonzero vectors of 3072 from openai/text-embedding-3-large via azure
 ok   rerank: cohere/rerank-5-pro via cohere ranked the synthetic passages as expected
 seen probe openai/text-embedding-3-small via azure: HTTP 403 observed, cause not checked
-seen probe cohere/rerank-5-fast via cohere: HTTP 403 observed, cause not checked
+seen probe cohere/rerank-5-fast via cohere: HTTP 404 observed with guardrail model-refusal wording, cause not checked
 smoke saw the expected four answers; exit 0 covers only those answers.
 Not checked by this smoke; confirm each by hand before enabling:
 check 1 of 3: the guardrail's model allowlist is exactly openai/text-embedding-3-large and cohere/rerank-5-pro
 check 2 of 3: that guardrail is assigned directly to this dedicated key
-check 3 of 3: nothing but that allowlist explains each probe's 403 (budget left, region, content checks)
-If any check fails or a 403 is unexplained, stop: leave KNOWLEDGE_ZDR_VERIFIED unset.
+check 3 of 3: nothing but that allowlist explains each probe's 403 or 404 (budget left, region, content checks, routing, privacy and data policy)
+If any check fails or a 403 or 404 is unexplained, stop: leave KNOWLEDGE_ZDR_VERIFIED unset.
 ```
 
 Exit 0 means only that these four answers looked as expected. A failure prints
-`smoke FAILED: <reason>` and the same stop line, and exits 1; wrong arguments exit 2. The
-two positive calls are billed.
+`smoke FAILED: <reason>` and the same stop line, and exits 1; a probe's unexpected answer
+reads `denial probe <model> answered HTTP <status>, expected 403 or a recognized guardrail
+404`. Wrong arguments exit 2. The two positive calls are billed.
 
 ### 5. Three checks the smoke cannot make
 
@@ -246,16 +279,18 @@ Each check is mandatory and separate. A smoke that exits 0 does not replace any 
    preview shows no other model.
 2. **Assignment.** The guardrail's **API Keys** section lists the dedicated key, and that
    key is the one the smoke used.
-3. **Denial reason.** Nothing but the model allowlist explains either 403. Check that,
-   after the smoke, the key's credit limit and the guardrail budget both have money left;
-   that `allowed_data_regions` is unset or includes `global`; and that no content check
-   (content filter, prompt-injection detection, regex patterns) applies to the key from the
-   guardrail or the workspace.
+3. **Denial reason.** Nothing but the model allowlist explains either refusal, 403 or 404.
+   Check that, after the smoke, the key's credit limit and the guardrail budget both have
+   money left; that `allowed_data_regions` is unset or includes `global`; that no content
+   check (content filter, prompt-injection detection, regex patterns) applies to the key
+   from the guardrail or the workspace; and, for a 404, that neither routing (the provider
+   allowlist, provider settings) nor the privacy and data-policy settings of the account or
+   the guardrail would leave that probe model without an endpoint on their own.
 
-If any check fails, or a 403 has another possible cause or none you can name, stop. Leave
-`KNOWLEDGE_ZDR_VERIFIED` unset, fix the setting and run the smoke again. Do not edit the
-module, aim the probes elsewhere, loosen the guardrail to see a different result, or enable
-the service.
+If any check fails, or a 403 or 404 has another possible cause or none you can name, stop.
+Leave `KNOWLEDGE_ZDR_VERIFIED` unset, fix the setting and run the smoke again. Do not edit
+the module, aim the probes elsewhere, loosen the guardrail to see a different result, or
+enable the service.
 
 ### 6. Turning it on and off
 

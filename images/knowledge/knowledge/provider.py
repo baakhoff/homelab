@@ -93,7 +93,14 @@ class Provider:
             raise ProviderError(f"OpenRouter answered HTTP {status} on {route.path}")
         return answer
 
-    def _post(self, route: _Route, payload: dict) -> tuple[int, object]:
+    def _probe(self, route: _Route, payload: dict) -> tuple:
+        """One denial probe: (status, _GUARDRAIL_REFUSAL or None). Only here is a 404 body read."""
+        if route not in _PROBE_ROUTES:
+            raise ProviderError("not a denial probe route")
+        status, seen = self._post(route, payload, probe=True)
+        return status, seen if status == 404 else None
+
+    def _post(self, route: _Route, payload: dict, probe: bool = False) -> tuple[int, object]:
         """The only outbound path: kill switch, fresh ZDR check, then the pinned ZDR policy."""
         if not _enabled():
             raise ProviderError("provider disabled: KNOWLEDGE_ZDR_VERIFIED is not exactly 'true'")
@@ -102,7 +109,10 @@ class Provider:
         deadline = _monotonic() + _DEADLINE
         with httpx.Client(transport=self._transport, timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
             self._check_zdr(client, route, deadline)
-            return _exchange(client, "POST", route.path, deadline, body.encode(), self._key)
+            status, answer = _exchange(client, "POST", route.path, deadline, body.encode(), self._key, probe)
+        if answer is _GUARDRAIL_REFUSAL:  # credited only if the client also closed in time
+            _left(deadline, route.path)
+        return status, answer
 
     def _check_zdr(self, client: httpx.Client, route: _Route, deadline: float) -> None:
         now = _monotonic()
@@ -155,13 +165,20 @@ def _left(deadline: float, path: str) -> float:
 
 
 def _exchange(
-    client: httpx.Client, method: str, path: str, deadline: float, body: bytes | None = None, key: str | None = None
+    client: httpx.Client,
+    method: str,
+    path: str,
+    deadline: float,
+    body: bytes | None = None,
+    key: str | None = None,
+    probe: bool = False,
 ):
     """Sends one request; returns (status, parsed JSON or None) from a bounded identity body.
 
     The call's deadline is checked before sending, when the headers arrive, after every chunk
     and at the end. A blocking step in between cannot be cancelled; its timeout is cut to the
     time left when the request starts, so it can still overrun the deadline by that much.
+    Other statuses come back unread, except a denial probe's 404: (404, _GUARDRAIL_REFUSAL or None).
     """
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     if key is not None:
@@ -171,6 +188,8 @@ def _exchange(
     raw = bytearray()
     with client.stream(method, ORIGIN + path, content=body, headers=headers, timeout=httpx.Timeout(**steps)) as response:
         _left(deadline, path)
+        if probe and response.status_code == 404:
+            return 404, _GUARDRAIL_REFUSAL if _read_refusal(response, deadline, path) else None
         if response.status_code != 200:
             return response.status_code, None
         if response.headers.get("content-encoding", "identity").lower() != "identity":
@@ -217,6 +236,90 @@ def _finite(value):
     for item in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
         _finite(item)
     return value
+
+
+# --- a denial probe's 404: one guardrail model refusal, or nothing --------------------
+# Only categories and fields of the live 404 were kept, not its words or full key sets:
+# an integer error.code 404, a message read as model restriction and data policy with the
+# guardrail named, a string metadata.failed_routing_step and no metadata.reason. The rule
+# below is intentionally narrow, chosen on synthetic cases: each clause of the message is
+# either the model refused directly or the one neutral data-policy note, the guardrail is
+# linked to a refusal or names the step, and nothing else. A match is wording, not proof
+# that the model allowlist caused the refusal. The body is read here and then dropped.
+
+_MAX_REFUSAL = 16 << 10
+_GUARDRAIL_REFUSAL = object()  # never equal to anything parsed
+_REFUSED = r"(?:denied|blocked|banned|disallowed|forbidden|prohibited|rejected|restricted|not permitted|not allowed)"
+# Some model id: holds / . - or a digit, and never starts with a negation or a verb.
+_MODEL_ID = r"[\"'`]?(?!(?:not|no|never|is|are|was|were)\b)(?=[\w.:@+/-]*[/.0-9-])[a-z0-9][\w.:@+/-]*[\"'`]?"
+_MODEL = rf"(?:(?:the|this|that|requested|selected) ){{0,2}}models?(?: {_MODEL_ID})?"
+_BE = r"(?:(?:is|are|was|were) )?"
+_BY_GUARDRAIL = r"(?:by|under|in|per) (?:(?:the|your|this|that) )?guard ?rails?"
+# One whole clause each. Only the named groups link a refusal to the guardrail; a guardrail
+# word inside a model id does not. Without that link, the routing step must name it.
+_REFUSAL = re.compile(
+    rf"{_MODEL} {_BE}{_REFUSED}(?P<by> {_BY_GUARDRAIL})?"  # model [id] [is] denied [by the guardrail]
+    rf"|not (?:permitted|allowed) to (?:use|access|call) {_MODEL}(?P<under> {_BY_GUARDRAIL})?"
+    rf"|(?:(?:request|{_MODEL}) )?{_BE}(?:{_REFUSED} by|not (?:in|on)) (?:(?:the|your|this|that) )?"
+    r"(?P<allowlist>guard ?rail'?s model (?:allow|white) ?lists?)"
+)
+# The one neutral clause: endpoints matching the data policy, with nothing else in it.
+_CONTEXT = re.compile(r"(?:no )?endpoints? (?:found )?(?:must )?(?:match|matching|follow|following) (?:the|your) data polic(?:y|ies)")
+# A step names the guardrail only as its last word, after at most one qualifier and before
+# at most a number, and only when that qualifier does not negate or switch it off.
+_STEP_GUARDRAIL = re.compile(r"(?:[a-z]+ )?guard ?rails?(?: [0-9]+)?")
+_SWITCHED_OFF = re.compile(r"\b(?:no|not|non|never|without|off|disabled?|inactive|bypass\w*|skip\w*)\b")
+# None of these was among the categories recorded for the live 404; any of them, in the
+# message or the step, names another possible cause.
+_OTHER_CAUSE = re.compile(
+    r"\b(?:providers?|regions?|regional|countr(?:y|ies)|jurisdictions?|budgets?|credits?|limits?|quotas?"
+    r"|moderat\w*|flagged|content (?:polic(?:y|ies)|filters?|checks?)|prices?|pricing|costs?"
+    r"|accounts?|organi[sz]ations?|routes?|routing|not found)\b"
+)
+
+
+def _read_refusal(response: httpx.Response, deadline: float, path: str) -> bool:
+    """Reads a probe's 404 within 16 KiB and the deadline; keeps only whether it is a refusal."""
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return False
+    if int(response.headers.get("content-length") or 0) > _MAX_REFUSAL:
+        return False
+    raw = bytearray()
+    for chunk in response.iter_bytes():  # identity only, checked above: nothing to inflate
+        if len(chunk) > _MAX_REFUSAL - len(raw):
+            return False
+        raw += chunk
+        _left(deadline, path)
+    _left(deadline, path)
+    return _is_guardrail_refusal(_parse(bytes(raw)))
+
+
+def _is_guardrail_refusal(answer) -> bool:
+    if type(answer) is not dict or not set(answer) <= {"error", "user_id"}:
+        return False
+    error = answer.get("error")
+    if type(answer.get("user_id", "")) is not str or type(error) is not dict:
+        return False
+    if set(error) != {"code", "message", "metadata"} or type(error["code"]) is not int or error["code"] != 404:
+        return False
+    message, metadata = error["message"], error["metadata"]
+    if type(message) is not str or type(metadata) is not dict or set(metadata) != {"failed_routing_step"}:
+        return False
+    step = metadata["failed_routing_step"]  # never compared with a known value
+    if type(step) is not str or any(_OTHER_CAUSE.search(_words(text)) for text in (message, step)):
+        return False
+    clauses = [c for c in (" ".join(c.split()) for c in re.split(r"[.!?]+(?=\s|$)|[,;\r\n]", message.lower())) if c]
+    refusals = [m for m in map(_REFUSAL.fullmatch, clauses) if m]
+    if not refusals or not all(_REFUSAL.fullmatch(c) or _CONTEXT.fullmatch(c) for c in clauses):
+        return False
+    step_words = _words(step)
+    if _SWITCHED_OFF.search(step_words):
+        return False
+    return any(m["by"] or m["under"] or m["allowlist"] for m in refusals) or bool(_STEP_GUARDRAIL.fullmatch(step_words))
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
 def _require_zdr(listing, route: _Route) -> None:
@@ -324,15 +427,19 @@ _PROBES = (
         {"query": SMOKE_QUERY, "documents": [SMOKE_TEXTS[0]], "top_n": 1},
     ),
 )
+_PROBE_ROUTES = frozenset(route for route, _ in _PROBES)
 # OpenRouter answers 403 for allowlists, budgets, data regions and content checks alike, with
-# no documented field telling them apart, so a probe's 403 is only an observation. These
-# checks stay with the operator, each on its own.
+# no documented field telling them apart, so a probe's 403 is only an observation. A probe's
+# 404 counts only with guardrail model-refusal wording, and is no more than an observation:
+# routing, privacy and data-policy settings can also leave a model no endpoint. These checks
+# stay with the operator, each on its own.
 OPERATOR_CHECKS = (
     f"check 1 of 3: the guardrail's model allowlist is exactly {EMBED_MODEL} and {RERANK_MODEL}",
     "check 2 of 3: that guardrail is assigned directly to this dedicated key",
-    "check 3 of 3: nothing but that allowlist explains each probe's 403 (budget left, region, content checks)",
+    "check 3 of 3: nothing but that allowlist explains each probe's 403 or 404"
+    " (budget left, region, content checks, routing, privacy and data policy)",
 )
-STOP = "If any check fails or a 403 is unexplained, stop: leave KNOWLEDGE_ZDR_VERIFIED unset."
+STOP = "If any check fails or a 403 or 404 is unexplained, stop: leave KNOWLEDGE_ZDR_VERIFIED unset."
 
 
 def _smoke(provider: Provider) -> None:
@@ -343,10 +450,16 @@ def _smoke(provider: Provider) -> None:
         raise ProviderError("rerank put the wrong synthetic passage first")
     print(f"ok   rerank: {RERANK_MODEL} via cohere ranked the synthetic passages as expected")
     for route, payload in _PROBES:
-        status = _guarded(lambda r=route, p=payload: provider._post(r, p)[0])
-        if status != 403:
-            raise ProviderError(f"denial probe {route.model} answered HTTP {status}, expected 403")
-        print(f"seen probe {route.model} via {route.slug}: HTTP 403 observed, cause not checked")
+        status, seen = _guarded(lambda r=route, p=payload: provider._probe(r, p))
+        if status == 403:
+            observed = "HTTP 403 observed"
+        elif status == 404 and seen is _GUARDRAIL_REFUSAL:
+            observed = "HTTP 404 observed with guardrail model-refusal wording"
+        else:
+            raise ProviderError(
+                f"denial probe {route.model} answered HTTP {status}, expected 403 or a recognized guardrail 404"
+            )
+        print(f"seen probe {route.model} via {route.slug}: {observed}, cause not checked")
 
 
 def main(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None = None) -> int:
