@@ -1,0 +1,225 @@
+# Nothing in or out of this namespace but what is listed here. The API and
+# the sync reach DNS, the two stores, the four sources' API ports and HTTPS
+# outside the lab; the stores reach nothing and are reached only by those
+# two; only lab-mcp reaches the API. The ipBlock rules are the repository's
+# usual "the internet, not the LAN, the pods, the tailnet or the metadata
+# address": NetworkPolicy works on addresses and ports, so it cannot tell
+# OpenRouter from any other host on 443, or one HTTP path from another. The
+# provider is fixed in the image; the source keys are read-only principals.
+#
+# No networkpolicy-no-nas.yaml: that file allows everything but the NAS, and
+# would widen the egress below to all of it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: knowledge
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# lab-mcp's egress rule to here ships with its knowledge tools
+# (clusters/lab/lab-mcp/networkpolicy.yaml); until then the API is closed to
+# it from that side too.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: knowledge
+  namespace: knowledge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: knowledge
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: lab-mcp
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lab-mcp
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# The API and the sync. Each source rule is matched by a door on the source's
+# side (networkpolicy-knowledge.yaml in notes, karakeep and vikunja);
+# Paperless admits every pod in the cluster today, so it needs none. Ports
+# are the pods', not the Services': policy is checked after the Service has
+# translated the port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: knowledge-egress
+  namespace: knowledge
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [knowledge, knowledge-sync]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: qdrant
+      ports:
+        - protocol: TCP
+          port: 6333
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: notes
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: outline
+      ports:
+        - protocol: TCP
+          port: 3000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: paperless
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: paperless
+      ports:
+        - protocol: TCP
+          port: 8000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: karakeep
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: karakeep
+      ports:
+        - protocol: TCP
+          port: 3000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vikunja
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vikunja
+      ports:
+        - protocol: TCP
+          port: 3456
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres
+  namespace: knowledge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [knowledge, knowledge-sync]
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# The REST port only: Qdrant also listens for gRPC on 6334, which nothing
+# here uses, so nothing is let through to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: qdrant
+  namespace: knowledge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: qdrant
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [knowledge, knowledge-sync]
+      ports:
+        - protocol: TCP
+          port: 6333
+---
+# The nightly backup's restic pod, from step 2 of docs/runbooks/knowledge.md:
+# the bucket over HTTPS and the name to find it by. The same rule as
+# restic-backup-egress in clusters/lab/data/networkpolicy.yaml, plus DNS,
+# which this namespace otherwise denies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restic-backup-egress
+  namespace: knowledge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: restic-backup
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

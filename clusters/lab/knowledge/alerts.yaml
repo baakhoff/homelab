@@ -1,0 +1,29 @@
+# What kube-prometheus-stack does not already say. A failed sync fires its
+# KubeJobFailed; a full quota KubeQuotaFullyUsed; a pod that cannot start
+# KubeContainerWaiting. None of them notice a schedule that quietly stops
+# succeeding. Pending for 6h, either from enablement with no success series
+# or once the last success is at least 24h old. Silent while suspended.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: knowledge
+  namespace: knowledge
+spec:
+  groups:
+    - name: knowledge
+      rules:
+        - alert: KnowledgeSyncStale
+          expr: >-
+            max by (namespace, cronjob) (kube_cronjob_spec_suspend{namespace="knowledge", cronjob="knowledge-sync"}) == 0
+            unless on (namespace, cronjob)
+            time() - max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace="knowledge", cronjob="knowledge-sync"}) < 86400
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: "The knowledge base's scheduled sync is overdue"
+            description: >-
+              The schedule is on: it has never succeeded and that condition
+              held for 6 hours, or its last success is at least 30 hours old
+              (24 hours plus 6 hours pending). Search uses the last index.
+              See docs/runbooks/knowledge.md, Monitoring.

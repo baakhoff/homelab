@@ -18,7 +18,9 @@ Two doors, deliberately different:
 - **The Service, from inside only.**
   `http://vikunja.vikunja.svc.cluster.local` (port 80 -> 3456), reachable
   from the brand project's scheduled jobs (`clusters/lab/brand-jobs/`),
-  Airflow's scheduler, n8n and the tools server (`clusters/lab/lab-mcp/`),
+  Airflow's scheduler, n8n, the tools server (`clusters/lab/lab-mcp/`) and
+  the knowledge base's API and sync (`clusters/lab/knowledge/`, through
+  `networkpolicy-knowledge.yaml`, with a read-only token of their own),
   and nowhere else: `networkpolicy.yaml` here admits them, and each but n8n
   has its egress door in its own namespace's policy. n8n has no egress
   policy, so the rule here is all it needs. No agent pod gets in. No gate on

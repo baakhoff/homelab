@@ -1,0 +1,4 @@
+# Test-only packages for tests/knowledge-manifests, which read the knowledge
+# base's manifests and docs on the checkout as data. Nothing here is deployed.
+pytest==9.2.0
+PyYAML==6.0.4

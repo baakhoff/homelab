@@ -1,0 +1,117 @@
+# The knowledge base's Postgres: documents, passages and each source's sync
+# state. Its own instance, reached only by the API and the sync
+# (networkpolicy.yaml); in the nightly backup from step 2 of
+# docs/runbooks/knowledge.md.
+#
+# Upstream's 18+ layout: the claim at /var/lib/postgresql, the data in
+# PGDATA's default /var/lib/postgresql/18/docker below it, so a later major
+# version sits beside it for pg_upgrade. The two -c flags keep statement
+# text, DETAIL and CONTEXT out of the logs, which go to Loki and ClickHouse.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: knowledge
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: knowledge
+spec:
+  serviceName: postgres
+  # 0 until docs/runbooks/knowledge.md step 1, together with Qdrant.
+  replicas: 0
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+          args: ["-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: knowledge
+            - name: POSTGRES_DB
+              value: knowledge
+            # Fresh claims only: protect TCP, but leave the bootstrap socket alone.
+            - name: POSTGRES_INITDB_ARGS
+              value: --auth-host=scram-sha-256
+            # Read once, when the claim is first initialised.
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-runtime
+                  key: PGPASSWORD
+          resources:
+            requests:
+              cpu: 25m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "knowledge", "-d", "knowledge"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "knowledge", "-d", "knowledge"]
+            periodSeconds: 30
+            failureThreshold: 6
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: run
+              mountPath: /run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: ceph-block
+        resources:
+          requests:
+            storage: 5Gi

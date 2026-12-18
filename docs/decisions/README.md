@@ -33,3 +33,4 @@ What follows — good and bad.
 - [0009 — Reboots wait for the backup, through an alert kured already reads](0009-reboots-wait-for-the-backup.md)
 - [0010 — Sculta runs as a stateless worker with no network, reached only through lab-mcp](0010-sculta-runs-as-a-worker-with-no-network.md)
 - [0011 — Geometry runs as a gated worker with no network, reached only through lab-mcp](0011-geometry-runs-as-a-gated-worker-with-no-network.md)
+- [0012 — The knowledge base is a gated, derived index, reached only through lab-mcp](0012-knowledge-base-is-a-gated-derived-index.md)

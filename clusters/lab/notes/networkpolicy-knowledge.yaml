@@ -1,0 +1,29 @@
+# Lets the knowledge base's API and sync (clusters/lab/knowledge) reach
+# Outline's API. It only adds to the `outline` policy in networkpolicy.yaml,
+# which still decides everyone else. Both callers sit behind their own gates
+# and use a read-only key of their own (docs/runbooks/knowledge.md); the
+# matching egress rule is knowledge-egress in
+# clusters/lab/knowledge/networkpolicy.yaml.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: knowledge
+  namespace: notes
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: outline
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: knowledge
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [knowledge, knowledge-sync]
+      ports:
+        - protocol: TCP
+          port: 3000

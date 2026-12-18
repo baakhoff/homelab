@@ -24,6 +24,11 @@ The browser is a pod of its own because it is the part that visits
 whatever was saved, follows redirects and runs scripts. Its NetworkPolicy
 lets it reach the public internet and nothing in the house or the cluster.
 
+`networkpolicy-knowledge.yaml` adds the knowledge base's API and sync to the
+callers `networkpolicy.yaml` admits to Karakeep's port, for the key of their
+own they are given once its runbook turns them on
+(`clusters/lab/knowledge/README.md`).
+
 | Volume | What is on it | Backed up |
 |---|---|---|
 | `karakeep-data` | the database, and every page copy, screenshot, video and upload | yes, nightly |
