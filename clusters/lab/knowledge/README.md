@@ -7,16 +7,16 @@ passages, each checked against the live source first. The code is
 `images/knowledge` (`ghcr.io/baakhoff/knowledge`); why it is built this way is
 [ADR 0012](../../../docs/decisions/0012-knowledge-base-is-a-gated-derived-index.md).
 
-**Step 2: stores and backup configuration.** PostgreSQL and Qdrant each
-request one replica. Only PostgreSQL is a nightly backup target. Verify a
-nonempty snapshot before proceeding. The API stays at `replicas: 0`, sync
-is suspended and lab-mcp discovery is off. Both gates remain closed
-(`KNOWLEDGE_ZDR_VERIFIED: "false"`, `KNOWLEDGE_SOURCES: ""`). Follow
-the ordered gates in
-[the runbook](../../../docs/runbooks/knowledge.md), including staging the
-backup Secret before enrolling the target. `tests/knowledge-manifests` checks
-that each checkout is compatible with the runbook; it cannot prove the order
-of merges or reconciliation.
+**Step 3: provider approval only.** `KNOWLEDGE_ZDR_VERIFIED` is `"true"`
+in both workload manifests, and the dedicated provider key is in the encrypted
+runtime Secret. No sources are enabled (`KNOWLEDGE_SOURCES: ""`). The API
+stays at `replicas: 0`, sync is suspended, and lab-mcp discovery is off.
+PostgreSQL and Qdrant each request one replica; only PostgreSQL is enrolled
+in nightly backups. Nonempty snapshot proof was deferred and is not verified.
+Follow the ordered gates and see the one-time exception in
+[the runbook](../../../docs/runbooks/knowledge.md). `tests/knowledge-manifests`
+checks that each checkout is compatible with the runbook; it cannot prove the
+order of merges or reconciliation.
 
 | File | What it is |
 |---|---|

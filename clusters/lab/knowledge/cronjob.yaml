@@ -67,7 +67,7 @@ spec:
                 # The two gates (docs/runbooks/knowledge.md). Both files carry the
                 # same values; change them together, in one commit.
                 - name: KNOWLEDGE_ZDR_VERIFIED
-                  value: "false"
+                  value: "true"
                 - name: KNOWLEDGE_SOURCES
                   value: ""
                 - name: PGPASSWORD
