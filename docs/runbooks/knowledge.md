@@ -310,9 +310,12 @@ stage_secret clusters/lab/knowledge/secret.sops.yaml set_runtime_key OUTLINE_API
 ```
 
 Set `KNOWLEDGE_SOURCES: outline` in both workload manifests in the same
-commit. Once applied, verify the schedule is suspended and there is no
-active or pending sync Job or leftover sync Pod. Keep other manual runs
-blocked operationally; `Forbid` is not a lock on hand-created Jobs. Start one:
+commit, and add `outline.notes.svc.cluster.local:80` to the arguments of
+`wait-for-network` in `cronjob.yaml` (it waits for the network policy of a
+new pod before the sync starts). Once applied, verify the schedule is
+suspended and there is no active or pending sync Job or leftover sync Pod.
+Keep other manual runs blocked operationally; `Forbid` is not a lock on
+hand-created Jobs. Start one:
 
 ```bash
 kubectl -n knowledge create job --from=cronjob/knowledge-sync knowledge-sync-first
@@ -321,6 +324,15 @@ kubectl -n knowledge create job --from=cronjob/knowledge-sync knowledge-sync-fir
 Require `Complete` within two hours and inspect only content-free run
 counters. Stop on errors, unexpected content in logs, or a nonzero exit. Do
 not enable the API before a successful run.
+
+A failed wait looks like this: the Pod's init container `wait-for-network`
+exited 1 after giving up 60 seconds after it started, the sync container
+never started and the Job failed. The init container's one line gives the
+position of the target that was not reached, counted from 1 in its arguments:
+
+```bash
+kubectl -n knowledge logs job/knowledge-sync-first -c wait-for-network
+```
 
 ## Step 5: Start the API
 
@@ -388,7 +400,9 @@ archive state, plus only the approved project shares. Do not grant writes.
 
 Confirm no old manual sync is active or pending, and do not launch a manual
 Job with the schedule on. Add the key as in Step 4 and append the source to
-both `KNOWLEDGE_SOURCES` values in one commit. Wait for Flux, then the next
+both `KNOWLEDGE_SOURCES` values in one commit, together with its target in
+`wait-for-network` (`host:port` from the adapter's origin in
+`images/knowledge/knowledge/sources.py`). Wait for Flux, then the next
 successful scheduled Job made from the new template. If an older scheduled
 Job was already running, its completion is not evidence for the new source.
 Verify the new counts and sync time via Step 5 before adding another source.
@@ -539,3 +553,7 @@ The four built-in sources are the only accepted names. A new kind requires a
 released adapter, a narrowly scoped read-only principal, and the minimal
 network-policy door before Step 8. An index with a different audience or new
 kind of private material is a separate decision, not a source-list edit.
+
+A source taken out of `KNOWLEDGE_SOURCES` for good has its target removed
+from `wait-for-network` in the same commit. The emergency stop and the pause
+steps leave the targets where they are; the test suite allows that.

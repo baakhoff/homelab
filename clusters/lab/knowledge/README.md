@@ -27,7 +27,7 @@ order of merges or reconciliation.
 | `resourcequota.yaml` | The ceiling for everything that can run here at once |
 | `deployment.yaml` | The API, FastAPI on 8080 |
 | `service.yaml` | `knowledge`, port 80 to 8080, cluster-internal |
-| `cronjob.yaml` | The sync, `python -m knowledge.sync` |
+| `cronjob.yaml` | The sync, `python -m knowledge.sync`, behind its `wait-for-network` init container |
 | `postgres.yaml` | Postgres 18 and its Service |
 | `qdrant.yaml` | Qdrant and its Service |
 | `networkpolicy.yaml` | Deny by default, then each path below |
@@ -64,6 +64,26 @@ write ones. What holds those lines: the provider address and models are fixed
 in the image, the OpenRouter key is a dedicated one with its own guardrail,
 and every source key is a separate read-only principal.
 
+The wait below opens and closes a connection to the same destinations and
+sends nothing, so it widens none of this.
+
+## The start of a sync
+
+k3s applies NetworkPolicy to a new pod a few seconds late, and until then a
+destination's ingress rule refuses it. The sync opens Postgres at start with
+no retry and its Job does not retry (`backoffLimit: 0`), so one early refusal
+would fail the run. The init container `wait-for-network` therefore tries
+Postgres, Qdrant and each enabled source's Service in turn, retrying a
+refusal. It gives up 60 seconds after it starts: no connection attempt
+begins after that, though a slow name lookup can end it a little later. If a
+target is still unreachable then, it exits 1, the sync never starts and the
+Job fails, which `KubeJobFailed` reports. The log line of the wait gives the
+position of the target that was not reached, counted from 1 in its argument
+list; it never names a host.
+A source's Service is added to its arguments in the same commit that adds the
+source to `KNOWLEDGE_SOURCES`. The API needs no wait: its container is
+restarted in place, in the same pod, by which time the rules apply.
+
 ## What it keeps
 
 Postgres (`data`, 5 Gi): each source's documents, passages and sync state.
@@ -84,6 +104,8 @@ mount `knowledge-runtime`: the backup driver is trusted with namespace Secrets.
 
 The API and the sync write one JSON event per line, without content: no
 query, no passage, no title, no document id, no key and no exception text.
+The wait writes one such line too, on stderr: a fixed outcome word and
+integers, never a host name.
 Postgres logs errors without statement text, DETAIL or CONTEXT; Qdrant logs
 warnings and errors only. Pod logs go to Loki and on to ClickHouse's raw logs
 like every namespace's.
