@@ -1,0 +1,12 @@
+# Namespace for one staging certificate (certificate.yaml, README.md) and the
+# objects cert-manager creates for it. No workload is meant to run here; the
+# `restricted` Pod Security level is enforced, as in clusters/lab/brand-jobs/.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cc-edge-tls
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
