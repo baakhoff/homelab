@@ -10,14 +10,21 @@ establish that a change has been applied.
 """
 from __future__ import annotations
 
+import ast
 import copy
 import functools
+import io
 import ipaddress
+import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import yaml
@@ -25,6 +32,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 LAB = ROOT / "clusters/lab"
 KB = LAB / "knowledge"
+SOURCES_PY = ROOT / "images/knowledge/knowledge/sources.py"
 RUNBOOK = ROOT / "docs/runbooks/knowledge.md"
 ADR = ROOT / "docs/decisions/0012-knowledge-base-is-a-gated-derived-index.md"
 BACKUP_CRONJOB = LAB / "backup/cronjob-backup.yaml"
@@ -147,6 +155,69 @@ def checkout():
     })
 
 
+# The sync's init container waits for its destinations; its targets follow the sources.
+WAIT = "wait-for-network"
+
+
+def wait_container(sync):
+    inits = template(sync)["spec"].get("initContainers", [])
+    assert [c["name"] for c in inits] == [WAIT], f"the sync needs exactly one init container, {WAIT}"
+    return inits[0]
+
+
+def wait_targets(sync):
+    return wait_container(sync)["args"][1:]
+
+
+def set_wait_targets(m, targets):
+    init = wait_container(m["sync"])
+    init["args"] = [init["args"][0], *targets]
+
+
+def edit_targets(edit):
+    return lambda m: set_wait_targets(m, edit(wait_targets(m["sync"])))
+
+
+@functools.cache
+def source_targets():
+    """host:port of each source, read from the adapters' `name, key, origin = ...` lines."""
+    found = {}
+    for node in ast.walk(ast.parse(SOURCES_PY.read_text())):
+        for stmt in node.body if isinstance(node, ast.ClassDef) else ():
+            if (isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Tuple)
+                    and [ast.unparse(t) for t in stmt.targets[0].elts] == ["name", "key", "origin"]):
+                name, _, origin = ast.literal_eval(stmt.value)
+                url = urlsplit(origin)
+                found[name] = f"{url.hostname}:{url.port or {'http': 80, 'https': 443}[url.scheme]}"
+    assert set(found) == set(SOURCES), "sources.py and the suite disagree on the sources"
+    return found
+
+
+def add_wait_target(m, source):
+    set_wait_targets(m, [*wait_targets(m["sync"]), source_targets()[source]])
+
+
+def store_targets(sync):
+    qdrant = urlsplit(plain(sync, "QDRANT_URL"))
+    return [f"{plain(sync, 'PGHOST')}:{plain(sync, 'PGPORT')}", f"{qdrant.hostname}:{qdrant.port or 80}"]
+
+
+def validate_sync_targets(sync):
+    def refuse(why):
+        raise AssertionError(f"not a documented phase: {why}")
+
+    targets, enabled, known = wait_targets(sync), parse_sources(plain(sync, "KNOWLEDGE_SOURCES")), source_targets()
+    if len(set(targets)) != len(targets):
+        refuse("a duplicate wait target")
+    if targets[:2] != store_targets(sync):
+        refuse("the first two wait targets are the stores, Postgres then Qdrant")
+    for name in enabled:
+        if known[name] not in targets:
+            refuse(f"an enabled source without its wait target: {name}")
+    if [t for t in targets[2:] if t not in known.values()]:
+        refuse("a wait target that is not a known source")  # A cleared source's target may stay.
+
+
 # Check compatible settings, not the history of a checkout or operator proofs.
 def parse_sources(value):
     if value == "":
@@ -252,15 +323,23 @@ def step_mcp(m):
     set_plain(m["mcp"], "KNOWLEDGE_URL", KNOWLEDGE_URL)
 
 
+def enable_sources(value):
+    # A source's wait target comes in the same commit as its place in KNOWLEDGE_SOURCES.
+    def step(m):
+        gate("KNOWLEDGE_SOURCES", value)(m)
+        add_wait_target(m, value.split(",")[-1])
+    return step
+
+
 STEPS = [
     ("Start the stores", step_stores, "stores"),
     ("Add the database to the nightly backup", step_backup, "backed-up"),
     ("Approve the provider", gate("KNOWLEDGE_ZDR_VERIFIED", "true"), "approved"),
-    ("Index the first source", gate("KNOWLEDGE_SOURCES", "outline"), "indexing"),
+    ("Index the first source", enable_sources("outline"), "indexing"),
     ("Start the API", step_api, "serving"),
     ("Schedule the sync", step_schedule, "scheduled"),
     ("Turn on the lab-mcp tools", step_mcp, "mcp"),
-    ("Add the next source", gate("KNOWLEDGE_SOURCES", "outline,paperless"), "mcp"),
+    ("Add the next source", enable_sources("outline,paperless"), "mcp"),
 ]
 
 
@@ -275,6 +354,7 @@ def off_fixture():
     drop_backup(m)
     for name, value in OFF_GATES.items():
         gate(name, value)(m)
+    set_wait_targets(m, store_targets(m["sync"]))
     return m
 
 
@@ -461,6 +541,17 @@ UNSAFE = [
     (6, "suspend left unset", lambda m: m["sync"]["spec"].pop("suspend")),
     (7, "the approval withdrawn under MCP", gate("KNOWLEDGE_ZDR_VERIFIED", "false")),
     (7, "another KNOWLEDGE_URL", lambda m: set_plain(m["mcp"], "KNOWLEDGE_URL", KNOWLEDGE_URL + ":8080")),
+    (4, "an enabled source without its wait target", edit_targets(lambda t: t[:2])),
+    (4, "an unknown wait target", edit_targets(lambda t: [*t, "unknown.knowledge.svc.cluster.local:80"])),
+    (4, "a duplicate wait target", edit_targets(lambda t: [*t, t[2]])),
+    (4, "no Postgres wait target", edit_targets(lambda t: t[1:])),
+    (4, "no Qdrant wait target", edit_targets(lambda t: [t[0], *t[2:]])),
+    (4, "the store wait targets swapped", edit_targets(lambda t: [t[1], t[0], *t[2:]])),
+    (4, "the Postgres wait target on another port", edit_targets(lambda t: [t[0].replace(":5432", ":5433"), *t[1:]])),
+    (4, "a source's wait target on another port", edit_targets(lambda t: [*t[:2], t[2].replace(":80", ":3000")])),
+    (7, "the next source without its wait target", gate("KNOWLEDGE_SOURCES", "outline,paperless")),
+    (7, "the next source with another source's wait target",
+     lambda m: (gate("KNOWLEDGE_SOURCES", "outline,paperless")(m), add_wait_target(m, "karakeep"))),
 ] + [
     (4, f"KNOWLEDGE_ZDR_VERIFIED={v!r}", gate("KNOWLEDGE_ZDR_VERIFIED", v))
     for v in ("True", "yes", "1", "", " true")
@@ -475,9 +566,18 @@ UNSAFE = [
 def test_unsafe_combinations_are_refused(base, why, mutate):
     m = after(base)
     phase_of(state(m))
+    validate_sync_targets(m["sync"])
     mutate(m)
     with pytest.raises(AssertionError, match="not a documented phase"):
         phase_of(state(m))
+        validate_sync_targets(m["sync"])
+
+
+def test_a_wait_target_may_outlive_its_source_so_the_stop_and_rollback_steps_work():
+    m = after(len(STEPS))
+    gate("KNOWLEDGE_SOURCES", "outline")(m)
+    assert source_targets()["paperless"] in wait_targets(m["sync"])
+    assert validate_fixture(m) == "mcp"
 
 
 def test_every_source_together_is_a_documented_phase():
@@ -695,7 +795,7 @@ def test_rebuild_keeps_backup_secret_from_drain_to_reenrollment():
 
 def write_checkout_fixture(root, step):
     # No copying the real checkout wholesale, even when the release is off.
-    paths = [KB / name for name in FILES] + [BACKUP_CRONJOB, LAB_MCP_DEPLOYMENT, RUNBOOK, Path(__file__)]
+    paths = [KB / name for name in FILES] + [BACKUP_CRONJOB, LAB_MCP_DEPLOYMENT, RUNBOOK, SOURCES_PY, Path(__file__)]
     for path in paths:
         copy_to = root / path.relative_to(ROOT)
         copy_to.parent.mkdir(parents=True, exist_ok=True)
@@ -839,8 +939,12 @@ def test_every_pod_is_restricted_on_its_own(name):
     assert spec["enableServiceLinks"] is False
     sc = spec["securityContext"]
     assert sc["runAsNonRoot"] is True and sc["runAsUser"] > 0 and sc["seccompProfile"]["type"] == "RuntimeDefault"
-    assert not spec.get("initContainers")
-    for c in spec["containers"]:
+    inits = spec.get("initContainers", [])
+    assert [c["name"] for c in inits] == ([WAIT] if name == "sync" else []), "only the sync, and only one"
+    for c in inits:
+        assert not {"env", "envFrom", "volumeMounts", "ports", "readinessProbe", "livenessProbe",
+                    "startupProbe"} & set(c), "the wait holds no credential, mount, port or probe"
+    for c in [*spec["containers"], *inits]:
         csc = c["securityContext"]
         assert csc["allowPrivilegeEscalation"] is False and not csc.get("privileged")
         assert csc["capabilities"] == {"drop": ["ALL"]}
@@ -860,7 +964,229 @@ def test_the_api_runs_the_image_default_and_the_sync_runs_the_sync():
     assert m["api"]["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def validate_wait_shape(sync):
+    (main,), init = containers(sync), wait_container(sync)
+    assert set(init) == {"name", "image", "command", "args", "securityContext", "resources"}
+    assert init["image"] == main["image"] and init["securityContext"] == main["securityContext"]
+    assert init["command"] == ["python", "-B", "-c"]
+    assert init["resources"] == {"requests": {"cpu": "50m", "memory": "32Mi"}, "limits": {"memory": "64Mi"}}
+    script, *targets = init["args"]
+    assert isinstance(script, str) and "\n" in script and targets and all(isinstance(t, str) for t in targets)
+    assert targets[:2] == ["postgres.knowledge.svc.cluster.local:5432", "qdrant.knowledge.svc.cluster.local:6333"]
+    validate_sync_targets(sync)  # The rule, not equality: a cleared source's target may stay.
+
+
+def test_the_sync_waits_for_the_network_before_it_starts():
+    validate_wait_shape(checkout()["sync"])
+
+
+# The runbook's emergency stop, rollback and planned pause, one commit per undo, on the checkout itself.
+UNDOS = [stop_mcp, stop_schedule, stop_api, gate("KNOWLEDGE_SOURCES", ""), gate("KNOWLEDGE_ZDR_VERIFIED", "false"),
+         drop_backup, stop_stores]
+
+
+@pytest.mark.parametrize("n", range(1, len(UNDOS) + 1))
+def test_the_checkout_still_passes_its_wait_checks_after_each_stop_step_with_the_targets_left(n):
+    m = checkout()
+    for undo in UNDOS[:n]:
+        undo(m)
+    assert wait_targets(m["sync"]) == wait_targets(checkout()["sync"]), "the stop steps leave the targets"
+    validate_wait_shape(m["sync"])
+    validate_sync_shape(m["sync"], m["backup"])
+
+
+# The wait script, run in-process from the manifest's own text with the network and the clock replaced.
+
+WAIT_WORDS = {"bad_request", "failed", "internal", "ok"}
+
+
+def wait_script():
+    return wait_container(checkout()["sync"])["args"][0]
+
+
+class Closeable:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class Runaway(BaseException):
+    """Past the harness bounds. Not an Exception, so the script's own `except Exception` cannot swallow it."""
+
+
+MAX_ATTEMPTS, MAX_CLOCK_READS = 1000, 5000  # Far above a 60 s run with 1 s sleeps (about 60 attempts per target).
+
+
+def run_wait(monkeypatch, targets, connect=lambda address, timeout, n, advance: None):
+    """Run the script. `connect` returns or raises per attempt and may move the fake clock; so does a fake sleep.
+
+    A script that never sleeps, or keeps trying after its deadline, would loop on a clock that stands still:
+    the bounds turn that into a failing test."""
+    clock, attempts, sleeps, opened, reads = [1000.0], [], [], [], [0]
+
+    def monotonic():
+        reads[0] += 1
+        if reads[0] > MAX_CLOCK_READS:
+            raise Runaway("the script read the clock over and over without finishing")
+        return clock[0]
+
+    def create_connection(address, timeout=None, *args, **kwargs):
+        if len(attempts) >= MAX_ATTEMPTS:
+            raise Runaway("the script kept connecting without finishing")
+        attempts.append((address, timeout, clock[0]))
+        connect(address, timeout, len(attempts), advance)
+        opened.append(Closeable())
+        return opened[-1]
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    monkeypatch.setattr(time, "monotonic", monotonic)
+    monkeypatch.setattr(time, "sleep", lambda seconds: (sleeps.append(seconds), advance(seconds)))
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr(sys, "argv", ["-c", *targets])
+    code = None
+    try:
+        exec(compile(wait_script(), "<wait-for-network>", "exec"), {"__name__": "__main__"})
+    except SystemExit as stop:
+        code = stop.code
+    except Runaway as runaway:
+        pytest.fail(f"{runaway} ({len(attempts)} attempts, {reads[0]} clock reads)")
+    return {"code": code, "out": out.getvalue(), "err": err.getvalue(), "attempts": attempts,
+            "sleeps": sleeps, "opened": opened, "start": 1000.0, "now": clock[0]}
+
+
+def wait_line(run, *targets):
+    """The one line: compact JSON, fixed words and non-negative integers, no host name."""
+    assert run["out"] == "" and run["err"].endswith("\n") and run["err"].count("\n") == 1
+    line = json.loads(run["err"])
+    assert run["err"] == json.dumps(line, separators=(",", ":")) + "\n"
+    assert line["event"] == "wait" and line["outcome"] in WAIT_WORDS
+    assert all(type(v) is int and v >= 0 for k, v in line.items() if k not in ("event", "outcome"))
+    assert not [t.split(":")[0] for t in targets if t.split(":")[0] in run["err"]]
+    return line
+
+
+T = ["postgres.knowledge.svc.cluster.local:5432", "qdrant.knowledge.svc.cluster.local:6333",
+     "outline.notes.svc.cluster.local:80"]
+
+
+def test_the_wait_returns_at_once_when_every_target_answers(monkeypatch):
+    run = run_wait(monkeypatch, T)
+    assert run["code"] == 0 and run["sleeps"] == []
+    assert [a[0] for a in run["attempts"]] == [("postgres.knowledge.svc.cluster.local", 5432),
+                                              ("qdrant.knowledge.svc.cluster.local", 6333),
+                                              ("outline.notes.svc.cluster.local", 80)]
+    assert all(c.closed for c in run["opened"]) and all(0 < a[1] <= 3 for a in run["attempts"])
+    assert wait_line(run, *T) == {"event": "wait", "outcome": "ok", "targets": 3, "ms": 0}
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError(111, "x"), socket.gaierror(-2, "x"), TimeoutError("x"),
+                                   OSError(113, "x")], ids=["refused", "name-lookup", "timeout", "no-route"])
+def test_the_wait_retries_the_same_target_until_it_answers(monkeypatch, error):
+    def connect(address, timeout, n, advance):
+        if n <= 2:
+            raise error
+
+    run = run_wait(monkeypatch, T, connect)
+    assert run["code"] == 0 and run["sleeps"] == [1, 1]
+    assert [a[0][0] for a in run["attempts"]].count(T[0].split(":")[0]) == 3
+    assert [a[0][0] for a in run["attempts"]][3:] == [t.split(":")[0] for t in T[1:]]
+    assert wait_line(run, *T) == {"event": "wait", "outcome": "ok", "targets": 3, "ms": 2000}
+
+
+@pytest.mark.parametrize("position", [1, 2, 3])
+@pytest.mark.parametrize("hangs", [False, True], ids=["refused", "timed-out"])
+def test_the_wait_gives_up_at_sixty_seconds_and_names_the_target(monkeypatch, position, hangs):
+    def connect(address, timeout, n, advance):
+        if address[0] == T[position - 1].split(":")[0]:
+            if hangs:
+                advance(timeout)
+            raise TimeoutError("x") if hangs else ConnectionRefusedError(111, "x")
+        advance(2.5)  # A slow success, so the last timeout is cut short.
+
+    run = run_wait(monkeypatch, T, connect)
+    assert run["code"] == 1 and run["now"] - run["start"] == 60
+    assert wait_line(run, *T) == {"event": "wait", "outcome": "failed", "target": position, "ms": 60000}
+    for address, timeout, at in run["attempts"]:
+        left = run["start"] + 60 - at
+        assert 0 < timeout <= 3 and timeout <= left and left > 0, "no attempt after the deadline, no long timeout"
+    assert all(0 < s <= 1 for s in run["sleeps"])
+    assert not [c for c in run["opened"] if not c.closed]
+    assert run["attempts"][-1][0][0] == T[position - 1].split(":")[0]
+
+
+def test_the_wait_never_sleeps_or_attempts_past_the_deadline(monkeypatch):
+    def connect(address, timeout, n, advance):
+        advance(min(0.3, timeout))  # A refusal that takes a moment, never longer than its timeout.
+        raise ConnectionRefusedError(111, "x")
+
+    run = run_wait(monkeypatch, T[:1], connect)
+    assert run["code"] == 1 and 59 < run["now"] - run["start"] <= 60 + 1e-6
+    assert max(run["sleeps"]) <= 1 and all(at < run["start"] + 60 for _, _, at in run["attempts"])
+    assert wait_line(run, *T)["target"] == 1
+
+
+@pytest.mark.parametrize("targets", [
+    [], [""], ["outline"], ["outline:"], [":80"], ["outline:0"], ["outline:65536"], ["outline:-1"], ["outline:+80"],
+    ["outline:8o"], ["outline:80:80"], ["outline:\u0663\u0663"], ["Outline:80"], ["-outline:80"], ["outline-:80"],
+    [".outline:80"], ["out line:80"], ["outline:80 "], ["outline:80\n"], ["http://outline:80"], ["outline_x:80"],
+    ["outline:99999999999999999999"], [T[0], "bad"], ["bad", T[0]], [T[0], ""],
+], ids=repr)
+def test_the_wait_refuses_a_missing_or_malformed_target_before_any_connection(monkeypatch, targets):
+    run = run_wait(monkeypatch, targets)
+    assert run["code"] == 2 and run["attempts"] == [] and run["sleeps"] == []
+    assert wait_line(run) == {"event": "wait", "outcome": "bad_request"}
+
+
+@pytest.mark.parametrize("target", ["a:1", "a.b-c.d:65535", "0a:80", "outline.notes.svc.cluster.local:80"])
+def test_the_wait_accepts_well_formed_targets(monkeypatch, target):
+    run = run_wait(monkeypatch, [target])
+    assert run["code"] == 0 and [a[0] for a in run["attempts"]] == [(target.split(":")[0], int(target.split(":")[1]))]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("secret-host-text"), ValueError("secret-host-text"),
+                                   UnicodeError("secret-host-text"), KeyError("secret-host-text")])
+def test_the_wait_reports_an_unexpected_error_without_its_text(monkeypatch, error):
+    def connect(address, timeout, n, advance):
+        raise error
+
+    run = run_wait(monkeypatch, T, connect)
+    assert run["code"] == 1 and "secret-host-text" not in run["err"] and "Traceback" not in run["err"]
+    assert wait_line(run, *T) == {"event": "wait", "outcome": "internal"}
+
+
+def test_the_wait_over_a_real_loopback_socket_sends_nothing():
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(20)
+    received = []
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(10)
+            received.append(conn.recv(1024))
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        run = subprocess.run([sys.executable, "-B", "-c", wait_script(), f"127.0.0.1:{listener.getsockname()[1]}"],
+                             capture_output=True, text=True, timeout=30)
+        thread.join(15)
+    finally:
+        listener.close()
+    assert run.returncode == 0 and run.stdout == ""
+    assert json.loads(run.stderr)["outcome"] == "ok" and run.stderr.count("\n") == 1
+    assert received == [b""], "the listener saw a connection that closed without a byte"
+
+
 def validate_sync_shape(sync, backup):
+    validate_sync_targets(sync)
     spec = sync["spec"]
     assert spec["concurrencyPolicy"] == "Forbid"
     assert spec["timeZone"] == "Europe/Copenhagen"
@@ -971,8 +1297,15 @@ def test_the_quota_holds_every_workload_plus_a_manual_sync_and_the_backup():
     hard = {k: quantity(v) for k, v in one(KB / "resourcequota.yaml", "ResourceQuota", "knowledge")["spec"]["hard"].items()}
     m = checkout()
     pods = [m["api"], m["sync"], m["sync"], m["postgres"], m["qdrant"]]
-    req = lambda key: sum(quantity(c["resources"]["requests"][key]) for p in pods for c in containers(p))
-    lim = sum(quantity(c["resources"]["limits"]["memory"]) for p in pods for c in containers(p))
+
+    def total(pod, section, key):
+        # Kubernetes counts a pod as the larger of its containers together and its largest init container.
+        spec = template(pod)["spec"]
+        use = lambda c: quantity(c["resources"][section][key])
+        return max(sum(map(use, spec["containers"])), max(map(use, spec.get("initContainers", [])), default=0))
+
+    req = lambda key: sum(total(p, "requests", key) for p in pods)
+    lim = sum(total(p, "limits", "memory") for p in pods)
     driver = BACKUP_DRIVER.read_text()
     assert all(f"{k}: {v}" in driver for k, v in (("cpu", RESTIC["cpu"]), ("memory", RESTIC["memory"]),
                                                    ("memory", RESTIC["limit"])))
@@ -1303,10 +1636,17 @@ def test_the_runbook_walks_the_steps_in_order():
                    "KNOWLEDGE_ZDR_VERIFIED", "Safety Retention", "kubectl -n knowledge create job --from=cronjob/knowledge-sync",
                    "restic-repo", "gateway", "sops"):
         assert needle in text, needle
+    step = lambda title: text.split(f"## Step {RUNBOOK_STEPS.index(title) + 1}: {title}", 1)[1].split("\n## ", 1)[0]
+    for title in ("Index the first source", "Add the next source"):
+        assert WAIT in step(title), f"{title}: name the wait target added with the source"
+    assert "kubectl -n knowledge logs job/knowledge-sync-first -c wait-for-network" in step("Index the first source")
+    assert WAIT in text.split("\n## More sources", 1)[1], "a retired source's target goes with it"
 
 
 def test_the_readme_carries_the_service_checklist():
     text = (KB / "README.md").read_text()
+    start = text.split("## The start of a sync", 1)[1].split("\n## ", 1)[0]
+    assert WAIT in start and "KubeJobFailed" in start and "60 seconds" in start
     section = text.split("## Service checklist", 1)[1].split("\n## ", 1)[0]
     for needle in ("backup", "Pocket ID", "ClickHouse", "lab-mcp"):
         assert needle in section, needle

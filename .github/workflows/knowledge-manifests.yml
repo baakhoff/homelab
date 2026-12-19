@@ -12,6 +12,7 @@ on:
       - docs/**
       - README.md
       - tests/knowledge-manifests/**
+      - images/knowledge/knowledge/sources.py
       - .github/workflows/knowledge-manifests.yml
   pull_request:
     paths:
@@ -19,6 +20,7 @@ on:
       - docs/**
       - README.md
       - tests/knowledge-manifests/**
+      - images/knowledge/knowledge/sources.py
       - .github/workflows/knowledge-manifests.yml
   workflow_dispatch:
     inputs:

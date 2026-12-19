@@ -40,6 +40,87 @@ spec:
             runAsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
+          initContainers:
+            # k3s applies NetworkPolicy to a new pod a few seconds late, and until
+            # then the destination's ingress rule refuses it. The sync opens
+            # Postgres once at start with no retry, and this Job has
+            # backoffLimit 0, so one early refusal would fail the run. This
+            # container opens and closes a TCP connection to each target in
+            # turn, sends nothing, retries a refusal, and gives up 60 seconds
+            # after it starts: no attempt begins after that, and a slow name
+            # lookup can end it later. Then it exits 1, the sync never starts
+            # and the Job fails (KubeJobFailed). Its one log line gives the
+            # position (1-based) of the target that was not reached.
+            # It tries every target listed below: the two stores, then each
+            # enabled source's Service. A target left behind by a cleared
+            # source is still waited on until it is removed. A source's
+            # Service is added here in the same commit that adds it to
+            # KNOWLEDGE_SOURCES (its host and port are in
+            # images/knowledge/knowledge/sources.py; the Service port is 80 for
+            # an http origin without a port).
+            - name: wait-for-network
+              image: ghcr.io/baakhoff/knowledge:0.1.3
+              command: [python, -B, -c]
+              args:
+                - |
+                  import json, re, socket, sys, time
+
+                  def say(**fields):
+                      sys.stderr.write(json.dumps({"event": "wait", **fields}, separators=(",", ":")) + "\n")
+
+                  def run():
+                      host_ok, port_ok = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?"), re.compile(r"[0-9]{1,5}")
+                      targets = []
+                      for arg in sys.argv[1:]:
+                          host, _, port = arg.rpartition(":")
+                          if not (host_ok.fullmatch(host) and port_ok.fullmatch(port) and 0 < int(port) < 65536):
+                              say(outcome="bad_request")
+                              return 2
+                          targets.append((host, int(port)))
+                      if not targets:
+                          say(outcome="bad_request")
+                          return 2
+                      start = time.monotonic()
+                      deadline = start + 60
+                      elapsed = lambda: max(0, int((time.monotonic() - start) * 1000))
+                      for position, address in enumerate(targets, 1):
+                          while True:
+                              left = deadline - time.monotonic()
+                              if left <= 0:
+                                  say(outcome="failed", target=position, ms=elapsed())
+                                  return 1
+                              try:
+                                  connection = socket.create_connection(address, timeout=min(3, left))
+                              except OSError:
+                                  left = deadline - time.monotonic()
+                                  if left > 0:
+                                      time.sleep(min(1, left))
+                                  continue
+                              connection.close()
+                              break
+                      say(outcome="ok", targets=len(targets), ms=elapsed())
+                      return 0
+
+                  try:
+                      code = run()
+                  except Exception:
+                      say(outcome="internal")
+                      code = 1
+                  sys.exit(code)
+                - postgres.knowledge.svc.cluster.local:5432
+                - qdrant.knowledge.svc.cluster.local:6333
+                - outline.notes.svc.cluster.local:80
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 32Mi
+                limits:
+                  memory: 64Mi
           containers:
             - name: sync
               image: ghcr.io/baakhoff/knowledge:0.1.3
