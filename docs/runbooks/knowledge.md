@@ -282,6 +282,22 @@ and `cronjob.yaml`. The only running pods are still the stores. Reattest on
 any change to the account, guardrail, key, or provider implementation. If
 trust is in doubt, use the emergency stop before investigating.
 
+### One-time Step 3 exception (2026-12-19)
+
+The owner approved Step 3 only for Knowledge 0.1.3 and its dedicated key.
+The owner attested to the privacy and guardrail checklist and accepted the
+successful approved synthetic embedding and rerank calls. The full smoke
+did not pass: the first exclusion probe returned an unrecognized `404`,
+and the second did not run. This result does not establish the cause or
+verify the exclusions.
+
+The Step 2 backup target was enrolled, but the owner deferred proof of a
+nonempty snapshot; it remains unverified. This exception allows only staging
+the encrypted key and setting both approval flags. It does not authorize
+indexing or enable traffic: sources stay empty, API replicas stay at zero,
+sync stays suspended, and discovery stays off. The standard requirements
+above are unchanged.
+
 ## Step 4: Index the first source
 
 Use the scopes in the released `SOURCES.md`. Start with Outline: a dedicated
