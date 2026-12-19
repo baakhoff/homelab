@@ -1,0 +1,18 @@
+# A Let's Encrypt staging certificate (DNS-01, letsencrypt-staging): untrusted
+# and unused. Flux applies it from `main`; cert-manager generates the Secret
+# cc-edge-staging-tls. README.md says how to check issuance and remove it.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: cc-edge-staging
+  namespace: cc-edge-tls
+spec:
+  secretName: cc-edge-staging-tls
+  issuerRef:
+    name: letsencrypt-staging
+    kind: ClusterIssuer
+    group: cert-manager.io
+  privateKey:
+    rotationPolicy: Always
+  dnsNames:
+    - cc.lab.baakhoff.com
