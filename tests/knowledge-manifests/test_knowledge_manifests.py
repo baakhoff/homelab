@@ -1012,11 +1012,29 @@ class Closeable:
         self.closed = True
 
 
+class Runaway(BaseException):
+    """Past the harness bounds. Not an Exception, so the script's own `except Exception` cannot swallow it."""
+
+
+MAX_ATTEMPTS, MAX_CLOCK_READS = 1000, 5000  # Far above a 60 s run with 1 s sleeps (about 60 attempts per target).
+
+
 def run_wait(monkeypatch, targets, connect=lambda address, timeout, n, advance: None):
-    """Run the script. `connect` returns or raises per attempt and may move the fake clock; so does a fake sleep."""
-    clock, attempts, sleeps, opened = [1000.0], [], [], []
+    """Run the script. `connect` returns or raises per attempt and may move the fake clock; so does a fake sleep.
+
+    A script that never sleeps, or keeps trying after its deadline, would loop on a clock that stands still:
+    the bounds turn that into a failing test."""
+    clock, attempts, sleeps, opened, reads = [1000.0], [], [], [], [0]
+
+    def monotonic():
+        reads[0] += 1
+        if reads[0] > MAX_CLOCK_READS:
+            raise Runaway("the script read the clock over and over without finishing")
+        return clock[0]
 
     def create_connection(address, timeout=None, *args, **kwargs):
+        if len(attempts) >= MAX_ATTEMPTS:
+            raise Runaway("the script kept connecting without finishing")
         attempts.append((address, timeout, clock[0]))
         connect(address, timeout, len(attempts), advance)
         opened.append(Closeable())
@@ -1026,7 +1044,7 @@ def run_wait(monkeypatch, targets, connect=lambda address, timeout, n, advance: 
         clock[0] += seconds
 
     monkeypatch.setattr(socket, "create_connection", create_connection)
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", monotonic)
     monkeypatch.setattr(time, "sleep", lambda seconds: (sleeps.append(seconds), advance(seconds)))
     out, err = io.StringIO(), io.StringIO()
     monkeypatch.setattr(sys, "stdout", out)
@@ -1037,6 +1055,8 @@ def run_wait(monkeypatch, targets, connect=lambda address, timeout, n, advance: 
         exec(compile(wait_script(), "<wait-for-network>", "exec"), {"__name__": "__main__"})
     except SystemExit as stop:
         code = stop.code
+    except Runaway as runaway:
+        pytest.fail(f"{runaway} ({len(attempts)} attempts, {reads[0]} clock reads)")
     return {"code": code, "out": out.getvalue(), "err": err.getvalue(), "attempts": attempts,
             "sleeps": sleeps, "opened": opened, "start": 1000.0, "now": clock[0]}
 

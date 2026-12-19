@@ -73,16 +73,18 @@ k3s applies NetworkPolicy to a new pod a few seconds late, and until then a
 destination's ingress rule refuses it. The sync opens Postgres at start with
 no retry and its Job does not retry (`backoffLimit: 0`), so one early refusal
 would fail the run. The init container `wait-for-network` therefore tries
-Postgres, Qdrant and each enabled source's Service in turn, retrying a
-refusal. It gives up 60 seconds after it starts: no connection attempt
-begins after that, though a slow name lookup can end it a little later. If a
-target is still unreachable then, it exits 1, the sync never starts and the
-Job fails, which `KubeJobFailed` reports. The log line of the wait gives the
-position of the target that was not reached, counted from 1 in its argument
-list; it never names a host.
+the targets listed in its arguments in turn, retrying a refusal. They are the
+two stores and each enabled source's Service; a target left behind by a
+cleared source is still waited on until it is removed. It gives up 60 seconds
+after it starts: no connection attempt begins after that, and a slow name
+lookup can end it later. If a target is still unreachable then, it exits 1,
+the sync never starts and the Job fails, which `KubeJobFailed` reports. The
+log line of the wait gives the position of the target that was not reached,
+counted from 1 in its argument list; it never names a host.
 A source's Service is added to its arguments in the same commit that adds the
-source to `KNOWLEDGE_SOURCES`. The API needs no wait: its container is
-restarted in place, in the same pod, by which time the rules apply.
+source to `KNOWLEDGE_SOURCES`. The API needs no wait: it opens the stores per
+request, not at start, so a refusal in a new pod's first seconds fails that
+one request and the next one is served.
 
 ## What it keeps
 

@@ -326,8 +326,8 @@ counters. Stop on errors, unexpected content in logs, or a nonzero exit. Do
 not enable the API before a successful run.
 
 A failed wait looks like this: the Pod's init container `wait-for-network`
-exited 1 after giving up 60 seconds after it started, the sync container
-never started and the Job failed. The init container's one line gives the
+gave up 60 seconds after it started and exited 1, the sync container never
+started and the Job failed. The init container's one line gives the
 position of the target that was not reached, counted from 1 in its arguments:
 
 ```bash
