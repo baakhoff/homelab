@@ -61,7 +61,7 @@ spec:
             - name: KNOWLEDGE_ZDR_VERIFIED
               value: "true"
             - name: KNOWLEDGE_SOURCES
-              value: ""
+              value: "outline"
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:

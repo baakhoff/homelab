@@ -7,14 +7,17 @@ passages, each checked against the live source first. The code is
 `images/knowledge` (`ghcr.io/baakhoff/knowledge`); why it is built this way is
 [ADR 0012](../../../docs/decisions/0012-knowledge-base-is-a-gated-derived-index.md).
 
-**Step 3: provider approval only.** `KNOWLEDGE_ZDR_VERIFIED` is `"true"`
-in both workload manifests, and the dedicated provider key is in the encrypted
-runtime Secret. No sources are enabled (`KNOWLEDGE_SOURCES: ""`). The API
-stays at `replicas: 0`, sync is suspended, and lab-mcp discovery is off.
-PostgreSQL and Qdrant each request one replica; only PostgreSQL is enrolled
-in nightly backups. Nonempty snapshot proof was deferred and is not verified.
-Follow the ordered gates and see the one-time exception in
-[the runbook](../../../docs/runbooks/knowledge.md). `tests/knowledge-manifests`
+**Step 4: Outline configured for manual sync.** Both workloads set
+`KNOWLEDGE_SOURCES` to `"outline"` and `KNOWLEDGE_ZDR_VERIFIED` to `"true"`.
+The encrypted runtime Secret holds the dedicated provider key and a scoped,
+read-only Outline key. The API stays at `replicas: 0`, scheduled sync is
+suspended, and lab-mcp discovery is off. Configuring Outline does not start
+indexing. The first manual sync is a separate operator action.
+
+PostgreSQL and Qdrant each request one replica. Only PostgreSQL is enrolled
+in nightly backups; verification of a nonempty snapshot is still pending.
+The [runbook](../../../docs/runbooks/knowledge.md) records a one-time exception
+for provider approval only, not for indexing. `tests/knowledge-manifests`
 checks that each checkout is compatible with the runbook; it cannot prove the
 order of merges or reconciliation.
 
