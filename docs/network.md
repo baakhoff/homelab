@@ -58,7 +58,14 @@ on the Deco as well, so the pool can never hand it out ([why](runbooks/nas-bring
 | `node03` | `192.168.68.103` | reservation |
 | `node04` | `192.168.68.104` | reservation |
 | `nas` | `192.168.68.105` | static on the device, inside a reservation — [why](runbooks/nas-bring-up.md#static-in-truenas-the-reservation-kept) |
+| Yandex Station Mini 2 (Pulsar) | `192.168.68.54` | DHCP — Home Assistant's ESPHome entry and its Music Assistant player use the address |
+| Yandex Station Lite, first (Pulsar) | `192.168.68.61` | DHCP, same |
+| Yandex Station Lite, second (Pulsar) | `192.168.68.72` | DHCP, same |
 | `node01` (laptop) | DHCP | retired, wiped. Wi-Fi only, never had a reservation |
+
+A speaker's address is what Home Assistant's ESPHome entry and its Music
+Assistant player point at, so a changed lease breaks both: give each a DHCP
+reservation on the Deco ([the voice satellites](runbooks/voice-satellites.md)).
 
 ### Reservations and Ubuntu
 

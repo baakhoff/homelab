@@ -56,7 +56,11 @@ only because `clusters/lab/data/networkpolicy.yaml` names it.
 
 - **No local discovery** (mDNS / SSDP / DHCP broadcasts): multicast does not
   reach a pod's network. Integrations that talk unicast or go through the
-  cloud work; add local devices by IP.
+  cloud work; add local devices by IP. The three Yandex stations running
+  Pulsar are Assist voice satellites this way: ESPHome API on port 6053,
+  added by address ([how the stations were built](../../../docs/runbooks/voice-satellites.md)),
+  each with a Russian-first assistant and the wake word «Алиса». Their rooms
+  are the HA areas the stations and their Music Assistant players share.
 - **No USB radios.** Zigbee / Z-Wave / Matter dongles need node-level device
   passthrough - a different architecture, deliberately not this one.
 - **Backed up nightly** (`clusters/lab/backup/`): the whole config volume,
