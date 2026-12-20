@@ -836,3 +836,13 @@ def test_backup_section_says_staged():
     backup = section(README.read_text(), "Backup")
     assert "staged" in backup.lower()
     assert "activation/music-assistant/README.md" in backup
+
+
+def test_backup_enrolment_waits_for_flux_admission_and_mounted_data():
+    text = (ACT / "README.md").read_text()
+    assert "flux get kustomizations" in section(text, "After each merge")
+    enrol = section(text, "Backup enrolment")
+    assert "flux get kustomizations" in enrol
+    assert "verify/pods/allow-restic-" in enrol and "--dry-run=server" in enrol
+    assert "exec deploy/music-assistant -c music-assistant -- ls /data" in enrol
+    assert enrol.index("ls /data") < enrol.index("git apply")

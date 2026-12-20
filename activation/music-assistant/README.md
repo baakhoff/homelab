@@ -17,6 +17,16 @@ Commands run on the workstation from the repository root, one at a time. The
 test pods in `verify/pods/` are only ever sent with `--dry-run=server`: the API
 server runs admission and stores nothing.
 
+## After each merge
+
+```
+flux get kustomizations
+```
+
+Expect `flux-system` with `READY` `True` and the merge commit in its revision
+before running a step's checks. `False` with a message: the step did not
+apply; send the message back before going on.
+
 ## Before any step: the setup stage is done
 
 The setup stage's checks in `clusters/lab/music-assistant/README.md` have
@@ -166,8 +176,15 @@ to loopback again on its next start.
 
 ## Backup enrolment
 
-Independent of steps 1-3, once these show the prerequisites live. Key names
-only; no values are printed.
+Independent of steps 1-3, once these show the prerequisites live. Key and
+file names only; no values are printed.
+
+```
+flux get kustomizations
+```
+
+Expect `READY` `True` at the latest `main`: the RoleBinding, the Secret and
+the volume are applied.
 
 ```
 kubectl -n music-assistant get secret restic-repo -o go-template='{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
@@ -184,10 +201,19 @@ kubectl auth can-i create pods -n music-assistant --as=system:serviceaccount:bac
 Expect `yes`, then `no`.
 
 ```
-kubectl -n music-assistant get pvc music-assistant-data
+for f in activation/music-assistant/verify/pods/allow-restic-*.yaml; do kubectl -n music-assistant create --dry-run=server -f "$f"; done
 ```
 
-Expect `Bound`. The admin account and settings are on it by now, so the first
+Expect both `created (server dry run)`: admission, whichever stage the
+namespace is at, lets the restic Job's pod in, as root and as uid 1000.
+
+```
+kubectl -n music-assistant get pvc music-assistant-data
+kubectl -n music-assistant exec deploy/music-assistant -c music-assistant -- ls /data
+```
+
+Expect `Bound`, then a listing with `settings.json` and `auth.db` among the
+names: the admin account and settings are on the mounted volume, so the first
 backup has files to write.
 
 Then, on a branch from `origin/main`:
