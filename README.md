@@ -177,6 +177,7 @@ it is all reached from outside are in [the network](docs/network.md).
 ```
 clusters/           # Flux-reconciled Kubernetes manifests, one directory per component
   lab/              #   the node02-04 cluster
+activation/         # staged manifests Flux does not apply, copied into clusters/ one checked step at a time
 hosts/              # host-level config installed by hand, outside GitOps
   node01/backup/    #   the retired laptop's restic units, kept as a record
   exitnode/         #   the Pi: sshd hardening, forwarding sysctl, cloud-init guard, wake-nodes

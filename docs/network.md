@@ -161,11 +161,14 @@ One namespace may reach the NAS on purpose: Termix (`clusters/lab/termix/`),
 which opens SSH sessions to every server. Its policy keeps the same cut and
 lets port 22 through to the NAS, and nothing else - not NFS, not SMB.
 
-One pod is on the host network and is the exception to all of the above:
-Music Assistant (`clusters/lab/music-assistant/`, ADR 0013), there because it
-finds players over multicast mDNS. No NetworkPolicy applies to it and it
-reaches the NAS the way its node does; the `no-nas` policy in its namespace
-covers only the PO token server pod, which is not on the host network.
+One pod is to be on the host network and is then the exception to all of the
+above: Music Assistant (`clusters/lab/music-assistant/`, ADR 0013), there
+because it finds players over multicast mDNS. It starts on the pod network
+with all ingress refused, and moves to the host network in a later step
+(`activation/music-assistant/`). Then no NetworkPolicy applies to it, it
+reaches the NAS the way its node does, and it takes ports 8095, 8097 and
+8927 on its node. The `no-nas` policy in its namespace selects every other pod
+there: the PO token server and the backup's restic Job pods.
 
 ## Names instead of addresses
 

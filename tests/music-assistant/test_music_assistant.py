@@ -773,3 +773,66 @@ def test_verify_pods_cover_the_exception_and_its_limits():
         "allow-restic-root", "allow-restic-uid-1000", "allow-server-as-replicaset-controller",
         "deny-server-not-hardened", "deny-host-network-job-pod", "deny-privileged",
         "deny-host-path", "deny-added-capability"}
+
+
+# --- Docs say what the files do ------------------------------------------------------------
+
+README = MA / "README.md"
+ADR = ROOT / "docs/decisions/0013-music-assistant-on-the-host-network.md"
+NETWORK = ROOT / "docs/network.md"
+PORT_FORWARD = "kubectl -n music-assistant port-forward deploy/music-assistant 8095:8095"
+
+
+def section(text: str, heading: str) -> str:
+    start = text.index(f"\n## {heading}")
+    end = text.find("\n## ", start + 1)
+    return text[start:end if end != -1 else None]
+
+
+def test_readme_has_no_secret_recipe():
+    for path in (README, ADR, NETWORK, ACT / "README.md"):
+        text = path.read_text()
+        for needle in ("sops -d", "sops --decrypt", "sops --encrypt", "restic-repo-vaultwarden"):
+            assert needle not in text, f"{path.name}: {needle}"
+
+
+def test_readme_first_admin_is_made_through_the_port_forward():
+    text = README.read_text()
+    login = section(text, "Login")
+    assert PORT_FORWARD in login
+    assert "http://localhost:8095" in login
+    assert "127.0.0.1" in login
+    assert "first visitor" not in text.lower()
+    assert "Stages" in text and "activation/music-assistant/README.md" in text
+
+
+def test_readme_home_assistant_uses_the_url_the_browser_can_open():
+    ha = [p for p in section(README.read_text(), "Setup, in this order").split("\n\n")
+          if "Home Assistant" in p][0]
+    assert "https://music.lab.baakhoff.com" in ha
+    assert "music-assistant.music-assistant.svc.cluster.local" not in ha
+    assert "/login" in ha
+
+
+def test_docs_name_the_sendspin_port():
+    for path in (README, ADR, NETWORK):
+        text = path.read_text()
+        for port in ("8095", "8097", "8927"):
+            assert port in text, f"{path.name}: {port}"
+
+
+def test_docs_describe_admission_and_the_restic_pods():
+    adr = ADR.read_text()
+    assert "ValidatingAdmissionPolicy" in adr
+    assert "Pod Security `baseline`, not `restricted`" not in adr
+    assert "restic" in adr and "no-nas" in adr
+    assert "root" in adr and "restricted" in adr
+    net = NETWORK.read_text()
+    para = [p for p in net.split("\n\n") if "Music Assistant" in p]
+    assert para and any("restic" in p for p in para)
+
+
+def test_backup_section_says_staged():
+    backup = section(README.read_text(), "Backup")
+    assert "staged" in backup.lower()
+    assert "activation/music-assistant/README.md" in backup
