@@ -18,9 +18,9 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-body-size: "512m"
     gethomepage.dev/enabled: "true"
     gethomepage.dev/name: Forgejo
-    gethomepage.dev/group: Platform
+    gethomepage.dev/group: Development
     gethomepage.dev/icon: forgejo.png
-    gethomepage.dev/description: Git - every repository, mirrored from GitHub
+    gethomepage.dev/description: Git repositories and mirrors
     gethomepage.dev/href: https://git.lab.baakhoff.com
 spec:
   rules:

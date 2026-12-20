@@ -2,13 +2,6 @@
 # and no ingressClassName: ingress-nginx is the default class and serves the
 # lab wildcard as its default certificate.
 #
-# The same hostname is served by node01's copy of this Deployment, deliberately.
-# DNS decides which one answers: `*.lab.baakhoff.com` still points at node01, so
-# this is unreachable by name until an explicit A record for home.lab
-# points here, and deleting that record is the rollback. Nothing about this
-# dashboard is stateful, so unlike the vault both can run at once indefinitely -
-# each simply discovers the Ingresses of the cluster it is in.
-#
 # Deliberately carries NO gethomepage.dev annotations. Discovery would happily
 # pick this Ingress up and put a link to the dashboard on the dashboard.
 #

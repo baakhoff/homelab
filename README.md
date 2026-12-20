@@ -41,7 +41,7 @@ API that a browser gate would block.
 
 | Service | What it is |
 |---|---|
-| [Homepage](https://gethomepage.dev) | Dashboard linking everything below, with a health badge on each. |
+| [Homepage](https://gethomepage.dev) | Everyday and Ops dashboards with discovered service links, health dots and cluster status ([layout and maintenance](clusters/lab/homepage/README.md)). |
 | [Pocket ID](https://pocket-id.org) | Passkey-only sign-in that every other service in the lab logs in through. |
 | [oauth2-proxy](https://github.com/oauth2-proxy/oauth2-proxy) | The login gate for services that have no login of their own. |
 | [Vaultwarden](https://github.com/dani-garcia/vaultwarden) | Bitwarden-compatible password vault for the household. |

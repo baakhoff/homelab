@@ -258,7 +258,7 @@ spec:
         # block here, so it would otherwise be inferred as http:// and redirect.
         gethomepage.dev/enabled: "true"
         gethomepage.dev/name: epicurus
-        gethomepage.dev/group: Tools
+        gethomepage.dev/group: Home
         gethomepage.dev/icon: mdi-robot
         gethomepage.dev/description: The household assistant
         gethomepage.dev/href: https://epicurus.lab.baakhoff.com

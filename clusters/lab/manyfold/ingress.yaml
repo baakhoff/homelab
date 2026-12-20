@@ -28,9 +28,9 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
     gethomepage.dev/enabled: "true"
     gethomepage.dev/name: Manyfold
-    gethomepage.dev/group: Home
+    gethomepage.dev/group: Library
     gethomepage.dev/icon: manyfold.png
-    gethomepage.dev/description: 3D models, to look at and print
+    gethomepage.dev/description: 3D models for browsing and printing
     # Explicit because there is no tls block for Homepage to infer https from.
     gethomepage.dev/href: https://models.lab.baakhoff.com
 spec:

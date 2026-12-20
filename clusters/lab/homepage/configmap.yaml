@@ -19,31 +19,15 @@ data:
     mode: cluster
     ingress: true
 
-  # Two tabs, so the page you open every day is not the page you operate the
-  # lab from. Everyday is what the household uses; Ops is dashboards, data
-  # plumbing and the sign-in service. A group belongs to a tab only through
-  # this file: an Ingress names its group, and the group's entry here places
-  # it. A group missing from this list still renders, on every tab, in no
-  # fixed place - so a new group needs a line here as well as its annotation.
-  #
-  # Groups are columns side by side, each a short list, rather than one wide
-  # grid. One group of fifteen tiles in two columns is what this replaced,
-  # and it is what made the page hard to scan.
-  #
-  # Display choices, all from Homepage's own settings:
-  #   statusStyle: dot   the pod-health badge becomes a coloured dot instead
-  #                      of a word on every tile
-  #   useEqualHeights    tiles line up across columns
-  #   boxedWidgets       the cluster and search widgets sit in boxes in the
-  #                      header rather than as loose text
-  #   quicklaunch        start typing anywhere on the page to jump to a tile;
-  #                      searchDescriptions matches "pdf" to Stirling-PDF
-  #   hideVersion        no Homepage version in the footer
+  # Layout order sets tab order and then group order. Every service or
+  # bookmark group needs an explicit tab or Homepage shows it on both tabs.
+  # See README.md before adding a group or changing the mounted files.
   settings.yaml: |
     title: lab
     theme: dark
     color: slate
     headerStyle: boxedWidgets
+    cardStyle: hairline
     statusStyle: dot
     useEqualHeights: true
     hideVersion: true
@@ -54,30 +38,32 @@ data:
       Home:
         tab: Everyday
         icon: mdi-home
-      Tools:
-        tab: Everyday
-        icon: mdi-toolbox
       Play:
         tab: Everyday
         icon: mdi-gamepad-variant
+      Library:
+        tab: Everyday
+      Tools:
+        tab: Everyday
+        icon: mdi-toolbox
       Platform:
         tab: Ops
         icon: mdi-server
+      Monitoring:
+        tab: Ops
       Data:
         tab: Ops
         icon: mdi-database
+      Development:
+        tab: Ops
       Elsewhere:
         tab: Ops
         icon: mdi-link-variant
+        style: row
+        columns: 2
 
-  # Everything with an Ingress discovers itself from annotations - see the
-  # gethomepage.dev/* keys on each Ingress. What is left here is the things
-  # that have no Ingress and therefore no URL to discover.
-  #
-  # Prometheus and Alertmanager used to be listed here with port-forward
-  # instructions. They have Ingresses now, behind Pocket ID, and discover
-  # themselves like everything else - the annotations are on the chart's
-  # Ingresses in clusters/lab/monitoring/helmrelease.yaml.
+  # Annotated Ingresses are discovered. This file is only for the two tiles
+  # with no Ingress: Minecraft and TrueNAS.
   services.yaml: |
     # Minecraft has no Ingress - it is not HTTP - so nothing discovers it. No
     # href either: there is no page to open, the description is the thing you
@@ -145,9 +131,83 @@ data:
         provider: duckduckgo
         target: _blank
 
-  # Present and empty on purpose - see the subPath note at the top. docker.yaml
-  # stays empty here for a simpler reason than it did on node01: there is no
-  # Docker daemon anywhere on this cluster to point it at.
+  # The empty files are still mounted - see the subPath note at the top.
   docker.yaml: ""
-  custom.css: ""
+  custom.css: |
+    #inner_wrapper {
+      --lab-accent: #075985;
+    }
+
+    .dark #inner_wrapper {
+      --lab-accent: #7dd3fc;
+    }
+
+    #information-widgets {
+      margin-block-start: .5rem;
+    }
+
+    #tabs, #layout-groups {
+      margin-block-start: .75rem;
+    }
+
+    #myTab {
+      display: flex;
+    }
+
+    #myTab [aria-selected="true"] {
+      box-shadow: inset 0 -2px var(--lab-accent);
+      font-weight: 700;
+    }
+
+    #inner_wrapper :focus-visible {
+      outline: 2px solid var(--lab-accent);
+      outline-offset: -2px;
+    }
+
+    #layout-groups > .services-group {
+      min-inline-size: 0;
+    }
+
+    /* Homepage places three groups at lg; four short lists fit as two pairs. */
+    @media (64rem <= width < 80rem) {
+      #layout-groups > .services-group {
+        flex-basis: 50%;
+      }
+    }
+
+    #layout-groups :is(.service-group-name, .bookmark-group-name) {
+      font-size: 1.05rem;
+      font-weight: 700;
+      min-block-size: 1.75rem;
+      align-items: center;
+      display: flex;
+    }
+
+    #layout-groups .service-name {
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+
+    #layout-groups .service-description {
+      font-weight: 400;
+      line-height: 1.4;
+    }
+
+    .dark #layout-groups .service-card:is(:hover, :focus-within),
+    .dark #layout-groups .bookmark > a:is(:hover, :focus-visible) {
+      background-color: #35445b;
+      color: #f1f5f9;
+    }
+
+    #layout-groups > .bookmark-group ul {
+      max-inline-size: 36rem;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      #inner_wrapper * {
+        animation-duration: .01ms !important;
+        animation-iteration-count: 1 !important;
+        transition: none !important;
+      }
+    }
   custom.js: ""

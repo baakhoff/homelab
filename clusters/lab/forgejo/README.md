@@ -5,7 +5,7 @@ GitHub repository, kept in step by pull mirrors, and a home for
 repositories that live only here. A web view of the code, its history and
 blame, issues, pull requests and releases, much like GitHub's.
 
-At <https://git.lab.baakhoff.com>, and on Homepage under Platform.
+At <https://git.lab.baakhoff.com>, and on Homepage under Ops → Development.
 
 ## How it is put together
 

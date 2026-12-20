@@ -22,9 +22,9 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-body-size: "500m"
     gethomepage.dev/enabled: "true"
     gethomepage.dev/name: CloudBeaver
-    gethomepage.dev/group: Tools
+    gethomepage.dev/group: Data
     gethomepage.dev/icon: cloudbeaver.png
-    gethomepage.dev/description: Every database, in SQL
+    gethomepage.dev/description: SQL client for lab databases
     gethomepage.dev/href: https://db.lab.baakhoff.com
 spec:
   rules:
