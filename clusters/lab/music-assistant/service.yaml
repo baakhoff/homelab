@@ -1,0 +1,15 @@
+# The API and the web page, on 80 inside the cluster; the Ingress and Home
+# Assistant (music_assistant integration) both come through here. With the
+# pod on the host network the endpoints are the node's address:8095.
+apiVersion: v1
+kind: Service
+metadata:
+  name: music-assistant
+  namespace: music-assistant
+spec:
+  selector:
+    app.kubernetes.io/name: music-assistant
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

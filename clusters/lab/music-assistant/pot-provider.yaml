@@ -1,0 +1,78 @@
+# The proof-of-origin token server the YouTube Music source needs. Google
+# will not hand out playable streams without a token its player would have
+# produced, and this small Node service generates them for Music Assistant.
+# The source asks it at http://pot-provider.music-assistant.svc.cluster.local:4416
+# (the "PO Token server" setting); nothing else calls it, and it has no
+# Ingress. Stateless: a restart costs nothing, so there is no volume and no
+# backup entry.
+#
+# Its own pod rather than a container beside the server: the server is on the
+# host network, and this HTTP endpoint has no authentication at all - a
+# LAN-reachable one would let anyone generate tokens on the node's address.
+# In the pod network only the cluster can reach it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pot-provider
+  namespace: music-assistant
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pot-provider
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pot-provider
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # The image's `node` user.
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pot-provider
+          # Same project as the yt-dlp plugin of that name; the image's
+          # default (Node.js) flavour. The tag is the release, not :latest.
+          image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 4416
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 30
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pot-provider
+  namespace: music-assistant
+spec:
+  selector:
+    app.kubernetes.io/name: pot-provider
+  ports:
+    - name: http
+      port: 4416
+      targetPort: http

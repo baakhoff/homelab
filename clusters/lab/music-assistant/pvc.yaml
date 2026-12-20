@@ -1,0 +1,19 @@
+# Music Assistant's whole state on one volume: the SQLite database (the
+# library, provider and player settings, user accounts and tokens, play
+# history) and the caches under /data/.cache.
+#
+# 10Gi: a household library's database is a few hundred megabytes; the rest
+# is room and cache that can be fetched again. Expandable in place like every
+# other PVC here.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: music-assistant-data
+  namespace: music-assistant
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ceph-block
+  resources:
+    requests:
+      storage: 10Gi

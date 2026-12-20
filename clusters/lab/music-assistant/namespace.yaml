@@ -1,0 +1,11 @@
+# Pod Security baseline, not restricted: the Music Assistant pod is on the
+# host network (ADR 0013), which the restricted profile forbids. Baseline
+# still refuses privileged containers and added capabilities; the pod runs as
+# uid 1000, drops every capability and reads nothing but its own volume.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: music-assistant
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest

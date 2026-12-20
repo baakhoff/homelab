@@ -161,6 +161,12 @@ One namespace may reach the NAS on purpose: Termix (`clusters/lab/termix/`),
 which opens SSH sessions to every server. Its policy keeps the same cut and
 lets port 22 through to the NAS, and nothing else - not NFS, not SMB.
 
+One pod is on the host network and is the exception to all of the above:
+Music Assistant (`clusters/lab/music-assistant/`, ADR 0013), there because it
+finds players over multicast mDNS. No NetworkPolicy applies to it and it
+reaches the NAS the way its node does; the `no-nas` policy in its namespace
+covers only the PO token server pod, which is not on the host network.
+
 ## Names instead of addresses
 
 Pi-hole serves the house through the router's DHCP and the tailnet through

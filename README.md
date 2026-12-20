@@ -33,9 +33,11 @@ Hardware that has left service is in [the lab over time](docs/history.md).
 ## Services
 
 The cluster's web services sign in with a Pocket ID passkey, either through
-the app's own login or through the oauth2-proxy gate. Two exceptions:
-Vaultwarden keeps its own master password, and Plex signs in with plex.tv
-accounts, the only login its TV apps know.
+the app's own login or through the oauth2-proxy gate. Three exceptions:
+Vaultwarden keeps its own master password, Plex signs in with plex.tv accounts,
+the only login its TV apps know, and Music Assistant keeps its own username and
+password because its phone app and the Home Assistant integration use a token
+API that a browser gate would block.
 
 | Service | What it is |
 |---|---|
@@ -73,6 +75,7 @@ accounts, the only login its TV apps know.
 | Geometry worker | Mesh checks, parametric CAD with STEP out and Blender renders for the agents' tools, one job at a time in a worker with no outbound network access. |
 | Knowledge base | One search by meaning across Outline, Paperless, Karakeep and Vikunja for the agents' tools, each hit checked against its source; switched off until its runbook turns it on. |
 | [Plex](https://www.plex.tv) | Films and series from the NAS to the TVs, phones and browsers, converting on the cluster's Intel graphics what a device cannot play. |
+| [Music Assistant](https://music-assistant.io) | Music from the streaming sources added to it, YouTube Music among them, to the speakers of the house; the Pulsar station is one of its players. |
 | [Grafana](https://grafana.com/oss/grafana/) | Dashboards for the cluster's metrics and logs. |
 | [Prometheus](https://prometheus.io) | The metrics store and its alert rules. |
 | [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) | Firing alerts and silences; notifications go to Telegram. |
@@ -147,7 +150,9 @@ accounts, the only login its TV apps know.
   ([how](clusters/lab/airflow/README.md)), and CloudBeaver reading every
   database in the lab from the browser ([how](clusters/lab/cloudbeaver/README.md)), and Termix
   opening a terminal on every server ([how](clusters/lab/termix/README.md)), and Forgejo
-  keeping a copy of every git repository ([how](clusters/lab/forgejo/README.md)). Nightly restic backup of its volumes
+  keeping a copy of every git repository ([how](clusters/lab/forgejo/README.md)), and
+  Music Assistant sending music to the speakers
+  ([how](clusters/lab/music-assistant/README.md)). Nightly restic backup of its volumes
   to object storage, taken from CSI snapshots so each one is atomic rather than
   crash-consistent ([how](clusters/lab/backup/README.md)).
 - **exitnode** — Pi-hole answering DNS for the house (through the router's DHCP)
