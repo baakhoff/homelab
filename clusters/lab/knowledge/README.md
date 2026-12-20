@@ -18,10 +18,11 @@ tool reaches the API yet.
 PostgreSQL and Qdrant each request one replica. Only PostgreSQL is enrolled
 in nightly backups; a nonempty snapshot was verified on 2026-12-19 and no
 restore has been tested. The [runbook](../../../docs/runbooks/knowledge.md)
-records two one-time exceptions: provider approval (step 3) and the reader
-of the first sync (step 4). `tests/knowledge-manifests` checks that each
-checkout is compatible with the runbook; it cannot prove the order of merges
-or reconciliation.
+records two one-time exceptions: provider approval (step 3) and the first
+sync (step 4). The owner authorized indexing and starting the API with the
+step 3 exclusion probes still unverified. `tests/knowledge-manifests` checks
+that each checkout is compatible with the runbook; it cannot prove the order
+of merges or reconciliation.
 
 | File | What it is |
 |---|---|
