@@ -1,16 +1,22 @@
 # Music Assistant: the household's music server. It searches the streaming
 # sources added to it, keeps the library, and sends audio to the speakers of
 # the house - the Yandex Station running Pulsar is one of them, a Sendspin
-# player.
+# player. https://music.lab.baakhoff.com.
 #
-# This is the setup stage (STAGE; README, "Stages"): the pod is on the
-# ordinary pod network, which the namespace's Pod Security baseline admits,
-# and the web server is held to 127.0.0.1:8095 from inside its own process
-# (guard.yaml), with no Service, no Ingress and a NetworkPolicy refusing all
-# ingress to it. The owner reaches it through `kubectl port-forward` to make
-# the admin account. The host network that player discovery needs (ADR 0013)
-# comes with the activation files in activation/music-assistant/, once that
-# account exists.
+# Activation step 3 (activation/music-assistant/README.md): the host network.
+# Host network is the point of this pod (ADR 0013): Music Assistant finds
+# local players by mDNS and answers them at the address it advertised, and a
+# pod network carries neither multicast nor a LAN address. On the node's
+# interfaces the server binds 8095 (web page and API), 8097 (the stream
+# server) and 8927 (Sendspin, the provider's default). No NetworkPolicy
+# applies to a host-network pod. Admission: namespace.yaml and
+# admission-policy.yaml.
+#
+# The guard (guard.yaml, stage `open`) runs at every start of the server
+# process, not once per pod: it starts the server on every interface only if
+# an enabled admin account exists in /data/auth.db, and otherwise exits, so
+# the container restarts and never serves the setup page on the LAN - also
+# when the database was lost and the server would make a new, empty one.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,7 +24,8 @@ metadata:
   namespace: music-assistant
 spec:
   # One replica on a ReadWriteOnce volume with SQLite on it. Recreate, so the
-  # old pod has let go of the volume before the new one mounts it.
+  # old pod has let go of the volume before the new one mounts it - and the
+  # node's ports before the new one binds them.
   replicas: 1
   strategy:
     type: Recreate
@@ -32,6 +39,11 @@ spec:
     spec:
       enableServiceLinks: false
       automountServiceAccountToken: false
+      hostNetwork: true
+      # A host-network pod otherwise gets the node's resolver; this one keeps
+      # the cluster's, so pot-provider.music-assistant.svc... resolves as it
+      # does for any pod.
+      dnsPolicy: ClusterFirstWithHostNet
       securityContext:
         runAsNonRoot: true
         # Any uid will do: the image is world-writable under /app, the server
@@ -49,8 +61,7 @@ spec:
           # code (guard.yaml, VERIFIED_IMAGE).
           image: ghcr.io/music-assistant/server:2.11.1@sha256:bc5fc89e943cd4821ee8af1c810a426c95121d9021cc4d8c7fd1105463bf84cc
           # No command or args: the image's own tini and entrypoint.sh start
-          # `mass`, and the PATH below makes that the guard's wrapper, at
-          # every start of the container.
+          # `mass`, and the PATH below makes that the guard's wrapper.
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -59,9 +70,9 @@ spec:
             # The image's PATH, with the guard's wrapper first.
             - name: PATH
               value: /guard/bin:/app/venv/bin:/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-            # setup: web server on 127.0.0.1:8095 only (guard.yaml).
+            # open: every interface, only with an enabled admin (guard.yaml).
             - name: MA_GUARD_STAGE
-              value: setup
+              value: open
             - name: LOG_LEVEL
               value: info
             - name: TZ
@@ -70,35 +81,35 @@ spec:
             # /root is not theirs to write.
             - name: HOME
               value: /data
+          # On the host network each of these is also a host port of the same
+          # number; the admission policy allows exactly that for this pod.
           ports:
             - name: http
               containerPort: 8095
             - name: stream
               containerPort: 8097
-          # The kubelet's HTTP probes dial the pod IP, which a server on
-          # 127.0.0.1 never answers, so the probes run the guard inside the
-          # pod: the server runs through the guard, port 8095 listens on
-          # loopback only, and /info (the server's unauthenticated info
-          # endpoint) answers there. They watch; the guard inside the server
-          # is what stops a wider listener. The first start creates the
-          # database and runs its migrations; the startup probe gives it room.
+            - name: sendspin
+              containerPort: 8927
+          # /info is the server's own unauthenticated info endpoint, the one
+          # the page asks before login; on the host network the kubelet
+          # reaches it at the node's address.
           startupProbe:
-            exec:
-              command: ["python", "/guard/guard.py", "probe"]
+            httpGet:
+              path: /info
+              port: http
             periodSeconds: 10
-            timeoutSeconds: 10
             failureThreshold: 30
           readinessProbe:
-            exec:
-              command: ["python", "/guard/guard.py", "probe"]
+            httpGet:
+              path: /info
+              port: http
             periodSeconds: 15
-            timeoutSeconds: 10
           livenessProbe:
-            exec:
-              command: ["python", "/guard/guard.py", "probe"]
+            httpGet:
+              path: /info
+              port: http
             periodSeconds: 30
-            timeoutSeconds: 10
-            failureThreshold: 2
+            failureThreshold: 4
           resources:
             requests:
               cpu: 100m
