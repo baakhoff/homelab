@@ -1,0 +1,36 @@
+apiVersion: v1
+data:
+    AWS_ACCESS_KEY_ID: ENC[AES256_GCM,data:zlUNMTINxcJZo4yaz5zBaHPTXsmIISOWUna34g==,iv:DtNMVNVkirS1vmYXF8XXk+Oxm9khakjkY2nRVB8x6jc=,tag:86OU4zf+Cdxn1ULaFp+4mg==,type:str]
+    AWS_SECRET_ACCESS_KEY: ENC[AES256_GCM,data:up4/UJOgqBGfxUiXbcxd8mhTInepM/WxipaVzcHYVMxQTrA6wrB27KNB5IjrbgQorWL8DavjhoQ=,iv:KNu8/YiftpoNTsk9VjZxZc91KG7pCT3OXWkKdldGAMA=,tag:ZjXM0gf6alwbaDXIMrSdhw==,type:str]
+    HC_PRUNE_URL: ENC[AES256_GCM,data:q7YUP9l8MRB0rtQ8GZqgcnu37Sd0uX8LEtErlyLPx2IUbwhtM3pKvvhxWdT9Zl/o4CYRH4mZloF9WaWtg4bKN6GtOa+PC0cbamG74w==,iv:MuOM4E2jyCIFUKf164zb5TI4Yr7QX1lXcjGWWq2FLCE=,tag:d2K0zolISWL+qA0bwhm8XA==,type:str]
+    HC_URL: ENC[AES256_GCM,data:+dHUcI9bOQ8nA9CSH7VobIMXSal+cyK7xBakhcZ1fdtC1xUhqrujHUoLoe61ZYuNemhY4o6iKFwNfhATP/5UM/cO0AFRXuOI0FCAlA==,iv:HOEvmESmVJvXyokgQkqdr/gsInF7mICK4cot0zdg0n0=,tag:plrMVNXY/WQE5W5kzF21UA==,type:str]
+    RESTIC_PASSWORD: ENC[AES256_GCM,data:alHx3Yf7ju75BPRJO1BGEbOKm1KlKkiMhZMQR1upLTpeNEtylFPCjrMtVC9sIBsFu9zvWzBt6RfNV1l+,iv:zc2YVgtMS0PF03ppKlF8jxTsRTkPOPVPchI31DOPKi0=,tag:lZ9SunbrqZhw9iwaWEGxJQ==,type:str]
+    RESTIC_REPOSITORY: ENC[AES256_GCM,data:e6+zG8QX9lh0XwjbYXrTcGd1FofZErhLNfzZ5OGUM391BMxnRx2R8lUPeyb6EiJmqDKRPtHm4T/B9dGVFkNkuvHIPmHqjdmHnnanJdGHmzPLkf0Z,iv:G/iChxYatnhEPpYS+Pg7Djs97GnfXVRZMiiuQUeZsOA=,tag:yY9AQxGNQZSmUk0YqWYvFw==,type:str]
+kind: Secret
+metadata:
+    name: restic-repo
+    namespace: music-assistant
+sops:
+    age:
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSA2S0NlZS9sZkJxVG82Z3Ja
+            YXora21reGI3YWtHZ0N2TG5PODVtK0wxclZFCkF6Z250M255Tzgvanovc2dVcjdV
+            VWpmVGVKYVU5ZVJhL1RvYnA0MmhjR0EKLS0tIFB1YS9RRlpqOW9jQ051T096cU9w
+            bTJCcnMwVXhPZE1zckhhVEVVTG9Ubk0KhT8m/syn80nkp3dK6hyrzLXShlZlRdSz
+            bwqqqEnwr4yPxsRC1qF46gCR4BLguebh18ntMV49FlsaMCfKl8DSKA==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: age12mpq9jh86v2jrttmjqjmw2xfkcs98s8555cr2nz8654w4rwjs3ms8293q7
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSA0ZmVmSzVRNVVOYzZ4K3Mr
+            MVFocE9NcHg5cW80UkN1SG1VREVLaDJtZENBCklKcmJYdzMrbWV3M2F4Q3liMTBF
+            VVZDRmYwOGo0YU50NmZSeUhFWE94NzgKLS0tIHVRZWxmeFY2Z3l2alI3M1Vkc0l2
+            VytxejhoaTh4R25WVjg5SWV0ZXg0c0EKa3ykBgRqjBOXI0oBcXFYQMyhGe2iIm5f
+            Ar9RZ6uDdDbAeW7ThcAjYKExni8HjU6deJemuIpoo19GQHC3/pAnuQ==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: age1cs7j6rqdtw698l29az54ltjepnflpa5apg3zwx45ehdtwtfe89kqvj5mee
+    encrypted_regex: ^(data|stringData)$
+    lastmodified: "2026-12-20T00:19:56Z"
+    mac: ENC[AES256_GCM,data:qcXpqZjNoyAWsLjjfUBc8eq+LXovIXxZIZv1CZcxCWhfugPwjtr6drMaA156lYnM5Afwy08IKFQm5tJuKmV1wViuua/tnYH4cdOa+Nt2MP1Wp/i42cDGnmyRSZP3wzr99HAL6gTzm6VCZgVcDFWpSSwRNYq/I4TYGzIoHgXr9zY=,iv:4/zmXwiN6MmMbAD0b/AQ1WqkPw0/nIyvtaefuJ0//jM=,tag:O53fi9bG6a5tgQ8yWyc1mA==,type:str]
+    version: 3.13.3

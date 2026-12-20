@@ -1,0 +1,13 @@
+# Pod Security baseline. In the setup stage every pod here passes it: the
+# server is on the pod network, and the backup's restic Jobs run as root
+# with nothing baseline refuses. Baseline refuses hostNetwork, so the
+# activation's host-network server needs a different admission arrangement -
+# a policy scoped to this namespace, staged in activation/music-assistant/
+# (README, "Stages"; ADR 0013) - not a privileged container.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: music-assistant
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest

@@ -1,0 +1,96 @@
+# The proof-of-origin token server the YouTube Music source needs. Google
+# will not hand out playable streams without a token its player would have
+# produced, and this small Node service generates them for Music Assistant.
+# The source asks it at http://pot-provider.music-assistant.svc.cluster.local:4416
+# (the "PO token server" setting). Stateless: a restart costs nothing, so
+# there is no volume and no backup entry.
+#
+# Stopped until YouTube Music is added: `replicas: 0`, so its Service has no
+# endpoints, and `pot-provider-no-ingress` below refuses all ingress to its
+# pods. Its HTTP endpoint has no authentication at all, and nothing calls it
+# before then. Starting it is its own later step, after activation step 3,
+# with a policy that admits the server only and checks that other pods are
+# refused (activation/music-assistant/README.md, "The PO token helper").
+#
+# Its own pod rather than a container beside the server: the server moves to
+# the host network at activation step 3, where a container beside it would
+# serve this endpoint on the node's LAN address.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pot-provider
+  namespace: music-assistant
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pot-provider
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pot-provider
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # The image's `node` user.
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pot-provider
+          # Same project as the yt-dlp plugin of that name; the image's
+          # default (Node.js) flavour. The tag is the release, not :latest.
+          image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 4416
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 30
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pot-provider
+  namespace: music-assistant
+spec:
+  selector:
+    app.kubernetes.io/name: pot-provider
+  ports:
+    - name: http
+      port: 4416
+      targetPort: http
+---
+# No ingress to the helper's pods from anywhere: the default for every stage
+# until its own step replaces this with an allow for the server alone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pot-provider-no-ingress
+  namespace: music-assistant
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pot-provider
+  policyTypes: [Ingress]

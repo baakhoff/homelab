@@ -1,0 +1,30 @@
+# A Job's pod (what the backup driver can have made) asking for the host
+# network under the server's label. Must be refused, with or without
+#   --as=system:serviceaccount:kube-system:job-controller
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deny-host-network-job-pod
+  labels:
+    app.kubernetes.io/name: music-assistant
+  ownerReferences:
+    - apiVersion: batch/v1
+      kind: Job
+      name: music-assistant-0000000000
+      uid: 00000000-0000-0000-0000-000000000000
+      controller: true
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  hostNetwork: true
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+  containers:
+    - name: restic
+      image: restic/restic:0.19.1
+      command: ["true"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]

@@ -1,0 +1,25 @@
+# The restic Job pod in the driver's non-root form (RESTIC_NONROOT_UID 1000).
+# Must be admitted.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: allow-restic-uid-1000
+  labels:
+    app.kubernetes.io/name: restic-backup
+    app.kubernetes.io/part-of: backup
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: restic
+      image: restic/restic:0.19.1
+      command: ["true"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]

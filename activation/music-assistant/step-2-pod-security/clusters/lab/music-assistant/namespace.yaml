@@ -1,0 +1,24 @@
+# Activation step 2 of 3 (activation/music-assistant/README.md): the label
+# that lets the server onto the host network at step 3. Pod Security baseline
+# refuses hostNetwork and has no per-pod exception, so enforcement here moves
+# to the ValidatingAdmissionPolicy music-assistant-pod-security
+# (admission-policy.yaml, step 1): baseline for every pod in this namespace,
+# plus the host network for the server's own pod only. Pod Security itself
+# enforces nothing extra (`privileged`) but still warns and audits at
+# baseline, so the server pod's exception shows as a warning rather than
+# passing silently.
+#
+# Only this namespace changes, and only once the policy is live and has
+# passed step 1's checks. The backup's restic Jobs run here as root, which
+# both baseline and the policy admit.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: music-assistant
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: baseline
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: baseline
+    pod-security.kubernetes.io/audit-version: latest
