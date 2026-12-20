@@ -1,0 +1,18 @@
+# A restic-like pod whose probe names another host, which would make the
+# kubelet call it. Must be refused.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deny-host-probe
+  labels:
+    app.kubernetes.io/name: restic-backup
+spec:
+  restartPolicy: Never
+  containers:
+    - name: restic
+      image: restic/restic:0.19.1
+      command: ["true"]
+      readinessProbe:
+        tcpSocket:
+          host: example.invalid
+          port: 22

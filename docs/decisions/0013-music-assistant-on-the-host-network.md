@@ -39,27 +39,37 @@ the cluster. It ends up with `hostNetwork: true` and
 network, in stages (the service README, "Stages"):
 
 - **Setup stage, on the pod network.** The namespace enforces baseline and
-  every pod passes it. The server's web server listens on 127.0.0.1 only: an
-  init container pins the server's own `bind_ip` setting before every start
-  and fails closed, and the probes fail on a listener beyond loopback. No
-  Service, no Ingress, and a NetworkPolicy refusing all ingress to the pod.
-  The owner makes the admin account through `kubectl port-forward`.
+  every pod passes it. The server's web server listens on 127.0.0.1:8095
+  only, held from inside the server's own process at every start (the guard,
+  `guard.yaml`): the image's entrypoint starts the guard's `mass`, which pins
+  the server's `bind_ip` and `bind_port` settings and then refuses, before
+  anything listens, any web listener other than 127.0.0.1:8095 - the
+  server's own fallback to all interfaces when that bind fails
+  (`helpers/webserver.py:136-155` in 2.11.1) included - by ending the process.
+  The probes also fail on a listener beyond loopback. No Service, no
+  Ingress, and a NetworkPolicy refusing all ingress to the pod. The owner
+  makes the admin account through `kubectl port-forward`.
 - **Admission by a namespace-scoped ValidatingAdmissionPolicy, not a
   privileged container or a cluster-wide change.** At activation the
   namespace's Pod Security enforce label becomes `privileged` (baseline stays
   as warn and audit), and the policy `music-assistant-pod-security`, matching
-  this namespace only and failing closed, enforces every baseline control on
-  every pod. Its one exception is the host network, with the host ports equal
-  to the container ports that it implies, for the server's pod as the
-  ReplicaSet controller creates it from the `music-assistant` Deployment - and
-  only while that pod runs non-root, with every capability dropped, no
-  privilege escalation, no service-account token and only its own kinds of
-  volume. The backup driver's RoleBinding lets it create Jobs here; the Job
-  controller's pods never match the exception.
-- **The host network only after the admin exists.** The activation's init
-  container sets `bind_ip` to all interfaces only when an enabled admin
-  account exists in the server's database, so the setup page never answers
-  on the LAN.
+  this namespace only and failing closed, restates baseline's checks as
+  pod-security-admission v0.36.4 has them, for every pod. Its one exception
+  is the host network, with the host ports equal to the container ports that
+  it implies, for a pod labelled as the server and created by the ReplicaSet
+  controller's own identity - and only while that pod runs non-root at pod
+  and container level, with every capability dropped, no privilege
+  escalation, no service-account token, no ephemeral containers and only its
+  own kinds of volume. The backup driver's RoleBinding lets it create Jobs
+  here; the Job controller's pods never match the exception. The policy was
+  written from the Pod Security sources, not run against them; its own
+  refusals of test pods that baseline admits are the owner's evidence that it
+  is live before the label moves.
+- **The host network only while an admin exists.** At every start of the
+  server process the guard opens the web server to all interfaces only when
+  an enabled admin account exists in the server's database, and otherwise
+  exits, so the setup page never answers on the LAN - also after the
+  database is lost and the server would make a new one.
 - **No NetworkPolicy applies to the server once on the host network.** A
   host-network pod is the node's network namespace, where Kubernetes network
   rules do not reach; it can reach the LAN (the NAS included) the way the
@@ -89,8 +99,9 @@ network, in stages (the service README, "Stages"):
   network, like the node itself. It is bought back as far as the container
   runtime allows (non-root, no capabilities, no token, one volume), and the
   admission policy keeps the exception to that one pod.
-- The guard writes the server's settings file by paths and keys read from
-  the pinned release; each upgrade re-reads them. `kubectl debug` is refused
-  on the host-network server pod.
+- The guard holds the server's web listener and writes its settings file by
+  names read from the pinned image (by digest); each upgrade re-reads them,
+  and the guard refuses to start a server it was not read against.
+  `kubectl debug` is refused on the host-network server pod.
 - If upstream ever adds a beacon-multicast or explicit-player path that works
   from the pod network, this ADR can be superseded and the pod moved back.

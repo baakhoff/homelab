@@ -10,9 +10,9 @@
 # Immich and Paperless, the host is reachable and the app's own login is the
 # lock.
 #
-# Added at activation step 2, after the owner made the admin account through
+# Added at activation step 3, after the owner made the admin account through
 # a port-forward: by then the server's setup page refuses (an account
-# exists), and the init container will not open the server without one.
+# exists), and the guard starts the server on the LAN only while one does.
 # This is also the URL Home Assistant pairs with: its integration opens
 # <url>/login in the browser, so the URL must work from the browser too.
 apiVersion: networking.k8s.io/v1

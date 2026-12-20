@@ -75,7 +75,7 @@ API that a browser gate would block.
 | Geometry worker | Mesh checks, parametric CAD with STEP out and Blender renders for the agents' tools, one job at a time in a worker with no outbound network access. |
 | Knowledge base | One search by meaning across Outline, Paperless, Karakeep and Vikunja for the agents' tools, each hit checked against its source; switched off until its runbook turns it on. |
 | [Plex](https://www.plex.tv) | Films and series from the NAS to the TVs, phones and browsers, converting on the cluster's Intel graphics what a device cannot play. |
-| [Music Assistant](https://music-assistant.io) | Music from the streaming sources added to it, YouTube Music among them, to the speakers of the house; the Pulsar station is one of its players. |
+| [Music Assistant](https://music-assistant.io) | Music from the streaming sources added to it, YouTube Music among them, to the speakers of the house; the Pulsar station is one of its players. Being set up in stages ([how](clusters/lab/music-assistant/README.md)). |
 | [Grafana](https://grafana.com/oss/grafana/) | Dashboards for the cluster's metrics and logs. |
 | [Prometheus](https://prometheus.io) | The metrics store and its alert rules. |
 | [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) | Firing alerts and silences; notifications go to Telegram. |
@@ -151,7 +151,7 @@ API that a browser gate would block.
   database in the lab from the browser ([how](clusters/lab/cloudbeaver/README.md)), and Termix
   opening a terminal on every server ([how](clusters/lab/termix/README.md)), and Forgejo
   keeping a copy of every git repository ([how](clusters/lab/forgejo/README.md)), and
-  Music Assistant sending music to the speakers
+  Music Assistant, set up in stages before it sends music to the speakers
   ([how](clusters/lab/music-assistant/README.md)). Nightly restic backup of its volumes
   to object storage, taken from CSI snapshots so each one is atomic rather than
   crash-consistent ([how](clusters/lab/backup/README.md)).

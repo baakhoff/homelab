@@ -15,14 +15,17 @@ Music Assistant arrives in stages, because its first admin account belongs to
 whoever finishes its setup page first, and because the host network it needs
 is refused by the namespace's Pod Security baseline.
 
-1. **Setup** - this folder as it is. The server runs on the ordinary pod
-   network, its web server listens on 127.0.0.1 only, nothing routes to it,
-   and the owner makes the admin account through a port-forward ("Login").
-   The backup's RoleBinding and `restic-repo` Secret are in place; the volume
-   is not yet on the nightly list.
+1. **Setup** - this folder as it is (`STAGE` says `setup`). The server runs
+   on the ordinary pod network, its web server is held to 127.0.0.1:8095 from
+   inside its own process, nothing routes to it, and the owner makes the
+   admin account through a port-forward ("Login"). The backup's RoleBinding
+   and `restic-repo` Secret are in place; the volume is not yet on the
+   nightly list.
 2. **Activation** - three later changes, each after the checks of the one
    before: an admission policy for this namespace, the namespace's Pod
-   Security label, then the host network with the Service and Ingress. Their
+   Security label, then the host network with the Service and Ingress. Each
+   copies its files here and moves `STAGE` (`admission`, `pod-security`,
+   `host-network`); the tests refuse a step applied in part or mixed. Their
    files and the owner's checks: `activation/music-assistant/README.md`.
 3. **Backup enrolment** - a patch in the same folder, once its prerequisites
    are live; independent of the activation.
@@ -30,16 +33,23 @@ is refused by the namespace's Pod Security baseline.
 ## How it is put together
 
 - **The server** (`deployment.yaml`), upstream's image `ghcr.io/music-assistant/server`,
-  pinned to a release tag. One replica, `Recreate`, SQLite on the volume.
-- **The guard** (`guard.yaml`), a script the server's pod runs from a
-  ConfigMap with the server's own image. Music Assistant has no flag or
-  variable for its listen address; it is the `bind_ip` setting of its web
-  server in `/data/settings.json`. In the setup stage an init container pins
-  it to 127.0.0.1 before every start, and refuses to start the pod on a
-  settings file it cannot read. The probes run the guard inside the pod too:
-  port 8095 must listen on loopback only and `/info` must answer there. At
-  activation step 3 the init container instead opens the server to every
-  interface, and only when an enabled admin account exists.
+  pinned to a release by digest. One replica, `Recreate`, SQLite on the
+  volume.
+- **The guard** (`guard.yaml`), a script from a ConfigMap that runs inside
+  the server's own process. Music Assistant has no flag or variable for its
+  listen address; it is the `bind_ip` setting of its web server in
+  `/data/settings.json`, and when a bind there fails the server binds every
+  interface instead. The pod puts the guard's `mass` first on `PATH`, so the
+  image's own entrypoint starts the server through it at every start of the
+  container. In the setup stage it pins `bind_ip` 127.0.0.1 and `bind_port`
+  8095, then holds the web server's listener: any other address or port, IPv6
+  or the fallback to all interfaces included, ends the process before it
+  listens. It refuses to start at all on a settings file it cannot read, or
+  on an image other than the one it was read against. The probes run the
+  guard inside the pod too: port 8095 must listen on loopback only and
+  `/info` must answer there. At activation step 3 the guard instead opens the
+  server to every interface, at every start, and only while an enabled admin
+  account exists.
 - **Locked in the setup stage**: no Service and no Ingress for the server,
   and `networkpolicy-setup-no-ingress.yaml` refuses all ingress to its pod.
 - **On the host network once activated** (ADR 0013). Music Assistant finds
@@ -102,10 +112,13 @@ kubectl -n music-assistant get pods
 Expect `music-assistant-...` `1/1 Running` and `pot-provider-...` `1/1 Running`.
 
 ```bash
-kubectl -n music-assistant logs deploy/music-assistant -c bind-loopback
+kubectl -n music-assistant logs deploy/music-assistant -c music-assistant | grep 'guard:'
 ```
 
-Expect `guard: web server pinned to 127.0.0.1`.
+Expect `guard: web server pinned to 127.0.0.1:8095`, then
+`guard: armed: web server held to 127.0.0.1:8095`. A `guard: refused` line
+and the container restarting means the server tried to listen elsewhere:
+send the log back.
 
 ```bash
 kubectl -n music-assistant get svc,ingress
@@ -170,11 +183,14 @@ in it.
 - **The phone app and a browser outside the lab** reach the server at
   <https://music.lab.baakhoff.com>; there is no gate, so the MA account's
   password is what protects it.
-- **Upgrades**: bump the image tag in `deployment.yaml` (Renovate opens them).
-  The guard writes the server's settings file by paths and keys read from
-  2.11.1, so a new tag means reading them again in the new release, then
-  moving `VERIFIED_IMAGE` in `guard.yaml`, the activation's Deployment and the
-  tests' `IMAGE` along; `tests/music-assistant` fails until they agree. The
+- **Upgrades**: Renovate cannot move this alone. The image is pinned by
+  digest in `deployment.yaml` and the activation's Deployment, and the guard
+  holds the server's listener and writes its settings by names read from
+  2.11.1, and refuses to start any other build. A new release means reading
+  those names again (`contract()` in `guard.yaml` names them), then moving
+  `VERIFIED_IMAGE`, `VERIFIED_VERSION` and `VERIFIED_REVISION` in
+  `guard.yaml`, both Deployments and the tests' `IMAGE` together;
+  `tests/music-assistant` and its image check fail until they agree. The
   database migrates on first start. Do not switch between stable and beta by
   changing the tag.
 - **Settings apply at once**: source and account settings live in the

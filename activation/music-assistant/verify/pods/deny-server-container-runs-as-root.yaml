@@ -1,0 +1,28 @@
+# The server's pod on the host network, with its container overriding the
+# pod's non-root setting. Must be refused even with
+#   --as=system:serviceaccount:kube-system:replicaset-controller
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deny-server-container-runs-as-root
+  labels:
+    app.kubernetes.io/name: music-assistant
+spec:
+  automountServiceAccountToken: false
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: music-assistant
+      image: ghcr.io/music-assistant/server:2.11.1
+      securityContext:
+        runAsNonRoot: false
+        runAsUser: 0
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]

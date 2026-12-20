@@ -6,9 +6,10 @@
 # Ingress. Stateless: a restart costs nothing, so there is no volume and no
 # backup entry.
 #
-# Its own pod rather than a container beside the server: the server is on the
-# host network, and this HTTP endpoint has no authentication at all - a
-# LAN-reachable one would let anyone generate tokens on the node's address.
+# Its own pod rather than a container beside the server: the server moves to
+# the host network at activation step 3, and this HTTP endpoint has no
+# authentication at all - a LAN-reachable one would let anyone generate tokens
+# on the node's address.
 # In the pod network only the cluster can reach it.
 apiVersion: apps/v1
 kind: Deployment

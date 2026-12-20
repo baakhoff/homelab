@@ -3,6 +3,7 @@
 # the house - the Yandex Station running Pulsar is one of them, a Sendspin
 # player. https://music.lab.baakhoff.com.
 #
+# Activation step 3 (activation/music-assistant/README.md): the host network.
 # Host network is the point of this pod (ADR 0013): Music Assistant finds
 # local players by mDNS and answers them at the address it advertised, and a
 # pod network carries neither multicast nor a LAN address. On the node's
@@ -11,11 +12,11 @@
 # applies to a host-network pod. Admission: namespace.yaml and
 # admission-policy.yaml.
 #
-# The init container opens the web server to every interface only once an
-# enabled admin account exists in the server's database; without one it
-# fails and the pod does not start (guard.yaml, `release`). The setup stage
-# before this one pinned the server to loopback so the owner could make
-# that account through a port-forward.
+# The guard (guard.yaml, stage `open`) runs at every start of the server
+# process, not once per pod: it starts the server on every interface only if
+# an enabled admin account exists in /data/auth.db, and otherwise exits, so
+# the container restarts and never serves the setup page on the LAN - also
+# when the database was lost and the server would make a new, empty one.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -54,37 +55,24 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        # Sets the web server's bind_ip to 0.0.0.0 in /data/settings.json,
-        # and refuses - holding the pod back - unless an enabled admin
-        # account already exists, so the setup page is never open on the LAN.
-        - name: bind-all
-          image: ghcr.io/music-assistant/server:2.11.1
-          command: ["python", "/guard/guard.py", "release"]
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 10m
-              memory: 64Mi
-            limits:
-              memory: 256Mi
-          volumeMounts:
-            - name: data
-              mountPath: /data
-            - name: guard
-              mountPath: /guard
-              readOnly: true
       containers:
         - name: music-assistant
-          image: ghcr.io/music-assistant/server:2.11.1
+          # By digest: the guard was read against this image's entrypoint and
+          # code (guard.yaml, VERIFIED_IMAGE).
+          image: ghcr.io/music-assistant/server:2.11.1@sha256:bc5fc89e943cd4821ee8af1c810a426c95121d9021cc4d8c7fd1105463bf84cc
+          # No command or args: the image's own tini and entrypoint.sh start
+          # `mass`, and the PATH below makes that the guard's wrapper.
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
           env:
+            # The image's PATH, with the guard's wrapper first.
+            - name: PATH
+              value: /guard/bin:/app/venv/bin:/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            # open: every interface, only with an enabled admin (guard.yaml).
+            - name: MA_GUARD_STAGE
+              value: open
             - name: LOG_LEVEL
               value: info
             - name: TZ
@@ -135,6 +123,9 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: guard
+              mountPath: /guard
+              readOnly: true
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -145,3 +136,10 @@ spec:
         - name: guard
           configMap:
             name: music-assistant-guard
+            defaultMode: 292 # 0444
+            items:
+              - key: guard.py
+                path: guard.py
+              - key: mass
+                path: bin/mass
+                mode: 365 # 0555

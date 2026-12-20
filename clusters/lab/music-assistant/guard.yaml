@@ -6,52 +6,88 @@
 # The 15 minutes are a deadline, not access control. So in the setup stage
 # the web server listens on 127.0.0.1 only, and the owner reaches it through
 # `kubectl port-forward`, which connects to localhost inside the pod's network
-# namespace. No other client can reach a loopback listener.
+# namespace.
 #
-# The server has no flag or variable for its listen address: it is the
-# `bind_ip` setting of its web server, stored in /data/settings.json
-# (core/webserver/values/bind_ip; controllers/config/core.py:240-263) and read
-# at start (controllers/webserver/controller.py:514-535). Nothing in the
-# setting's parsing limits it to listed options (music-assistant/models 1.1.264
-# config_entries.py:314-400). The guard writes that setting before the
-# server starts, as the init container, and checks the result as the probes:
+# Writing 127.0.0.1 into the settings is not enough on its own: the server
+# reads its address from /data/settings.json, or from settings.json.backup
+# or its defaults when that file does not load (controllers/config/
+# controller.py:325-358), and when a bind on the configured address fails
+# it binds every interface instead (helpers/webserver.py:136-155). So the
+# guard runs inside the server's own process, at every start of it:
 #
-#   seed     before the server starts: pin bind_ip to 127.0.0.1. A new install
-#            gets the same keys the server writes for one
-#            (controllers/config/controller.py:343-358), plus the pin.
-#   probe    the startup, readiness and liveness probe: port 8095 listens on
-#            loopback only, and /info answers there.
-#   release  the activation's init container (activation/music-assistant/):
-#            set bind_ip to 0.0.0.0, but only if an enabled admin account
-#            exists in /data/auth.db.
+#   The image starts `tini -s -- entrypoint.sh --data-dir /data --cache-dir
+#   /data/.cache`, and entrypoint.sh ends in `exec mass "$@"`. The pod puts
+#   /guard/bin first on PATH, so `mass` is the wrapper below, which runs
+#   `guard.py serve` with the same arguments in the image's Python. serve:
+#     1. checks the image is the one this was read against (`contract`):
+#        build_info.json, the installed version, entrypoint.sh, and the
+#        names it relies on (constants.py:191-194, helpers/webserver.py:71-155,
+#        controllers/webserver/controller.py:227,514-535);
+#     2. setup stage: pins bind_ip 127.0.0.1 and bind_port 8095 in
+#        settings.json (`seed`), then holds the web server's listener: its
+#        Webserver refuses any other address, port or the Home Assistant
+#        ingress listener, and every listener the event loop opens on 8095,
+#        or for that web server - the fallback to all interfaces included -
+#        must be 127.0.0.1:8095 before it is bound, and is checked again
+#        before it listens. Anything else ends the process (exit 70) before
+#        a connection can be accepted;
+#        open stage (activation step 3): starts only if /data/auth.db holds
+#        an enabled admin account, then sets bind_ip 0.0.0.0;
+#     3. runs the server's own main() as `mass` would.
+#   probe  the setup stage's startup, readiness and liveness probe: the server
+#          runs through the guard, port 8095 listens on loopback only, and
+#          /info answers there.
+#   seed, contract  steps 2 and 1 on their own, for checks by hand and CI.
 #
-# Every doubt is a non-zero exit: the pod does not start, or is restarted,
-# instead of starting open. VERIFIED_IMAGE is the image these paths and keys
-# were read from; a new tag means reading them again (the test checks they
-# match).
+# Every doubt is a non-zero exit: the container does not start, or is
+# restarted, instead of starting open. VERIFIED_IMAGE is the image these paths
+# and names were read from (by digest, so the entrypoint cannot change under
+# the tag); a new image means reading them again - the tests and the CI image
+# check (tests/music-assistant/) fail until then.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: music-assistant-guard
   namespace: music-assistant
 data:
+  mass: |
+    #!/bin/sh
+    # Started by the image's entrypoint.sh as `mass` (the pod puts /guard/bin
+    # first on PATH): the server, through the guard, with the same arguments.
+    exec /app/venv/bin/python /guard/guard.py serve "$@"
   guard.py: |
-    """Pin Music Assistant's web server to loopback until an admin exists."""
+    """Hold Music Assistant's web server to loopback until an admin exists."""
     from __future__ import annotations
 
+    import asyncio
+    import asyncio.base_events
+    import contextvars
+    import importlib.metadata
+    import inspect
     import ipaddress
     import json
+    import logging
     import os
     import sqlite3
     import sys
+    import threading
     import urllib.request
 
-    VERIFIED_IMAGE = "ghcr.io/music-assistant/server:2.11.1"
+    VERIFIED_IMAGE = "ghcr.io/music-assistant/server:2.11.1@sha256:bc5fc89e943cd4821ee8af1c810a426c95121d9021cc4d8c7fd1105463bf84cc"
+    VERIFIED_VERSION = "2.11.1"
+    VERIFIED_REVISION = "a94178f4a6bf5df58244fea618fc6e459e044150"
+    # Overridable for the tests only; the pods set none of these.
     DATA = os.environ.get("MA_GUARD_DATA_DIR", "/data")
-    PROC_NET = os.environ.get("MA_GUARD_PROC_NET", "/proc/net")
+    IMAGE_ROOT = os.environ.get("MA_GUARD_IMAGE_ROOT", "/")
+    PROC = os.environ.get("MA_GUARD_PROC", "/proc")
     PORT = int(os.environ.get("MA_GUARD_PORT", "8095"))
     LOOPBACK = "127.0.0.1"
+    ALL_INTERFACES = "0.0.0.0"
     SETTINGS = os.path.join(DATA, "settings.json")
+    # The arguments the image's entrypoint passes (its ENTRYPOINT).
+    IMAGE_ARGS = ["--data-dir", DATA, "--cache-dir", os.path.join(DATA, ".cache")]
+    STAGES = ("setup", "open")
+    REFUSED = 70
     # What a new install marks done besides the player split
     # (controllers/config/controller.py:346-358), by constant name.
     NEW_INSTALL_MARKERS = (
@@ -63,12 +99,32 @@ data:
         "CONF_LOCAL_FILES_FILE_NAMES_MIGRATED",
         "CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED",
     )
+    IN_WEB_SETUP = contextvars.ContextVar("ma_guard_in_web_setup", default=False)
 
 
     def fail(message: str) -> None:
-        print(f"guard: {message}", file=sys.stderr)
+        sys.stderr.write(f"guard: {message}\n")
+        sys.stderr.flush()
         raise SystemExit(1)
 
+
+    def refuse(message: str) -> None:
+        # Inside the running server: no exception the server could catch and
+        # carry on from. The whole process ends, and the container with it.
+        os.write(2, f"guard: refused: {message}\n".encode())
+        # The server logs through a queue and a thread (helpers/logging.py:
+        # 70-93): let it write what is queued - its own account of the bind -
+        # but end the process within 5 seconds whatever happens.
+        timer = threading.Timer(5, os._exit, (REFUSED,))
+        timer.daemon = True
+        timer.start()
+        try:
+            logging.shutdown()
+        finally:
+            os._exit(REFUSED)
+
+
+    # settings.json
 
     def read_settings() -> dict | None:
         if not os.path.exists(SETTINGS):
@@ -122,12 +178,15 @@ data:
         os.replace(tmp, SETTINGS)
 
 
-    def set_bind_ip(data: dict, address: str) -> None:
-        webserver_values(data)["bind_ip"] = address
+    def pin(data: dict, address: str) -> None:
+        values = webserver_values(data)
+        values["bind_ip"] = address
+        values["bind_port"] = PORT
         write_settings(data)
         written = read_settings()
-        if written is None or webserver_values(written).get("bind_ip") != address:
-            fail(f"bind_ip did not read back as {address}")
+        if written is None or (webserver_values(written).get("bind_ip"),
+                               webserver_values(written).get("bind_port")) != (address, PORT):
+            fail(f"the web server's address did not read back as {address}:{PORT}")
 
 
     def seed() -> None:
@@ -137,9 +196,172 @@ data:
                 # The server would start from the backup, whatever it binds.
                 fail("settings.json is missing but settings.json.backup exists; see the README")
             data = new_install()
-        set_bind_ip(data, LOOPBACK)
-        print(f"guard: web server pinned to {LOOPBACK}")
+        pin(data, LOOPBACK)
+        print(f"guard: web server pinned to {LOOPBACK}:{PORT}", flush=True)
 
+
+    # The image
+
+    def contract():
+        """The server's modules, if they are the ones the guard was read against."""
+        try:
+            with open(os.path.join(IMAGE_ROOT, "app/build_info.json"), encoding="utf-8") as f:
+                build = json.load(f)
+        except (OSError, ValueError) as err:
+            fail(f"cannot read the image's build_info.json: {err}")
+        if not isinstance(build, dict) or (build.get("version"), build.get("revision")) != (
+                VERIFIED_VERSION, VERIFIED_REVISION):
+            fail("the image is not the verified Music Assistant build; read the guard again")
+        try:
+            installed = importlib.metadata.version("music_assistant")
+        except importlib.metadata.PackageNotFoundError:
+            installed = None
+        if installed != VERIFIED_VERSION:
+            fail(f"music_assistant {installed} is installed, the guard was read against "
+                 f"{VERIFIED_VERSION}")
+        try:
+            with open(os.path.join(IMAGE_ROOT, "usr/local/bin/entrypoint.sh"),
+                      encoding="utf-8") as f:
+                entrypoint = [line.strip() for line in f]
+        except OSError as err:
+            fail(f"cannot read the image's entrypoint.sh: {err}")
+        if 'exec mass "$@"' not in entrypoint:
+            fail("entrypoint.sh no longer starts `mass` from PATH, so not through the guard")
+        try:
+            from music_assistant import constants
+            from music_assistant.controllers.webserver import controller
+            from music_assistant.helpers import webserver
+        except ImportError as err:
+            fail(f"cannot import the server's modules: {err}")
+        names = (getattr(constants, "CONF_BIND_IP", None), getattr(constants, "CONF_BIND_PORT", None),
+                 tuple(getattr(constants, "WILDCARD_BIND_IPS", ())))
+        if names != ("bind_ip", "bind_port", ("0.0.0.0", "::")):
+            fail(f"the server's bind settings moved: {names}")
+        upstream = getattr(webserver, "Webserver", None)
+        if upstream is None or getattr(controller, "Webserver", None) is not upstream:
+            fail("the web server controller no longer uses helpers.webserver.Webserver")
+        params = list(inspect.signature(upstream.setup).parameters)
+        if params[:3] != ["self", "bind_ip", "bind_port"] or "ingress_tcp_site_params" not in params:
+            fail(f"Webserver.setup takes {params}, not the verified arguments")
+        return controller, upstream
+
+
+    # Setup stage: the web server's listener, held
+
+    def describe(host, port) -> str:
+        return f"{'all interfaces' if host in (None, '') else host}:{port}"
+
+
+    def arm(controller, upstream) -> None:
+        signature = inspect.signature(upstream.setup)
+        upstream_setup = upstream.setup
+
+        class HeldWebserver(upstream):
+            """The web server controller's Webserver: loopback and PORT only."""
+
+            async def setup(self, *args, **kwargs):
+                call = signature.bind(self, *args, **kwargs)
+                bind_ip, bind_port = call.arguments["bind_ip"], call.arguments["bind_port"]
+                if (bind_ip, bind_port) != (LOOPBACK, PORT):
+                    refuse(f"the web server asked for {describe(bind_ip, bind_port)}; "
+                           f"the setup stage allows {LOOPBACK}:{PORT} only")
+                if call.arguments.get("ingress_tcp_site_params"):
+                    refuse("the web server asked for a Home Assistant ingress listener")
+                if not isinstance(asyncio.get_running_loop(), asyncio.base_events.BaseEventLoop):
+                    refuse("an event loop the guard does not know; it cannot hold its listeners")
+                token = IN_WEB_SETUP.set(True)
+                try:
+                    return await upstream_setup(self, *args, **kwargs)
+                finally:
+                    IN_WEB_SETUP.reset(token)
+
+        original = asyncio.base_events.BaseEventLoop.create_server
+
+        async def create_server(self, protocol_factory, host=None, port=None, **kwargs):
+            sock = kwargs.get("sock")
+            sock_port = sock.getsockname()[1] if sock is not None else None
+            if not (IN_WEB_SETUP.get() or port == PORT or sock_port == PORT):
+                return await original(self, protocol_factory, host, port, **kwargs)
+            # Before the bind: only the literal loopback address and port.
+            if sock is not None or host != LOOPBACK or port != PORT:
+                where = describe(host, port) if sock is None else f"a ready socket on port {sock_port}"
+                refuse(f"listener on {where}; the setup stage allows {LOOPBACK}:{PORT} only")
+            serving = kwargs.pop("start_serving", True)
+            server = await original(self, protocol_factory, host, port, start_serving=False, **kwargs)
+            # Bound, not yet listening: check what was bound.
+            bound = [s.getsockname()[:2] for s in server.sockets]
+            if not bound or any(tuple(b) != (LOOPBACK, PORT) for b in bound):
+                server.close()
+                refuse(f"listener on {bound}; the setup stage allows {LOOPBACK}:{PORT} only")
+            if serving:
+                await server.start_serving()
+            return server
+
+        controller.Webserver = HeldWebserver
+        asyncio.base_events.BaseEventLoop.create_server = create_server
+        print(f"guard: armed: web server held to {LOOPBACK}:{PORT}", flush=True)
+
+
+    # Open stage: only with an admin
+
+    def count_admins() -> int:
+        # The setup page answers only while no account exists
+        # (controllers/webserver/controller.py:1546-1558), and a lost database is
+        # made again, empty (controllers/webserver/auth.py:171-189). Users
+        # table: auth.py:2124-2136; the Home Assistant system user does not
+        # count (auth.py:2381-2384). Read-only: never creates the file.
+        db = os.path.join(DATA, "auth.db")
+        if not os.path.exists(db):
+            fail(f"{db} is missing: no admin account, so the server stays closed")
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+            try:
+                (admins,) = con.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1"
+                    " AND username != 'homeassistant_system'").fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error as err:
+            fail(f"cannot read the accounts in {db}: {err}")
+        return admins
+
+
+    def open_up() -> None:
+        data = read_settings()
+        if data is None:
+            fail(f"{SETTINGS} is missing: restore it, or go back to the setup stage")
+        if count_admins() < 1:
+            fail("no enabled admin account: the server stays closed; see the README")
+        pin(data, ALL_INTERFACES)
+        print(f"guard: open: an enabled admin exists; web server on {ALL_INTERFACES}:{PORT}",
+              flush=True)
+
+
+    def serve(args: list[str]) -> None:
+        stage = os.environ.get("MA_GUARD_STAGE")
+        if stage not in STAGES:
+            fail(f"MA_GUARD_STAGE is {stage!r}, not one of {', '.join(STAGES)}")
+        if args != IMAGE_ARGS:
+            fail(f"arguments {args} are not the image's {IMAGE_ARGS}")
+        if "SUPERVISOR_TOKEN" in os.environ:
+            fail("SUPERVISOR_TOKEN is set: the server would run as a Home Assistant add-on")
+        controller, upstream = contract()
+        if stage == "setup":
+            seed()
+            arm(controller, upstream)
+        else:
+            open_up()
+        # As the `mass` console script would: the server's main(), its arguments.
+        here = os.path.dirname(os.path.abspath(__file__))
+        if sys.path and os.path.abspath(sys.path[0] or ".") == here:
+            del sys.path[0]
+        from music_assistant.__main__ import main
+
+        sys.argv = ["mass", *args]
+        sys.exit(main())
+
+
+    # Probe
 
     def decode(addr_hex: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
         raw = bytes.fromhex(addr_hex)
@@ -158,7 +380,7 @@ data:
     def listeners(port: int) -> list:
         found = []
         for name, required in (("tcp", True), ("tcp6", False)):
-            path = os.path.join(PROC_NET, name)
+            path = os.path.join(PROC, "net", name)
             try:
                 with open(path, encoding="ascii") as f:
                     lines = f.read().splitlines()[1:]
@@ -176,7 +398,24 @@ data:
         return found
 
 
+    def served_through_guard() -> bool:
+        me = os.path.abspath(__file__)
+        for pid in os.listdir(PROC):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(os.path.join(PROC, pid, "cmdline"), "rb") as f:
+                    argv = [a.decode(errors="replace") for a in f.read().split(b"\0")]
+            except OSError:
+                continue
+            if any(a == me and b == "serve" for a, b in zip(argv, argv[1:])):
+                return True
+        return False
+
+
     def probe() -> None:
+        if not served_through_guard():
+            fail("no server process runs through the guard (guard.py serve)")
         found = listeners(PORT)
         if not found:
             fail(f"nothing listens on {PORT} yet")
@@ -191,37 +430,19 @@ data:
             fail(f"/info did not answer: {err}")
 
 
-    def release() -> None:
-        # Open the server to every interface only if an enabled admin account
-        # exists, so the setup page (which answers only while no account
-        # exists, controllers/webserver/controller.py:1546-1558) is never open
-        # beyond loopback. Users table: controllers/webserver/auth.py:2124-2136;
-        # the Home Assistant system user does not count (auth.py:2381-2384).
-        data = read_settings()
-        if data is None:
-            fail(f"{SETTINGS} is missing: run the setup stage first")
-        db = os.path.join(DATA, "auth.db")
-        if not os.path.exists(db):
-            fail(f"{db} is missing: no admin account yet")
-        try:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
-            try:
-                (admins,) = con.execute(
-                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1"
-                    " AND username != 'homeassistant_system'").fetchone()
-            finally:
-                con.close()
-        except sqlite3.Error as err:
-            fail(f"cannot read the accounts in {db}: {err}")
-        if admins < 1:
-            fail("no enabled admin account yet: make it through the port-forward first")
-        set_bind_ip(data, "0.0.0.0")
-        print("guard: an admin exists; web server opened to all interfaces")
+    def check_contract() -> None:
+        contract()
+        print(f"guard: contract ok: music_assistant {VERIFIED_VERSION} ({VERIFIED_REVISION})",
+              flush=True)
 
 
-    COMMANDS = {"seed": seed, "probe": probe, "release": release}
+    COMMANDS = {"seed": seed, "probe": probe, "contract": check_contract}
 
     if __name__ == "__main__":
-        if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
-            fail(f"usage: guard.py {{{'|'.join(COMMANDS)}}}")
-        COMMANDS[sys.argv[1]]()
+        command, rest = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
+        if command == "serve":
+            serve(rest)
+        elif command in COMMANDS and not rest:
+            COMMANDS[command]()
+        else:
+            fail(f"usage: guard.py {{{'|'.join(COMMANDS)}}} | guard.py serve <the image's arguments>")

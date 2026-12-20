@@ -1,0 +1,25 @@
+# The server's pod on the pod network, hardened except that it would get a
+# service-account token. Pod Security baseline admits it; the policy must
+# refuse it, also with
+#   --as=system:serviceaccount:kube-system:replicaset-controller
+# so a refusal of this file is the policy's own (activation step 1).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deny-before-cutover-server-with-token
+  labels:
+    app.kubernetes.io/name: music-assistant
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: music-assistant
+      image: ghcr.io/music-assistant/server:2.11.1
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]

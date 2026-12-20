@@ -8,12 +8,6 @@ metadata:
   name: allow-server-as-replicaset-controller
   labels:
     app.kubernetes.io/name: music-assistant
-  ownerReferences:
-    - apiVersion: apps/v1
-      kind: ReplicaSet
-      name: music-assistant-0000000000
-      uid: 00000000-0000-0000-0000-000000000000
-      controller: true
 spec:
   automountServiceAccountToken: false
   hostNetwork: true

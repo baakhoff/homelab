@@ -1,0 +1,16 @@
+# A restic-like pod that asks to run unconfined through the old AppArmor
+# annotation. Must be refused.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deny-apparmor-annotation
+  labels:
+    app.kubernetes.io/name: restic-backup
+  annotations:
+    container.apparmor.security.beta.kubernetes.io/restic: unconfined
+spec:
+  restartPolicy: Never
+  containers:
+    - name: restic
+      image: restic/restic:0.19.1
+      command: ["true"]

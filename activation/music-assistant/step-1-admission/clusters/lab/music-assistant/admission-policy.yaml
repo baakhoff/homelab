@@ -1,29 +1,39 @@
-# Admission for the music-assistant namespace once its server is on the host
-# network (activation step 1 of 3; activation/music-assistant/README.md).
+# Admission for the music-assistant namespace (activation step 1 of 3;
+# activation/music-assistant/README.md).
 #
-# Pod Security baseline refuses hostNetwork, and Pod Security has no per-pod
-# exception. So at step 2 the namespace's Pod Security label becomes
-# `privileged` (with baseline kept as warn and audit), and this policy takes
-# over enforcement: in this namespace only, every Pod must pass the baseline
-# controls, with one exception - the host network (and the host ports equal
-# to its container ports that the host network implies) for the Music
-# Assistant server pod, made by the ReplicaSet controller from its Deployment,
-# and only if that pod keeps its hardening.
+# Pod Security baseline refuses hostNetwork and has no per-pod exception. So
+# at step 2 the namespace's Pod Security label becomes `privileged` (with
+# baseline kept as warn and audit), and this policy enforces instead, in this
+# namespace only. It restates the twelve checks of the baseline level in
+# pod-security-admission v0.36.4 (policy/check_*.go: host namespaces,
+# privileged, capabilities, hostPath volumes, host ports, AppArmor, SELinux,
+# /proc mount type, seccomp, sysctls, Windows host process, probe and
+# lifecycle hosts). It was written from those sources, not run against them:
+# its own refusals at step 1 are the evidence that it works. Where it
+# differs it is stricter (procMount stays Default in a user namespace too).
 #
-# The backup driver's RoleBinding here lets it create Jobs, whose Pods the Job
-# controller makes: those never match the exception, so a Job cannot get the
-# host network, a privileged container, a host path or added capabilities.
-# Neither can the PO token server. Nothing outside this namespace changes: no
+# One exception: the host network, and the host ports equal to its container
+# ports that the host network implies, for the server's pod. Any pod
+# labelled as the server must be created by the ReplicaSet controller (k3s
+# v1.36.4+k3s1 runs the controller manager with
+# use-service-account-credentials, pkg/daemons/control/server.go:125) and
+# keep the server's hardening: non-root at pod and container level, no
+# privilege escalation, every capability dropped, no service-account token,
+# no ephemeral containers, and only volume claim, emptyDir and ConfigMap
+# volumes. Nothing rests on ownerReferences.
+#
+# The backup driver may create Jobs here, never ReplicaSets
+# (clusters/lab/backup/rbac.yaml); their pods come from the Job controller
+# and never match the exception. Nothing outside this namespace changes: no
 # cluster-wide Pod Security setting is touched.
 #
 # failurePolicy Fail: if the policy cannot be evaluated, the Pod is refused.
-# It lands one change before the namespace label flips, so the owner can
-# check its type-checking status and see it refuse the test Pods in
-# activation/music-assistant/verify/pods/ first.
 #
-# Containers, init containers and ephemeral containers are different types to
-# CEL, so the lists are never concatenated across types: the security
-# contexts (one type for all three) are collected instead.
+# Containers, init containers and ephemeral containers are different object
+# types to the policy's type check (types are named by their path:
+# k8s.io/apiserver v1.36.4 policy/validating/typechecking.go:247-251,
+# cel/types.go:125-127), so each list is made `dyn` before they are joined;
+# at admission `object` is dyn either way (plugin/cel/compile.go:254).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -46,33 +56,72 @@ spec:
   variables:
     - name: containers
       expression: >-
-        object.spec.containers
-        + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        object.spec.containers.map(c, dyn(c))
+        + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, dyn(c)) : [])
     - name: ephemeralContainers
       expression: >-
-        has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []
+        has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, dyn(c)) : []
     - name: securityContexts
       expression: >-
         variables.containers.filter(c, has(c.securityContext)).map(c, c.securityContext)
         + variables.ephemeralContainers.filter(c, has(c.securityContext)).map(c, c.securityContext)
+    - name: probes
+      expression: >-
+        variables.containers.filter(c, has(c.livenessProbe)).map(c, c.livenessProbe)
+        + variables.containers.filter(c, has(c.readinessProbe)).map(c, c.readinessProbe)
+        + variables.containers.filter(c, has(c.startupProbe)).map(c, c.startupProbe)
+        + variables.ephemeralContainers.filter(c, has(c.livenessProbe)).map(c, c.livenessProbe)
+        + variables.ephemeralContainers.filter(c, has(c.readinessProbe)).map(c, c.readinessProbe)
+        + variables.ephemeralContainers.filter(c, has(c.startupProbe)).map(c, c.startupProbe)
+    - name: lifecycleHandlers
+      expression: >-
+        variables.containers.filter(c, has(c.lifecycle) && has(c.lifecycle.postStart))
+          .map(c, c.lifecycle.postStart)
+        + variables.containers.filter(c, has(c.lifecycle) && has(c.lifecycle.preStop))
+          .map(c, c.lifecycle.preStop)
+        + variables.ephemeralContainers.filter(c, has(c.lifecycle) && has(c.lifecycle.postStart))
+          .map(c, c.lifecycle.postStart)
+        + variables.ephemeralContainers.filter(c, has(c.lifecycle) && has(c.lifecycle.preStop))
+          .map(c, c.lifecycle.preStop)
     - name: hasPodSC
       expression: has(object.spec.securityContext)
-    # The one exception: the server's Pod, created by the ReplicaSet controller
-    # for a ReplicaSet of the music-assistant Deployment.
+    - name: isServerLabel
+      expression: >-
+        has(object.metadata.labels) && 'app.kubernetes.io/name' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/name'] == 'music-assistant'
+    # The server's pod, as the ReplicaSet controller creates it.
     - name: isServer
       expression: >-
-        request.userInfo.username in [
-          'system:serviceaccount:kube-system:replicaset-controller',
-          'system:kube-controller-manager']
-        && has(object.metadata.labels)
-        && 'app.kubernetes.io/name' in object.metadata.labels
-        && object.metadata.labels['app.kubernetes.io/name'] == 'music-assistant'
-        && has(object.metadata.ownerReferences)
-        && object.metadata.ownerReferences.exists(r,
-             r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet'
-             && has(r.controller) && r.controller == true
-             && r.name.startsWith('music-assistant-'))
+        variables.isServerLabel
+        && request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller'
+    - name: serverHardened
+      expression: >-
+        variables.hasPodSC
+        && has(object.spec.securityContext.runAsNonRoot)
+        && object.spec.securityContext.runAsNonRoot == true
+        && (!has(object.spec.securityContext.runAsUser)
+            || object.spec.securityContext.runAsUser != 0)
+        && has(object.spec.automountServiceAccountToken)
+        && object.spec.automountServiceAccountToken == false
+        && size(variables.ephemeralContainers) == 0
+        && variables.containers.all(c, has(c.securityContext)
+             && (!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot == true)
+             && (!has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0)
+             && has(c.securityContext.allowPrivilegeEscalation)
+             && c.securityContext.allowPrivilegeEscalation == false
+             && has(c.securityContext.capabilities)
+             && has(c.securityContext.capabilities.drop)
+             && 'ALL' in c.securityContext.capabilities.drop
+             && (!has(c.securityContext.capabilities.add)
+                 || size(c.securityContext.capabilities.add) == 0))
+        && (!has(object.spec.volumes) || object.spec.volumes.all(v,
+             has(v.persistentVolumeClaim) || has(v.emptyDir) || has(v.configMap)))
   validations:
+    # Whoever creates a pod with the server's label: only the ReplicaSet
+    # controller, and only a hardened one. Baseline would admit the pods in
+    # verify/pods/deny-before-cutover-*.yaml; this refuses them.
+    - expression: >-
+        !variables.isServerLabel || (variables.isServer && variables.serverHardened)
+      message: "music-assistant: a pod labelled as the server must come from the ReplicaSet controller and run non-root, without privilege escalation, capabilities, a token or ephemeral containers"
     - expression: >-
         (!has(object.spec.hostNetwork) || !object.spec.hostNetwork || variables.isServer)
         && (!has(object.spec.hostPID) || !object.spec.hostPID)
@@ -86,12 +135,12 @@ spec:
           || sc.capabilities.add.all(cap, cap in [
                'AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD',
                'NET_BIND_SERVICE', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT']))
-      message: "music-assistant: only the baseline capabilities may be added"
+      message: "music-assistant: only the capabilities baseline lists may be added"
     - expression: >-
         !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))
       message: "music-assistant: hostPath volumes are not allowed"
-    # Ephemeral containers cannot declare ports, so the regular and init
-    # containers are all there is to check.
+    # Ephemeral containers cannot declare ports (API validation), so the
+    # regular and init containers are all there is to check.
     - expression: >-
         variables.containers.all(c, !has(c.ports) || c.ports.all(p,
           !has(p.hostPort) || p.hostPort == 0
@@ -102,19 +151,20 @@ spec:
       message: "music-assistant: procMount must be Default"
     - expression: >-
         (!variables.hasPodSC || !has(object.spec.securityContext.seccompProfile)
-          || object.spec.securityContext.seccompProfile.type != 'Unconfined')
+          || object.spec.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost'])
         && variables.securityContexts.all(sc, !has(sc.seccompProfile)
-          || sc.seccompProfile.type != 'Unconfined')
-      message: "music-assistant: seccomp Unconfined is not allowed"
+          || sc.seccompProfile.type in ['RuntimeDefault', 'Localhost'])
+      message: "music-assistant: seccomp must be RuntimeDefault or Localhost"
     - expression: >-
         (!variables.hasPodSC || !has(object.spec.securityContext.appArmorProfile)
-          || object.spec.securityContext.appArmorProfile.type != 'Unconfined')
+          || object.spec.securityContext.appArmorProfile.type in ['RuntimeDefault', 'Localhost'])
         && variables.securityContexts.all(sc, !has(sc.appArmorProfile)
-          || sc.appArmorProfile.type != 'Unconfined')
+          || sc.appArmorProfile.type in ['RuntimeDefault', 'Localhost'])
         && (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
              !k.startsWith('container.apparmor.security.beta.kubernetes.io/')
-             || object.metadata.annotations[k] != 'unconfined'))
-      message: "music-assistant: AppArmor unconfined is not allowed"
+             || object.metadata.annotations[k] in ['', 'runtime/default']
+             || object.metadata.annotations[k].startsWith('localhost/')))
+      message: "music-assistant: AppArmor must be RuntimeDefault or Localhost"
     - expression: >-
         (!variables.hasPodSC || !has(object.spec.securityContext.seLinuxOptions)
           || ((!has(object.spec.securityContext.seLinuxOptions.user)
@@ -137,8 +187,9 @@ spec:
              'net.ipv4.ip_unprivileged_port_start', 'net.ipv4.tcp_syncookies',
              'net.ipv4.ping_group_range', 'net.ipv4.ip_local_reserved_ports',
              'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_fin_timeout',
-             'net.ipv4.tcp_keepalive_intvl', 'net.ipv4.tcp_keepalive_probes'])
-      message: "music-assistant: only the baseline sysctls are allowed"
+             'net.ipv4.tcp_keepalive_intvl', 'net.ipv4.tcp_keepalive_probes',
+             'net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem'])
+      message: "music-assistant: only the sysctls baseline lists are allowed"
     - expression: >-
         (!variables.hasPodSC || !has(object.spec.securityContext.windowsOptions)
           || !has(object.spec.securityContext.windowsOptions.hostProcess)
@@ -146,28 +197,16 @@ spec:
         && variables.securityContexts.all(sc, !has(sc.windowsOptions)
           || !has(sc.windowsOptions.hostProcess) || !sc.windowsOptions.hostProcess)
       message: "music-assistant: hostProcess is not allowed"
-    # The server on the host network keeps its hardening: not root, no
-    # privilege escalation, every capability dropped, no service-account
-    # token, no ephemeral containers, and only its own kinds of volume.
+    # check_hostProbesAndhostLifecycle.go: no probe or lifecycle handler may
+    # name a host, so none can make the kubelet call another address.
     - expression: >-
-        !variables.isServer || (
-          variables.hasPodSC
-          && has(object.spec.securityContext.runAsNonRoot)
-          && object.spec.securityContext.runAsNonRoot == true
-          && has(object.spec.automountServiceAccountToken)
-          && object.spec.automountServiceAccountToken == false
-          && size(variables.ephemeralContainers) == 0
-          && variables.containers.all(c, has(c.securityContext)
-               && has(c.securityContext.allowPrivilegeEscalation)
-               && c.securityContext.allowPrivilegeEscalation == false
-               && has(c.securityContext.capabilities)
-               && has(c.securityContext.capabilities.drop)
-               && 'ALL' in c.securityContext.capabilities.drop
-               && (!has(c.securityContext.capabilities.add)
-                   || size(c.securityContext.capabilities.add) == 0))
-          && (!has(object.spec.volumes) || object.spec.volumes.all(v,
-               has(v.persistentVolumeClaim) || has(v.emptyDir) || has(v.configMap))))
-      message: "music-assistant: the host-network server must run non-root, drop ALL, without a token"
+        variables.probes.all(h,
+          (!has(h.httpGet) || !has(h.httpGet.host) || h.httpGet.host == '')
+          && (!has(h.tcpSocket) || !has(h.tcpSocket.host) || h.tcpSocket.host == ''))
+        && variables.lifecycleHandlers.all(h,
+          (!has(h.httpGet) || !has(h.httpGet.host) || h.httpGet.host == '')
+          && (!has(h.tcpSocket) || !has(h.tcpSocket.host) || h.tcpSocket.host == ''))
+      message: "music-assistant: probes and lifecycle handlers may not name a host"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
