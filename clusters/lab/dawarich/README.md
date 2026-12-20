@@ -7,7 +7,7 @@ countries and cities, and distance per month and year. Old history comes in
 from a Google Timeline export, GPX files or OwnTracks.
 
 At <https://location.lab.baakhoff.com>, and on Homepage under Everyday →
-Home.
+Library.
 
 ## How login works
 

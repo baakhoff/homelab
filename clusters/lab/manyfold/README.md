@@ -7,7 +7,7 @@ library, sorted by creator, collection and tag. Each model is shown in a
 and goes to the slicer in one click: Bambu Studio, Orca, PrusaSlicer or
 Cura.
 
-At <https://models.lab.baakhoff.com>, and on Homepage under Home.
+At <https://models.lab.baakhoff.com>, and on Homepage under Everyday → Library.
 
 ## How it is put together
 

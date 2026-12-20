@@ -141,7 +141,7 @@ spec:
           nginx.ingress.kubernetes.io/auth-signin: https://auth.lab.baakhoff.com/oauth2/start?rd=$scheme://$host$request_uri
           gethomepage.dev/enabled: "true"
           gethomepage.dev/name: Prometheus
-          gethomepage.dev/group: Platform
+          gethomepage.dev/group: Monitoring
           gethomepage.dev/icon: prometheus.png
           gethomepage.dev/description: Metrics and alert rules
           gethomepage.dev/href: https://prometheus.lab.baakhoff.com
@@ -164,7 +164,7 @@ spec:
           nginx.ingress.kubernetes.io/auth-signin: https://auth.lab.baakhoff.com/oauth2/start?rd=$scheme://$host$request_uri
           gethomepage.dev/enabled: "true"
           gethomepage.dev/name: Alertmanager
-          gethomepage.dev/group: Platform
+          gethomepage.dev/group: Monitoring
           gethomepage.dev/icon: mdi-bell-alert
           gethomepage.dev/description: Firing alerts and silences
           gethomepage.dev/href: https://alertmanager.lab.baakhoff.com
@@ -428,27 +428,14 @@ spec:
 
       # No tls block and no ingressClassName: ingress-nginx is the default
       # class and serves the lab wildcard as its default certificate.
-      #
-      # THE HOSTNAME IS THE SAME AS NODE01'S, and that is the migration
-      # working as designed rather than a collision. Both clusters hold a
-      # valid certificate for `*.lab.baakhoff.com`; what decides which one you
-      # reach is DNS, and today the wildcard still points at node01. This
-      # Ingress is live and serving the moment an explicit A record for
-      # grafana.lab.baakhoff.com appears pointing here - and the rollback is
-      # deleting that one record. See clusters/lab/ingress-nginx/certificate.yaml.
       ingress:
         enabled: true
         # Discovered by Homepage. href given explicitly because there is no tls
         # block here, so it would otherwise be inferred as http:// and redirect.
-        #
-        # Homepage itself is still on node01 and does not read this cluster, so
-        # these annotations do nothing yet. They stay because the alternative
-        # is remembering to add them during whichever change moves Homepage,
-        # and a card that appears by itself then is the point of annotations.
         annotations:
           gethomepage.dev/enabled: "true"
           gethomepage.dev/name: Grafana
-          gethomepage.dev/group: Platform
+          gethomepage.dev/group: Monitoring
           gethomepage.dev/icon: grafana.png
           gethomepage.dev/description: Metrics, logs and alerting
           gethomepage.dev/href: https://grafana.lab.baakhoff.com

@@ -23,9 +23,9 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     gethomepage.dev/enabled: "true"
     gethomepage.dev/name: n8n
-    gethomepage.dev/group: Tools
+    gethomepage.dev/group: Development
     gethomepage.dev/icon: n8n.png
-    gethomepage.dev/description: Automations between everything
+    gethomepage.dev/description: Workflow automation
     # Explicit because there is no tls block for Homepage to infer https from.
     gethomepage.dev/href: https://n8n.lab.baakhoff.com
 spec:

@@ -26,7 +26,7 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     gethomepage.dev/enabled: "true"
     gethomepage.dev/name: Outline
-    gethomepage.dev/group: Home
+    gethomepage.dev/group: Library
     gethomepage.dev/icon: outline.png
     gethomepage.dev/description: Notes and documents
     # Explicit because there is no tls block for Homepage to infer https from.

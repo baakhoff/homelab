@@ -8,7 +8,7 @@ The one thing sent out is the [sorting by type](#sorting-by-type): each
 picture's preview, to Claude, for a description and a type.
 
 At <https://photos.lab.baakhoff.com>, and on Homepage under Everyday →
-Home. The phones use the same address at home and, over Tailscale, away.
+Library. The phones use the same address at home and, over Tailscale, away.
 
 ## How login works
 

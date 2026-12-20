@@ -15,9 +15,9 @@ metadata:
     nginx.ingress.kubernetes.io/auth-signin: https://auth.lab.baakhoff.com/oauth2/start?rd=$scheme://$host$request_uri
     gethomepage.dev/enabled: "true"
     gethomepage.dev/name: IT-Tools
-    gethomepage.dev/group: Tools
+    gethomepage.dev/group: Development
     gethomepage.dev/icon: it-tools.png
-    gethomepage.dev/description: Small everyday tools for developers
+    gethomepage.dev/description: Developer utilities
     # Explicit because there is no tls block for Homepage to infer https from.
     gethomepage.dev/href: https://tools.lab.baakhoff.com
 spec:

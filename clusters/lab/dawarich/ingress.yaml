@@ -22,9 +22,9 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
     gethomepage.dev/enabled: "true"
     gethomepage.dev/name: Dawarich
-    gethomepage.dev/group: Home
+    gethomepage.dev/group: Library
     gethomepage.dev/icon: dawarich.png
-    gethomepage.dev/description: Where we have been, on a map
+    gethomepage.dev/description: Location history and maps
     # Explicit because there is no tls block for Homepage to infer https from.
     gethomepage.dev/href: https://location.lab.baakhoff.com
 spec:

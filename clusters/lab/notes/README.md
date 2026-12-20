@@ -6,7 +6,7 @@ everything, and live editing by several people at once. Every edit is kept
 in the document's history, with who made it, and any earlier version can be
 restored.
 
-At <https://notes.lab.baakhoff.com>, and on Homepage under Home.
+At <https://notes.lab.baakhoff.com>, and on Homepage under Everyday → Library.
 
 The brand project's scheduled jobs (`clusters/lab/brand-jobs/`) write
 documents too, through Outline's API with an API key of their own.

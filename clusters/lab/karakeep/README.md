@@ -6,7 +6,7 @@ For a link it keeps a copy of the page here, with a screenshot, and the
 video if the page has one. An AI adds tags and a short summary, and search
 covers the full text of everything saved, including text in images and PDFs.
 
-At <https://links.lab.baakhoff.com>, and on Homepage under Home.
+At <https://links.lab.baakhoff.com>, and on Homepage under Everyday → Library.
 
 ## How it is put together
 
