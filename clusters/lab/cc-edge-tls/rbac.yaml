@@ -1,0 +1,35 @@
+# One reader identity for the Secret cc-edge-tls (certificate.yaml): a
+# ServiceAccount, a Role allowing only `get` on that one Secret, and the
+# RoleBinding between them. Nothing here creates a token or runs as it.
+# README.md says what `get` covers, what to check first and how to withdraw it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cc-edge-reader
+  namespace: cc-edge-tls
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cc-edge-reader
+  namespace: cc-edge-tls
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["cc-edge-tls"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cc-edge-reader
+  namespace: cc-edge-tls
+subjects:
+  - kind: ServiceAccount
+    name: cc-edge-reader
+    namespace: cc-edge-tls
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cc-edge-reader
