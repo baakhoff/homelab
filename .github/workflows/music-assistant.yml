@@ -1,0 +1,46 @@
+# Checks Music Assistant's manifests, staged activation files, guard script
+# and docs: pod admission, the owner-only first setup, backup staging and the
+# documented ports and URLs. Static: it does not talk to a cluster.
+name: music-assistant manifests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - clusters/lab/**
+      - activation/music-assistant/**
+      - docs/**
+      - README.md
+      - tests/music-assistant/**
+      - .github/workflows/music-assistant.yml
+  pull_request:
+    paths:
+      - clusters/lab/**
+      - activation/music-assistant/**
+      - docs/**
+      - README.md
+      - tests/music-assistant/**
+      - .github/workflows/music-assistant.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install the test packages
+        run: python -m pip install --no-cache-dir -r tests/music-assistant/requirements.txt
+
+      - name: Test
+        run: python -B -m pytest -p no:cacheprovider -q tests/music-assistant

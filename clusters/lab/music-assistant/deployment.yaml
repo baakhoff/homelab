@@ -1,13 +1,13 @@
 # Music Assistant: the household's music server. It searches the streaming
 # sources added to it, keeps the library, and sends audio to the speakers of
 # the house - the Yandex Station running Pulsar is one of them, a Sendspin
-# player. The browser and the API are the same port on the node's address,
-# 8095; players receive the stream on 8097. https://music.lab.baakhoff.com.
+# player.
 #
-# Host network is the point of this pod (ADR 0013): Music Assistant finds
-# local players by mDNS and answers them at the address it advertised, and a
-# pod network carries neither multicast nor a LAN address. The server binds
-# 8095 and 8097 on the node's interfaces; no NetworkPolicy applies to it.
+# This is the setup stage (README, "Stages"): the pod is on the ordinary pod
+# network, which the namespace's Pod Security baseline admits. The host
+# network that player discovery needs (ADR 0013) comes with the activation
+# files in activation/music-assistant/, after the owner has made the admin
+# account.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,11 +29,6 @@ spec:
     spec:
       enableServiceLinks: false
       automountServiceAccountToken: false
-      hostNetwork: true
-      # A host-network pod otherwise gets the node's resolver; this one keeps
-      # the cluster's, so music-assistant.music-assistant.svc... and
-      # pot-provider.music-assistant.svc... resolve as they do for any pod.
-      dnsPolicy: ClusterFirstWithHostNet
       securityContext:
         runAsNonRoot: true
         # Any uid will do: the image is world-writable under /app, the server
