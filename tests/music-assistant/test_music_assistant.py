@@ -12,6 +12,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import runpy
 import shutil
 import socket
 import sqlite3
@@ -1440,8 +1441,75 @@ def test_image_check_keeps_its_containers_unprivileged_and_offline():
 
 def test_image_check_runs_the_server_as_the_setup_deployment_does():
     # The server's env (the guard's PATH, its stage, HOME) comes from the
-    # setup stage's Deployment, not from a copy that could drift from it.
+    # Flux root's Deployment, not from a copy that could drift from it.
     src = SMOKE.read_text()
     assert '"clusters/lab/music-assistant/deployment.yaml"' in src
     assert "/guard/bin:" not in src and "GUARDED_PATH" not in src
     assert "MA_GUARD_STAGE" in src
+    # both guard modes run at every stage, activated or not
+    assert 'server_env("setup")' in src and 'server_env("open")' in src
+
+
+# Which Deployment each stage's Flux root has, and the guard stage it declares.
+DEPLOYMENT_AT = {"setup": MA / "deployment.yaml", "admission": MA / "deployment.yaml",
+                 "pod-security": MA / "deployment.yaml",
+                 "host-network": step_tree(ROOT, "host-network") / "deployment.yaml"}
+
+
+def smoke_root(tmp_path: Path, marker: str, deployment: Path) -> Path:
+    """A Flux root with only a Deployment and its STAGE marker."""
+    root = tmp_path / "music-assistant"
+    root.mkdir()
+    shutil.copyfile(deployment, root / "deployment.yaml")
+    (root / "STAGE").write_text(marker + "\n", encoding="utf-8")
+    return root / "deployment.yaml"
+
+
+def smoke_server_env():
+    return runpy.run_path(str(SMOKE))["server_env"]
+
+
+def test_image_check_takes_the_env_of_the_flux_root_as_it_is():
+    server_env = smoke_server_env()
+    for mode in ("setup", "open"):
+        env = dict(a.split("=", 1) for a in server_env(mode)[1::2])
+        assert env["MA_GUARD_STAGE"] == mode
+
+
+@pytest.mark.parametrize("marker", STAGES)
+def test_image_check_runs_both_guard_modes_at_every_stage(tmp_path, marker):
+    deployment = smoke_root(tmp_path, marker, DEPLOYMENT_AT[marker])
+    server_env = smoke_server_env()
+    for mode in ("setup", "open"):
+        args = server_env(mode, deployment)
+        assert args[0::2] == ["--env"] * (len(args) // 2)
+        env = dict(a.split("=", 1) for a in args[1::2])
+        assert env["MA_GUARD_STAGE"] == mode
+        assert env["PATH"] == GUARDED_PATH and env["HOME"] == "/data"
+
+
+@pytest.mark.parametrize("marker, deployment", [
+    ("setup", DEPLOYMENT_AT["host-network"]),
+    ("admission", DEPLOYMENT_AT["host-network"]),
+    ("pod-security", DEPLOYMENT_AT["host-network"]),
+    ("host-network", DEPLOYMENT_AT["setup"]),
+    ("activated", DEPLOYMENT_AT["setup"]),
+    ("", DEPLOYMENT_AT["setup"]),
+])
+def test_image_check_refuses_a_deployment_its_stage_does_not_declare(tmp_path, marker, deployment):
+    path = smoke_root(tmp_path, marker, deployment)
+    server_env = smoke_server_env()
+    with pytest.raises(SystemExit, match="STAGE"):
+        server_env("setup", path)
+
+
+def test_image_check_refuses_a_flux_root_without_its_stage(tmp_path):
+    path = smoke_root(tmp_path, "setup", DEPLOYMENT_AT["setup"])
+    path.with_name("STAGE").unlink()
+    with pytest.raises(SystemExit, match="STAGE"):
+        smoke_server_env()("setup", path)
+
+
+def test_image_check_refuses_an_unknown_guard_mode():
+    with pytest.raises(SystemExit):
+        smoke_server_env()("release")

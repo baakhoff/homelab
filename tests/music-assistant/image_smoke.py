@@ -1,8 +1,10 @@
 """Music Assistant's guard against the real server image, in CI only.
 
-Runs ghcr.io/music-assistant/server:2.11.1, pinned by digest, as the setup
-stage's pod does - the image's own tini and entrypoint, the guard's `mass`
-first on PATH - and checks what the static tests can only read:
+Runs ghcr.io/music-assistant/server:2.11.1, pinned by digest, as the Flux
+root's server pod does - the image's own tini and entrypoint, the guard's
+`mass` first on PATH, the env of clusters/lab/music-assistant/deployment.yaml
+at whatever stage its STAGE marker names - in both guard modes, before and
+after activation, and checks what the static tests can only read:
 
   1. the guard's contract with the image (build, version, entrypoint, the
      server's names) holds;
@@ -43,6 +45,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 GUARD_YAML = ROOT / "clusters/lab/music-assistant/guard.yaml"
 DEPLOYMENT = ROOT / "clusters/lab/music-assistant/deployment.yaml"
+# The guard stage the Flux root's Deployment declares at each STAGE marker.
+GUARD_STAGE_AT = {"setup": "setup", "admission": "setup", "pod-security": "setup",
+                  "host-network": "open"}
+MODES = ("setup", "open")
 IMAGE = ("ghcr.io/music-assistant/server:2.11.1"
          "@sha256:bc5fc89e943cd4821ee8af1c810a426c95121d9021cc4d8c7fd1105463bf84cc")
 DIGEST = IMAGE.split("@", 1)[1]
@@ -107,16 +113,31 @@ def mounts(guard: Path) -> list[str]:
             "--mount", f"type=volume,src={VOLUME},dst=/data", "--tmpfs", "/tmp"]
 
 
-def server_env(stage: str) -> list[str]:
-    """The setup Deployment's env for the server container, at `stage`."""
-    (dep,) = [d for d in yaml.safe_load_all(DEPLOYMENT.read_text())
+def server_env(mode: str, deployment: Path = DEPLOYMENT) -> list[str]:
+    """The server container's env from `deployment`, with the guard in `mode`.
+
+    The Deployment must declare the guard stage its sibling STAGE marker
+    implies (setup until activation step 3, open from it), so a root copied
+    in part fails here; the check then runs both modes on the same env."""
+    if mode not in MODES:
+        raise SystemExit(f"guard mode {mode!r} is not one of {', '.join(MODES)}")
+    marker_file = deployment.with_name("STAGE")
+    try:
+        marker = marker_file.read_text(encoding="utf-8").strip()
+    except OSError as err:
+        raise SystemExit(f"cannot read the STAGE marker {marker_file}: {err}") from None
+    if marker not in GUARD_STAGE_AT:
+        raise SystemExit(f"STAGE {marker!r} is not one of {', '.join(GUARD_STAGE_AT)}")
+    (dep,) = [d for d in yaml.safe_load_all(deployment.read_text())
               if d and d["kind"] == "Deployment"]
     (server,) = [c for c in dep["spec"]["template"]["spec"]["containers"]
                  if c["name"] == "music-assistant"]
     env = {e["name"]: e["value"] for e in server["env"]}
-    if env.get("MA_GUARD_STAGE") != "setup":
-        raise SystemExit("the setup Deployment does not run the guard's setup stage")
-    env["MA_GUARD_STAGE"] = stage
+    declared, expected = env.get("MA_GUARD_STAGE"), GUARD_STAGE_AT[marker]
+    if declared != expected:
+        raise SystemExit(f"the Deployment runs the guard's {declared!r} stage; "
+                         f"STAGE {marker!r} needs {expected!r}")
+    env["MA_GUARD_STAGE"] = mode
     return [arg for name, value in env.items() for arg in ("--env", f"{name}={value}")]
 
 
