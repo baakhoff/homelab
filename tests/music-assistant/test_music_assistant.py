@@ -443,3 +443,86 @@ def test_setup_stage_probes_run_the_guard_inside_the_pod():
     assert {m["mountPath"] for m in server["volumeMounts"]} >= {"/data", "/guard"}
     http_port = {p["name"]: p["containerPort"] for p in server["ports"]}["http"]
     assert http_port == 8095
+
+
+# --- Backup: prerequisites staged, the target enrolled only after the owner's checks -------
+
+BACKUP = LAB / "backup"
+TARGET = "music-assistant/music-assistant-data"
+# Existence only: the encrypted file is the owner's and is never opened here.
+RESTIC_SECRET_FILE = BACKUP / "restic-repo-music-assistant.sops.yaml"
+NAS = "192.168.68.105/32"
+
+
+def backup_env() -> dict[str, str]:
+    (cron,) = [d for d in load(BACKUP / "cronjob-backup.yaml") if d["kind"] == "CronJob"]
+    (driver,) = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"]
+    return {e["name"]: e.get("value", "") for e in driver["env"]}
+
+
+def test_backup_target_is_not_enrolled_in_the_setup_stage():
+    # A target whose Secret, RoleBinding or volume is not live fails, and after
+    # the retry pass fails the whole night's run (driver-script.yaml:127-172,396-422).
+    assert TARGET not in backup_env()["BACKUP_TARGETS"].split()
+
+
+def test_backup_prerequisites_are_staged():
+    bindings = [d for d in load(BACKUP / "rbac.yaml")
+                if d["kind"] == "RoleBinding" and d["metadata"]["namespace"] == NAMESPACE]
+    assert len(bindings) == 1
+    (rb,) = bindings
+    assert rb["metadata"]["name"] == "backup-driver"
+    assert rb["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io",
+                             "kind": "ClusterRole", "name": "backup-driver"}
+    assert rb["subjects"] == [{"kind": "ServiceAccount", "name": "backup-driver",
+                               "namespace": "backup"}]
+    assert RESTIC_SECRET_FILE.is_file()
+    one(objects(MA), "PersistentVolumeClaim", "music-assistant-data")
+
+
+def restic_pod(nonroot: bool) -> tuple[dict, dict]:
+    """The restic Job's pod as driver-script.yaml:247-296 writes it."""
+    psc = {"runAsUser": 0}
+    csc = {}
+    if nonroot:
+        psc = {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000,
+               "seccompProfile": {"type": "RuntimeDefault"}}
+        csc = {"securityContext": {"allowPrivilegeEscalation": False,
+                                   "capabilities": {"drop": ["ALL"]}}}
+    meta = {"labels": {"app.kubernetes.io/name": "restic-backup",
+                       "app.kubernetes.io/part-of": "backup"}}
+    spec = {"restartPolicy": "Never", "securityContext": psc,
+            "containers": [{"name": "restic", "image": "restic/restic", **csc}],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "x"}}]}
+    return meta, spec
+
+
+def test_restic_worker_is_admitted_as_root_or_as_uid_1000():
+    script = (BACKUP / "driver-script.yaml").read_text()
+    assert 'podsec="        runAsUser: 0"' in script
+    for word in ("privileged", "hostNetwork", "hostPath", "hostPID", "hostIPC"):
+        assert word not in script, word
+    assert NAMESPACE not in backup_env()["RESTIC_NONROOT_NAMESPACES"].split()
+    assert backup_env()["RESTIC_NONROOT_UID"] == "1000"
+    for nonroot in (False, True):
+        assert baseline_violations(*restic_pod(nonroot)) == []
+
+
+def test_restic_worker_keeps_its_network_paths():
+    objs = objects(MA)
+    nonas = one(objs, "NetworkPolicy", "no-nas")
+    assert nonas["spec"]["podSelector"] == {}
+    assert nonas["spec"]["policyTypes"] == ["Egress"]
+    (rule,) = nonas["spec"]["egress"]
+    assert {"ipBlock": {"cidr": "0.0.0.0/0", "except": [NAS]}} in rule["to"]
+    setup = one(objs, "NetworkPolicy", "setup-no-ingress")
+    labels = restic_pod(False)[0]["labels"]
+    selected = setup["spec"]["podSelector"]["matchLabels"]
+    assert not all(labels.get(k) == v for k, v in selected.items())
+
+
+def test_backup_readme_lists_the_volume_as_staged():
+    text = (BACKUP / "README.md").read_text()
+    assert f"| 32 | `{TARGET}` |" not in text
+    staged = [p for p in text.split("\n\n") if TARGET in p]
+    assert staged and all("staged" in p.lower() for p in staged), staged
