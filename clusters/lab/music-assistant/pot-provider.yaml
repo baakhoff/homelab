@@ -5,23 +5,29 @@
 # (the "PO token server" setting). Stateless: a restart costs nothing, so
 # there is no volume and no backup entry.
 #
-# Stopped until YouTube Music is added: `replicas: 0`, so its Service has no
-# endpoints, and `pot-provider-no-ingress` below refuses all ingress to its
-# pods. Its HTTP endpoint has no authentication at all, and nothing calls it
-# before then. Starting it is its own later step, after activation step 3,
-# with a policy that admits the server only and checks that other pods are
-# refused (activation/music-assistant/README.md, "The PO token helper").
+# Started (`replicas: 1`) once the YouTube Music source is added. Its HTTP
+# endpoint has no authentication at all, so `pot-provider-from-server` below
+# admits ingress only on 4416, only from the addresses the server's requests
+# arrive under. The server is on the host network (ADR 0013) and a
+# NetworkPolicy cannot select it by pod: its requests reach this pod with a
+# source address of the node it runs on - the node's own pod-network block,
+# 10.42.N.0 (flannel.1) when this pod is on another node and 10.42.N.1
+# (cni0) when it is on the same one. Measured from node04, where the server
+# pod was at the time: a same-node request was logged as 10.42.2.1, a
+# cross-node one as 10.42.2.0. The server can be scheduled on node02, node03
+# or node04, so the rule names the two addresses of each node's block
+# (node02 10.42.0.0/24, node03 10.42.1.0/24, node04 10.42.2.0/24).
 #
-# Its own pod rather than a container beside the server: the server moves to
-# the host network at activation step 3, where a container beside it would
-# serve this endpoint on the node's LAN address.
+# Its own pod rather than a container beside the server: the server is on
+# the host network, where a container beside it would serve this endpoint
+# on the node's LAN address.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: pot-provider
   namespace: music-assistant
 spec:
-  replicas: 0
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: pot-provider
@@ -82,15 +88,40 @@ spec:
       port: 4416
       targetPort: http
 ---
-# No ingress to the helper's pods from anywhere: the default for every stage
-# until its own step replaces this with an allow for the server alone.
+# Ingress to the helper on 4416 only, from the pod-network addresses of the
+# three nodes the server can run on - every source the server's host-network
+# requests can arrive from. 10.42.N.0/32 is that node's flannel.1 (requests
+# that crossed the VXLAN from it) and 10.42.N.1/32 its cni0 (requests to a
+# pod on the same node). Pod addresses in those blocks are above them and
+# are not admitted.
+#
+# What else the six addresses admit, as the step required naming: every
+# process on node02-node04 that reaches pod IPs with the node as its source
+# - kubelet's probes of this pod (they pass), any other host-network pod
+# such as the monitoring stack's node-exporter DaemonSet, and node services.
+# A host-network caller cannot be selected by pod, so this is the narrowest
+# a NetworkPolicy can write here; the single port is what keeps it small.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: pot-provider-no-ingress
+  name: pot-provider-from-server
   namespace: music-assistant
 spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: pot-provider
   policyTypes: [Ingress]
+  ingress:
+    - from:
+        # node02, 10.42.0.0/24
+        - ipBlock: {cidr: 10.42.0.0/32}
+        - ipBlock: {cidr: 10.42.0.1/32}
+        # node03, 10.42.1.0/24
+        - ipBlock: {cidr: 10.42.1.0/32}
+        - ipBlock: {cidr: 10.42.1.1/32}
+        # node04, 10.42.2.0/24
+        - ipBlock: {cidr: 10.42.2.0/32}
+        - ipBlock: {cidr: 10.42.2.1/32}
+      ports:
+        - protocol: TCP
+          port: 4416

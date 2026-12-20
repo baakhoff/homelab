@@ -12,7 +12,7 @@ stages exist: `clusters/lab/music-assistant/README.md`, "Stages", and ADR 0013.
 | 2 | `step-2-pod-security/` | the namespace's Pod Security enforce label becomes `privileged`; baseline stays as warn and audit, and the policy enforces |
 | 3 | `step-3-host-network/` | the server moves to the host network and opens its web server to the LAN while an admin exists; Service and Ingress come back; the setup stage's ingress lock goes (`step-3-host-network/REMOVE`) |
 | backup | `backup/backup-target.patch` | the volume joins `BACKUP_TARGETS`. Independent of steps 1-3 |
-| helper | none yet | the PO token helper stays stopped at every step; starting it is its own later pull request ("The PO token helper") |
+| helper | none (edits `clusters/lab/music-assistant/pot-provider.yaml` itself) | starts the PO token helper (`replicas: 1`) and replaces `pot-provider-no-ingress` with `pot-provider-from-server`; its own pull request after step 3 ("The PO token helper") |
 
 Each step also copies its `STAGE` file, so `clusters/lab/music-assistant/STAGE`
 always names the step the Flux root is at: `setup`, `admission`,
@@ -206,28 +206,46 @@ to loopback again at its next start.
 
 ## The PO token helper
 
-`pot-provider` (`clusters/lab/music-assistant/pot-provider.yaml`) ships with
-`replicas: 0`, so its Service has no endpoints, and
-`pot-provider-no-ingress` refuses all ingress to its pods. That holds at every
-step above: none of them changes it. Its HTTP endpoint on port 4416 has no
-authentication, and only the YouTube Music source calls it, so it stays
-stopped until that source is added. No file for starting it ships yet.
-
-Starting it is its own pull request, after step 3 and its checks, with
-`replicas: 1` and a policy that replaces `pot-provider-no-ingress` and admits
-the server alone. Before that pull request, work out and write down:
+`pot-provider` (`clusters/lab/music-assistant/pot-provider.yaml`) stayed at
+`replicas: 0` with `pot-provider-no-ingress` refusing all ingress through
+every step above: none of them changes it. Its HTTP endpoint on port 4416 has
+no authentication, and only the YouTube Music source calls it. Its own pull
+request, after step 3 and its checks, starts it: `replicas: 1` and
+`pot-provider-from-server` replacing `pot-provider-no-ingress`. That pull
+request was written from three things worked out before it:
 
 - **What address the server's requests come from.** From step 3 the server is
-  on the host network: it has no pod a NetworkPolicy can select, and its
-  requests reach the helper from an address of the node it runs on. Which
-  one (the node's LAN address or its pod-network gateway) is not verified;
-  check it live before writing the rule.
-- **What else that rule admits.** An address rule admits every host-network
-  pod and process on those nodes, not only the server. Name them, and keep
-  the rule to the nodes the server can run on.
-- **That the rule holds.** After the merge, the server's YouTube Music source
-  gets a token, and an ordinary pod in another namespace and one in this
-  namespace both time out on port 4416.
+  on the host network, so it has no pod a NetworkPolicy can select; its
+  requests reach the helper from an address of the node it runs on. Measured
+  live with a throwaway listener pod in this namespace and a request sent
+  from the server's container: a pod on the same node (`node04`) was reached
+  from `10.42.2.1` (that node's cni0 gateway) and a pod on `node02` from
+  `10.42.2.0` (its flannel.1) - a node's own pod-network block, `.1` or `.0`.
+  The server can run on `node02` (10.42.0.0/24), `node03` (10.42.1.0/24) or
+  `node04` (10.42.2.0/24), so the rule is six `/32`s, port 4416 only.
+- **What else that rule admits.** Every host-network pod and node process on
+  those nodes that reaches pod IPs with the node as its source: the kubelet's
+  probes of the helper (they pass), the monitoring stack's node-exporter
+  DaemonSet, node services. Pods hold other addresses in those blocks (from
+  `.2` up) and are not admitted.
+- **That the rule holds.** After the merge and Flux:
+
+  ```
+  kubectl -n music-assistant get pods,endpoints -l app.kubernetes.io/name=pot-provider
+  ```
+
+  Expect the `pot-provider-...` pod `1/1 Running` and the Service's endpoint
+  at its pod address. The YouTube Music source gets its token (a track plays;
+  no `Unable to fetch PO Token`). A throwaway pod outside this namespace and
+  one inside it both time out on port 4416:
+
+  ```
+  kubectl -n music-assistant run pot-deny --image=busybox:1.37 --restart=Never --rm -it -- wget -T 3 -qO- http://pot-provider.music-assistant.svc.cluster.local:4416/ping || echo blocked
+  ```
+
+  ```
+  kubectl -n default run pot-deny --image=busybox:1.37 --restart=Never --rm -it -- wget -T 3 -qO- http://pot-provider.music-assistant.svc.cluster.local:4416/ping || echo blocked
+  ```
 
 ## Backup enrolment
 

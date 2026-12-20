@@ -66,9 +66,15 @@ is refused by the namespace's Pod Security baseline.
 - **The PO token server** (`pot-provider.yaml`), a second Deployment in the
   pod network. The YouTube Music source asks it for Google's proof-of-origin
   tokens; it is stateless and has no Ingress. Its endpoint is
-  unauthenticated, so it ships stopped (`replicas: 0`, no Service endpoints)
-  with `pot-provider-no-ingress` refusing all ingress to its pods, until its
-  own step after activation (setup step 4 below).
+  unauthenticated, so it runs with `replicas: 1` only once YouTube Music is
+  added, and `pot-provider-from-server` admits ingress only on 4416, only
+  from the node pod-network addresses the server's host-network requests
+  arrive under: the flannel.1 (`.0`) and cni0 (`.1`) address of each node
+  the server can run on (`node02` 10.42.0.0/24, `node03` 10.42.1.0/24,
+  `node04` 10.42.2.0/24; measured live, setup step 4 below). Anything else
+  on those nodes that reaches pod IPs as the node - kubelet's probes of the
+  pod, other host-network pods such as node-exporter - passes too; pods
+  hold other addresses in those blocks and are refused.
 - **The volume** `music-assistant-data` (10Gi, `ceph-block`) holds everything:
   the settings, the database, accounts and tokens, and the caches under
   `/data/.cache`.
@@ -105,14 +111,15 @@ kubectl -n music-assistant delete pod -l app.kubernetes.io/name=music-assistant
 More users are made in Settings -> Users. Home Assistant signs in through its
 own pairing once the integration is added (below).
 
-Setup-stage checks, before any activation step:
+Setup-stage checks (the state before any activation step; kept for a
+rebuild):
 
 ```bash
 kubectl -n music-assistant get pods
 ```
 
-Expect one pod, `music-assistant-...` `1/1 Running`. The PO token server is
-stopped (`replicas: 0`) until its own step.
+Expect one pod, `music-assistant-...` `1/1 Running`. The PO token server was
+stopped (`replicas: 0`) until its own pull request (setup step 4).
 
 ```bash
 kubectl -n music-assistant logs deploy/music-assistant -c music-assistant | grep 'guard:'
@@ -142,13 +149,22 @@ addresses (`<none>`), and no Ingress.
    flat network and reachable: the server must see the multicast on the node
    it runs on (the station's log prints the announce), and the station must
    reach the node on 8927 and 8097.
-4. **YouTube Music source.** First **The PO token helper**: its own pull
-   request after step 3 (`activation/music-assistant/README.md`, "The PO
-   token helper") starts it and admits the server only; until then it
-   is stopped. Then Settings -> Music -> Add a music source ->
-   YouTube Music. It needs YouTube Music Premium on the Google account (Free
-   and Premium Lite fail to add), the account's login cookie, and the PO token
-   server URL:
+4. **YouTube Music source.** The **PO token helper** runs first: its pull
+   request (`clusters/lab/music-assistant/pot-provider.yaml`, described in
+   `activation/music-assistant/README.md`, "The PO token helper") sets
+   `replicas: 1` and replaces the ingress lock with
+   `pot-provider-from-server`, which admits the server's node addresses
+   only. Check it once Flux has applied that merge:
+
+   ```bash
+   kubectl -n music-assistant get pods,svc,endpoints -l app.kubernetes.io/name=pot-provider
+   ```
+
+   Expect the `pot-provider-...` pod `1/1 Running`, its Service and an
+   endpoint with the pod's address. Then Settings -> Music -> Add a music
+   source -> YouTube Music. It needs YouTube Music Premium on the Google
+   account (Free and Premium Lite fail to add), the account's login cookie,
+   and the PO token server URL:
    - **Login Cookie** from an incognito window at music.youtube.com signed in:
      DevTools -> Network -> filter `/browse` -> reload -> the request ->
      Request Headers -> the whole `Cookie` value. It must contain

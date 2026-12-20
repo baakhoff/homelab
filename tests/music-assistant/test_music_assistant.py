@@ -459,23 +459,41 @@ def test_helper_stays_on_the_pod_network():
     assert baseline_violations(pot["spec"]["template"]["metadata"], spec) == []
 
 
-def test_helper_is_stopped_and_closed_until_its_own_step():
-    # Nothing calls the PO token helper before YouTube Music is set up, and its
-    # HTTP endpoint has no authentication: no running pod (so its Service has
-    # no endpoints), and no ingress to its pods should one ever run.
+POT_NODE_SOURCES = frozenset({
+    "10.42.0.0/32", "10.42.0.1/32",  # node02: flannel.1, cni0
+    "10.42.1.0/32", "10.42.1.1/32",  # node03
+    "10.42.2.0/32", "10.42.2.1/32",  # node04
+})
+
+
+def test_helper_runs_and_admits_only_the_node_addresses():
+    # The PO token helper runs once the YouTube Music source is set up. Its
+    # HTTP endpoint has no authentication, and the server that calls it is on
+    # the host network, so the single ingress policy admits port 4416 only,
+    # and only from the addresses the server's requests arrive under: the
+    # flannel.1 (.0) and cni0 (.1) address of each node it can run on. Pod
+    # addresses (from .2 up in those blocks) are not in the list.
     objs = objects(MA)
     pot = one(objs, "Deployment", "pot-provider")
-    assert pot["spec"]["replicas"] == 0
+    assert pot["spec"]["replicas"] == 1
     labels = pot["spec"]["template"]["metadata"]["labels"]
     assert labels == {"app.kubernetes.io/name": "pot-provider"}
     assert one(objs, "Service", "pot-provider")["spec"]["selector"] == labels
-    closed = one(objs, "NetworkPolicy", "pot-provider-no-ingress")
-    assert closed["metadata"]["namespace"] == NAMESPACE
-    assert closed["spec"]["podSelector"] == {"matchLabels": labels}
-    assert closed["spec"]["policyTypes"] == ["Ingress"]
-    assert "ingress" not in closed["spec"]
-    # no policy in the Flux root admits ingress to anything
-    assert not any(o["kind"] == "NetworkPolicy" and o["spec"].get("ingress") for _, o in objs)
+    assert not [o for _, o in objs if o["kind"] == "NetworkPolicy"
+                and o["metadata"]["name"] == "pot-provider-no-ingress"]
+    admitting = [o for _, o in objs if o["kind"] == "NetworkPolicy"
+                 and o["spec"].get("ingress")]
+    policy = one(objs, "NetworkPolicy", "pot-provider-from-server")
+    assert admitting == [policy]
+    assert policy["metadata"]["namespace"] == NAMESPACE
+    assert policy["spec"]["podSelector"] == {"matchLabels": labels}
+    assert policy["spec"]["policyTypes"] == ["Ingress"]
+    (rule,) = policy["spec"]["ingress"]
+    assert rule["ports"] == [{"protocol": "TCP", "port": 4416}]
+    assert len(rule["from"]) == len(POT_NODE_SOURCES)
+    assert all(set(b) == {"ipBlock"} and set(b["ipBlock"]) == {"cidr"}
+               for b in rule["from"])
+    assert {b["ipBlock"]["cidr"] for b in rule["from"]} == POT_NODE_SOURCES
     # no activation step starts, exposes or reopens it: each step's root keeps it stopped
     for step in STEP_DIRS:
         for name, obj in objects(step_tree(ROOT, step)):
@@ -485,14 +503,15 @@ def test_helper_is_stopped_and_closed_until_its_own_step():
     assert "pot-provider" not in (ACT / STEP_DIRS["host-network"] / "REMOVE").read_text()
 
 
-def test_docs_defer_the_helper_to_its_own_step():
+def test_docs_describe_the_started_helper_and_its_rule():
     act = section(ACT_README.read_text(), "The PO token helper")
-    for needed in ("replicas: 1", "pot-provider-no-ingress", "host network", "4416"):
+    for needed in ("replicas: 1", "pot-provider-from-server", "10.42.2.1",
+                   "10.42.2.0", "4416"):
         assert needed in act, needed
     svc = README.read_text()
-    assert "`pot-provider-...` `1/1 Running`" not in svc
+    assert "`pot-provider-...` pod `1/1 Running`" in svc
     assert "The PO token helper" in section(svc, "Setup, in this order")
-    assert "replicas: 0" in svc and "pot-provider-no-ingress" in svc
+    assert "replicas: 1" in svc and "pot-provider-from-server" in svc
     assert "cluster-only" not in ADR.read_text()
 
 
