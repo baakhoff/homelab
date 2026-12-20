@@ -2,8 +2,10 @@
 
 The house's music server: it searches the streaming sources added to it
 (YouTube Music among them), keeps a library and queues, and plays to the
-speakers on the LAN. The Yandex Station Mini 2 running Pulsar is one of those
-speakers - a Sendspin player, announced through mDNS.
+speakers on the LAN. Three Yandex stations running Pulsar (a Station Mini 2
+and two Station Lite) are among those speakers - Sendspin players, announced
+through mDNS or given by address. How the stations were converted:
+[docs/runbooks/voice-satellites.md](../../../docs/runbooks/voice-satellites.md).
 
 Once activated: at <https://music.lab.baakhoff.com>, and on Homepage under
 Play. The web page and the API share port 8095; players receive audio on 8097
@@ -143,12 +145,19 @@ addresses (`<none>`), and no Ingress.
 2. **Activation** - `activation/music-assistant/README.md`, steps 1 to 3.
    Everything below needs step 3: the host network for discovery, the
    Ingress for the URL.
-3. **The station as a player.** Music Assistant discovers Sendspin players
-   by itself; the Pulsar station announces `_sendspin._tcp` on the LAN. If no
-   "Яндекс Станция Мини 2" player appears, check that both are on the same
-   flat network and reachable: the server must see the multicast on the node
-   it runs on (the station's log prints the announce), and the station must
-   reach the node on 8927 and 8097.
+3. **The stations as players.** Music Assistant discovers Sendspin players
+   by itself; a Pulsar station announces `_sendspin._tcp` on the LAN (8928 on
+   the station). If a station's log says connected to the server but no
+   player appears in MA, set the Sendspin provider's log level to Debug and
+   read its log for `Ignoring disabled sendspin client: <id>`: MA keeps a
+   stored player record per Sendspin client id and drops a client whose
+   record is `enabled: false`. Enable the record under Settings -> Players ->
+   Status filter -> Disabled, restart Pulsar, and put the log level back to
+   Global. Then name the player, put it in the same HA area as its ESPHome
+   device, and turn on exposing the player to HA and to Assist. If
+   discovery finds nothing: both must be on the same flat network, the
+   server's node must see the multicast, and the station must reach the
+   node's 8927 and 8097.
 4. **YouTube Music source.** The **PO token helper** runs first: its pull
    request (`clusters/lab/music-assistant/pot-provider.yaml`, described in
    `activation/music-assistant/README.md`, "The PO token helper") sets
@@ -185,16 +194,42 @@ addresses (`<none>`), and no Ingress.
    entities; HA 2026.12.2+ plus the Pulsar integration adds the spoken music
    skills.
 
+6. **Voice control and music everywhere.** The spoken music phrases are
+   Pulsar's own local skills: its Settings -> Music wizard takes a playlist
+   (or the «Включи музыку» choice) per phrase - «Включи мою волну», «Включи
+   избранное», «Включи музыку» - and its player check wants the MA player in
+   the same HA area as the station and exposed to Assist; press Check again
+   after changing either. **Music on all stations at once** is a group:
+   Settings -> Players -> + Add group player, tick the stations (Sendspin
+   keeps them in sync), turn on Expose player to Home Assistant for the
+   group, then reload the Music Assistant integration in HA (Settings ->
+   Devices & services -> Music Assistant -> Reload) so the group's
+   `media_player` entity appears. In Pulsar's wizard the «Включи музыку
+   везде» step lists only HA `media_player` entities from the music_assistant
+   platform whose state attribute `mass_player_type` is `group` - Pulsar
+   reads Home Assistant's registry, not MA's API; a group missing there is
+   not exposed or HA was not reloaded. «Алиса, включи музыку везде» applies
+   the «Включи музыку» choice to that ready-made group; it does not create a
+   group or move the queue, and «стоп» stops the group. For requests Pulsar
+   does not know by heart, HA's **Model Context Protocol Client** integration
+   pointed at this server's `/mcp` endpoint and given to the conversation
+   agent lets the AI resolve them.
+
 ## Backup
 
-Staged. `backup-driver` has a RoleBinding in the namespace and the
-`restic-repo` Secret for it is in `clusters/lab/backup/`, encrypted, the
-owner's like every other one. The volume is not on the nightly list yet: a
-target whose Secret, RoleBinding or volume is not live fails, and after the
-retry pass fails the whole night's run. It joins `BACKUP_TARGETS` with the
-patch and checks in `activation/music-assistant/README.md` ("Backup
-enrolment"), after the admin account exists so the first snapshot has files
-in it.
+Enrolled. `backup-driver` has a RoleBinding in the namespace, the
+`restic-repo` Secret for it is in `clusters/lab/backup/`, encrypted, like
+every other one, and the volume is on the nightly list in `BACKUP_TARGETS`
+(`clusters/lab/backup/README.md`) next to the other targets. The enrolment
+steps and rollback are in `activation/music-assistant/README.md` ("Backup
+enrolment").
+
+The first run after enrolment wrote a snapshot of
+`/data/music-assistant/music-assistant-data` - 411 files, 14 directories,
+85.9 MiB - and a restore into a fresh `ceph-block` claim in the `backup`
+namespace (a `restic/restic` Job of that path and target) brought back the
+same 411 files and 85.9 MiB. So the snapshot is restorable, not merely
+written; a completed Job alone would prove neither.
 
 ## Things to know
 
