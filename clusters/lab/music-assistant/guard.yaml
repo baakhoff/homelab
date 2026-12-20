@@ -1,0 +1,198 @@
+# The guard that keeps Music Assistant's first-admin setup the owner's.
+#
+# Music Assistant makes the first account that completes its setup page the
+# admin, from any client that reaches the web port, for 15 minutes after each
+# start (2.11.1: controllers/webserver/controller.py:255,1546-1558,1660-1674).
+# The 15 minutes are a deadline, not access control. So in the setup stage
+# the web server listens on 127.0.0.1 only, and the owner reaches it through
+# `kubectl port-forward`, which connects to localhost inside the pod's network
+# namespace. No other client can reach a loopback listener.
+#
+# The server has no flag or variable for its listen address: it is the
+# `bind_ip` setting of its web server, stored in /data/settings.json
+# (core/webserver/values/bind_ip; controllers/config/core.py:240-263) and read
+# at start (controllers/webserver/controller.py:514-535). Nothing in the
+# setting's parsing limits it to listed options (music-assistant/models 1.1.264
+# config_entries.py:314-400). The guard writes that setting before the
+# server starts, as the init container, and checks the result as the probes:
+#
+#   seed     before the server starts: pin bind_ip to 127.0.0.1. A new install
+#            gets the same keys the server writes for one
+#            (controllers/config/controller.py:343-358), plus the pin.
+#   probe    the startup, readiness and liveness probe: port 8095 listens on
+#            loopback only, and /info answers there.
+#   release  the activation's init container (activation/music-assistant/):
+#            set bind_ip to 0.0.0.0, but only if an enabled admin account
+#            exists in /data/auth.db.
+#
+# Every doubt is a non-zero exit: the pod does not start, or is restarted,
+# instead of starting open. VERIFIED_IMAGE is the image these paths and keys
+# were read from; a new tag means reading them again (the test checks they
+# match).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: music-assistant-guard
+  namespace: music-assistant
+data:
+  guard.py: |
+    """Pin Music Assistant's web server to loopback until an admin exists."""
+    from __future__ import annotations
+
+    import ipaddress
+    import json
+    import os
+    import sys
+    import urllib.request
+
+    VERIFIED_IMAGE = "ghcr.io/music-assistant/server:2.11.1"
+    DATA = os.environ.get("MA_GUARD_DATA_DIR", "/data")
+    PROC_NET = os.environ.get("MA_GUARD_PROC_NET", "/proc/net")
+    PORT = int(os.environ.get("MA_GUARD_PORT", "8095"))
+    LOOPBACK = "127.0.0.1"
+    SETTINGS = os.path.join(DATA, "settings.json")
+    # What a new install marks done besides the player split
+    # (controllers/config/controller.py:346-358), by constant name.
+    NEW_INSTALL_MARKERS = (
+        "CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED",
+        "CONF_SENDSPIN_ONE_OUTPUT_MIGRATED",
+        "CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED",
+        "CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED",
+        "CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED",
+        "CONF_LOCAL_FILES_FILE_NAMES_MIGRATED",
+        "CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED",
+    )
+
+
+    def fail(message: str) -> None:
+        print(f"guard: {message}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+    def read_settings() -> dict | None:
+        if not os.path.exists(SETTINGS):
+            return None
+        try:
+            with open(SETTINGS, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as err:
+            fail(f"cannot read {SETTINGS}: {err}")
+        if not isinstance(data, dict):
+            fail(f"{SETTINGS} is not a JSON object")
+        return data
+
+
+    def webserver_values(data: dict) -> dict:
+        core = data.setdefault("core", {})
+        if not isinstance(core, dict):
+            fail("settings: core is not an object")
+        web = core.setdefault("webserver", {})
+        if not isinstance(web, dict):
+            fail("settings: core/webserver is not an object")
+        web.setdefault("domain", "webserver")
+        values = web.setdefault("values", {})
+        if not isinstance(values, dict):
+            fail("settings: core/webserver/values is not an object")
+        return values
+
+
+    def new_install() -> dict:
+        # The server's own names, from the image this runs in: if they moved,
+        # this stops here rather than writing a guess.
+        try:
+            from music_assistant import constants
+            from music_assistant.controllers.config.player_split import mark_player_split_done
+
+            data: dict = {}
+            mark_player_split_done(data)
+            for name in NEW_INSTALL_MARKERS:
+                data[getattr(constants, name)] = True
+        except (ImportError, AttributeError) as err:
+            fail(f"cannot build a new install's settings: {err}")
+        return data
+
+
+    def write_settings(data: dict) -> None:
+        tmp = SETTINGS + ".guard-tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SETTINGS)
+
+
+    def set_bind_ip(data: dict, address: str) -> None:
+        webserver_values(data)["bind_ip"] = address
+        write_settings(data)
+        written = read_settings()
+        if written is None or webserver_values(written).get("bind_ip") != address:
+            fail(f"bind_ip did not read back as {address}")
+
+
+    def seed() -> None:
+        data = read_settings()
+        if data is None:
+            if os.path.exists(SETTINGS + ".backup"):
+                # The server would start from the backup, whatever it binds.
+                fail("settings.json is missing but settings.json.backup exists; see the README")
+            data = new_install()
+        set_bind_ip(data, LOOPBACK)
+        print(f"guard: web server pinned to {LOOPBACK}")
+
+
+    def decode(addr_hex: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        raw = bytes.fromhex(addr_hex)
+        if len(raw) == 4:
+            return ipaddress.IPv4Address(raw[::-1])
+        # /proc/net/tcp6: four 32-bit words, each in host (little-endian) order
+        return ipaddress.IPv6Address(b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4)))
+
+
+    def is_loopback(ip) -> bool:
+        if ip.is_loopback:
+            return True
+        return ip.version == 6 and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback
+
+
+    def listeners(port: int) -> list:
+        found = []
+        for name, required in (("tcp", True), ("tcp6", False)):
+            path = os.path.join(PROC_NET, name)
+            try:
+                with open(path, encoding="ascii") as f:
+                    lines = f.read().splitlines()[1:]
+            except FileNotFoundError:
+                if required:
+                    fail(f"{path} is missing; cannot tell what listens")
+                continue
+            for line in lines:
+                fields = line.split()
+                if len(fields) < 4 or fields[3] != "0A":  # 0A: LISTEN
+                    continue
+                addr_hex, port_hex = fields[1].rsplit(":", 1)
+                if int(port_hex, 16) == port:
+                    found.append(decode(addr_hex))
+        return found
+
+
+    def probe() -> None:
+        found = listeners(PORT)
+        if not found:
+            fail(f"nothing listens on {PORT} yet")
+        wider = [str(ip) for ip in found if not is_loopback(ip)]
+        if wider:
+            fail(f"{PORT} listens beyond loopback: {', '.join(wider)}")
+        try:
+            with urllib.request.urlopen(f"http://{LOOPBACK}:{PORT}/info", timeout=5) as r:
+                if r.status != 200:
+                    fail(f"/info answered {r.status}")
+        except OSError as err:
+            fail(f"/info did not answer: {err}")
+
+
+    COMMANDS = {"seed": seed, "probe": probe}
+
+    if __name__ == "__main__":
+        if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
+            fail(f"usage: guard.py {{{'|'.join(COMMANDS)}}}")
+        COMMANDS[sys.argv[1]]()

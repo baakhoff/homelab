@@ -176,3 +176,270 @@ def test_helper_stays_on_the_pod_network():
     spec = pot["spec"]["template"]["spec"]
     assert not spec.get("hostNetwork")
     assert baseline_violations(pot["spec"]["template"]["metadata"], spec) == []
+
+
+# --- Setup stage: the first admin is the owner's ------------------------------------------
+
+import http.server  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+GUARD_CM = "music-assistant-guard"
+LOOPBACK = "127.0.0.1"
+# The keys Music Assistant 2.11.1 writes for a new installation
+# (music_assistant/controllers/config/controller.py:343-358, constants.py:129-146).
+NEW_INSTALL_CONSTANTS = {
+    "CONF_PLAYER_SPLIT_SESSION_ONLY": "player_split_session_only",
+    "CONF_PLAYER_SPLIT_TREE": "player_split_tree",
+    "CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED": "airplay_sync_adjust_sign_migrated",
+    "CONF_SENDSPIN_ONE_OUTPUT_MIGRATED": "sendspin_one_output_migrated",
+    "CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED": "cast_sendspin_static_delays_migrated",
+    "CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED": "smart_fades_below_recommended_migrated",
+    "CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED": "local_files_album_artist_migrated",
+    "CONF_LOCAL_FILES_FILE_NAMES_MIGRATED": "local_files_file_names_migrated",
+    "CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED": "local_files_folder_names_migrated",
+}
+STUB_PLAYER_SPLIT = '''
+from music_assistant.constants import CONF_PLAYER_SPLIT_SESSION_ONLY, CONF_PLAYER_SPLIT_TREE
+
+
+def mark_player_split_done(data):
+    data[CONF_PLAYER_SPLIT_SESSION_ONLY] = True
+    data[CONF_PLAYER_SPLIT_TREE] = True
+'''
+
+
+def guard_source(directory: Path = MA) -> str:
+    return one(objects(directory), "ConfigMap", GUARD_CM)["data"]["guard.py"]
+
+
+def make_stub(root: Path) -> None:
+    """A stand-in for the server's own modules, with its 2.11.1 names and values."""
+    pkg = root / "music_assistant"
+    (pkg / "controllers/config").mkdir(parents=True)
+    for d in (pkg, pkg / "controllers", pkg / "controllers/config"):
+        (d / "__init__.py").write_text("")
+    (pkg / "constants.py").write_text(
+        "".join(f"{k} = {v!r}\n" for k, v in NEW_INSTALL_CONSTANTS.items()))
+    (pkg / "controllers/config/player_split.py").write_text(STUB_PLAYER_SPLIT)
+
+
+@pytest.fixture
+def guard(tmp_path):
+    script = tmp_path / "guard.py"
+    script.write_text(guard_source())
+    data = tmp_path / "data"
+    data.mkdir()
+    stub = tmp_path / "stub"
+    make_stub(stub)
+
+    def run(*args, env=None, with_stub=True, source=None):
+        path = script
+        if source is not None:
+            path = tmp_path / "guard-other.py"
+            path.write_text(source)
+        full = {"PATH": os.environ.get("PATH", ""), "MA_GUARD_DATA_DIR": str(data)}
+        if with_stub:
+            full["PYTHONPATH"] = str(stub)
+        full.update(env or {})
+        return subprocess.run([sys.executable, "-B", str(path), *args], env=full,
+                              capture_output=True, text=True, timeout=60)
+
+    return SimpleNamespace(run=run, data=data, tmp=tmp_path,
+                           settings=data / "settings.json")
+
+
+def bind_ip(settings: Path):
+    return json.loads(settings.read_text())["core"]["webserver"]["values"]["bind_ip"]
+
+
+def test_seed_pins_a_new_install_to_loopback(guard):
+    r = guard.run("seed")
+    assert r.returncode == 0, r.stderr
+    data = json.loads(guard.settings.read_text())
+    assert data["core"]["webserver"]["domain"] == "webserver"
+    assert data["core"]["webserver"]["values"] == {"bind_ip": LOOPBACK}
+    # a new install, as the server itself would have written it
+    for key in NEW_INSTALL_CONSTANTS.values():
+        assert data[key] is True, key
+
+
+def test_seed_repins_an_existing_install_and_keeps_the_rest(guard):
+    before = {
+        "server_id": "abc", "providers": {"x": {"domain": "x"}},
+        "core": {"webserver": {"domain": "webserver",
+                               "values": {"bind_ip": "0.0.0.0", "bind_port": 8095}},
+                 "streams": {"domain": "streams", "values": {"bind_ip": "0.0.0.0"}}},
+    }
+    guard.settings.write_text(json.dumps(before))
+    r = guard.run("seed")
+    assert r.returncode == 0, r.stderr
+    after = json.loads(guard.settings.read_text())
+    assert after["core"]["webserver"]["values"] == {"bind_ip": LOOPBACK, "bind_port": 8095}
+    after["core"]["webserver"]["values"]["bind_ip"] = "0.0.0.0"
+    assert after == before
+    assert not list(guard.data.glob("*.guard-tmp"))
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"core": []}',
+                                     '{"core": {"webserver": "x"}}',
+                                     '{"core": {"webserver": {"values": []}}}'])
+def test_seed_refuses_settings_it_cannot_read(guard, content):
+    guard.settings.write_text(content)
+    r = guard.run("seed")
+    assert r.returncode != 0
+    assert guard.settings.read_text() == content
+
+
+def test_seed_refuses_when_only_the_backup_exists(guard):
+    # The server would start from settings.json.backup, whatever it binds.
+    backup = guard.data / "settings.json.backup"
+    backup.write_text('{"core": {"webserver": {"values": {"bind_ip": "0.0.0.0"}}}}')
+    r = guard.run("seed")
+    assert r.returncode != 0
+    assert not guard.settings.exists()
+
+
+def test_seed_fails_closed_without_the_servers_modules(guard):
+    r = guard.run("seed", with_stub=False)
+    assert r.returncode != 0
+    assert not guard.settings.exists()
+
+
+def test_unknown_or_missing_command_fails(guard):
+    assert guard.run().returncode != 0
+    assert guard.run("open-sesame").returncode != 0
+
+
+class _Info(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        code = 200 if self.path == "/info" else 404
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def info_server():
+    srv = http.server.HTTPServer((LOOPBACK, 0), _Info)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield srv.server_address[1]
+    srv.shutdown()
+    srv.server_close()
+
+
+def proc_net(tmp: Path, tcp: list[str], tcp6: list[str]) -> Path:
+    d = tmp / "net"
+    d.mkdir(exist_ok=True)
+    head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+    (d / "tcp").write_text(head + "".join(f"   {i}: {line}\n" for i, line in enumerate(tcp)))
+    (d / "tcp6").write_text(head + "".join(f"   {i}: {line}\n" for i, line in enumerate(tcp6)))
+    return d
+
+
+def entry(addr_hex: str, port: int, state: str = "0A") -> str:
+    return f"{addr_hex}:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  1000"
+
+
+V4_LOOPBACK = "0100007F"
+V4_ANY = "00000000"
+V4_POD = "0A2A0A0A"  # 10.10.42.10
+V6_ANY = "0" * 32
+V6_LOOPBACK = "00000000000000000000000001000000"
+
+
+@pytest.mark.parametrize("tcp,tcp6,ok", [
+    ([("lo", "0A")], [], True),
+    ([("lo", "0A"), ("pod", "06")], [], True),        # a TIME_WAIT is not a listener
+    ([], [("lo6", "0A")], True),
+    ([("any", "0A")], [], False),
+    ([("pod", "0A")], [], False),
+    ([("lo", "0A")], [("any6", "0A")], False),
+    ([], [], False),                                   # nothing listens: not ready
+])
+def test_probe_accepts_only_a_loopback_listener(guard, info_server, tcp, tcp6, ok):
+    addrs = {"lo": V4_LOOPBACK, "any": V4_ANY, "pod": V4_POD, "lo6": V6_LOOPBACK, "any6": V6_ANY}
+    net = proc_net(guard.tmp, [entry(addrs[a], info_server, s) for a, s in tcp],
+                   [entry(addrs[a], info_server, s) for a, s in tcp6])
+    r = guard.run("probe", env={"MA_GUARD_PROC_NET": str(net), "MA_GUARD_PORT": str(info_server)})
+    assert (r.returncode == 0) is ok, r.stderr
+
+
+def test_probe_fails_when_the_server_does_not_answer(guard):
+    # a listener the probe sees in /proc, but nothing serves /info on that port
+    with socket_free_port() as port:
+        net = proc_net(guard.tmp, [entry(V4_LOOPBACK, port)], [])
+        r = guard.run("probe", env={"MA_GUARD_PROC_NET": str(net), "MA_GUARD_PORT": str(port)})
+    assert r.returncode != 0
+
+
+class socket_free_port:  # noqa: N801
+    def __enter__(self):
+        import socket
+        s = socket.socket()
+        s.bind((LOOPBACK, 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        return self.port
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_guard_is_verified_for_the_pinned_image():
+    src = guard_source()
+    assert f'VERIFIED_IMAGE = "{IMAGE}"' in src
+    assert "PORT = int(os.environ.get(\"MA_GUARD_PORT\", \"8095\"))" in src
+
+
+def test_setup_stage_exposes_the_server_through_nothing():
+    objs = objects(MA)
+    for name, obj in objs:
+        assert obj["kind"] != "Ingress", name
+        if obj["kind"] == "Service":
+            assert obj["spec"].get("selector") != SERVER_LABEL, name
+            assert obj["metadata"]["name"] == "pot-provider", name
+
+
+def test_setup_stage_refuses_all_ingress_to_the_server_pod():
+    np = one(objects(MA), "NetworkPolicy", "setup-no-ingress")
+    assert np["metadata"]["namespace"] == NAMESPACE
+    assert np["spec"]["podSelector"] == {"matchLabels": SERVER_LABEL}
+    assert np["spec"]["policyTypes"] == ["Ingress"]
+    assert not np["spec"].get("ingress")
+
+
+def test_server_starts_only_after_the_guard_pins_loopback():
+    dep = server_deployment(objects(MA))
+    spec = dep["spec"]["template"]["spec"]
+    (init,) = spec["initContainers"]
+    assert init["name"] == "bind-loopback"
+    assert init["image"] == IMAGE
+    assert init["command"] == ["python", "/guard/guard.py", "seed"]
+    mounts = {m["mountPath"]: m for m in init["volumeMounts"]}
+    assert mounts["/data"]["name"] == "data"
+    assert mounts["/guard"]["name"] == "guard" and mounts["/guard"]["readOnly"] is True
+    vols = {v["name"]: v for v in spec["volumes"]}
+    assert vols["guard"]["configMap"]["name"] == GUARD_CM
+    assert "MA_GUARD_DATA_DIR" not in {e["name"] for e in init.get("env", [])}
+
+
+def test_setup_stage_probes_run_the_guard_inside_the_pod():
+    """kubelet's HTTP probes dial the pod IP, which a loopback server never answers."""
+    dep = server_deployment(objects(MA))
+    (server,) = dep["spec"]["template"]["spec"]["containers"]
+    for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+        p = server[probe]
+        assert set(p) & {"httpGet", "tcpSocket", "grpc"} == set(), probe
+        assert p["exec"]["command"] == ["python", "/guard/guard.py", "probe"], probe
+    assert {m["mountPath"] for m in server["volumeMounts"]} >= {"/data", "/guard"}
+    http_port = {p["name"]: p["containerPort"] for p in server["ports"]}["http"]
+    assert http_port == 8095

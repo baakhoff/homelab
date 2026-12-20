@@ -4,10 +4,12 @@
 # player.
 #
 # This is the setup stage (README, "Stages"): the pod is on the ordinary pod
-# network, which the namespace's Pod Security baseline admits. The host
-# network that player discovery needs (ADR 0013) comes with the activation
-# files in activation/music-assistant/, after the owner has made the admin
-# account.
+# network, which the namespace's Pod Security baseline admits, and its web
+# server listens on 127.0.0.1 only (guard.yaml), with no Service, no Ingress
+# and a NetworkPolicy refusing all ingress to it. The owner reaches it through
+# `kubectl port-forward` to make the admin account. The host network that
+# player discovery needs (ADR 0013) comes with the activation files in
+# activation/music-assistant/, once that account exists.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,6 +42,30 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # Pins the web server to 127.0.0.1 in /data/settings.json before the
+        # server reads it, on every start. Fails - and so holds the pod back -
+        # on any settings file it cannot read or write. Same image, so the
+        # guard's Python and the server's own modules are the ones it runs.
+        - name: bind-loopback
+          image: ghcr.io/music-assistant/server:2.11.1
+          command: ["python", "/guard/guard.py", "seed"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: guard
+              mountPath: /guard
+              readOnly: true
       containers:
         - name: music-assistant
           image: ghcr.io/music-assistant/server:2.11.1
@@ -61,26 +87,30 @@ spec:
               containerPort: 8095
             - name: stream
               containerPort: 8097
-          # The first start creates the database and runs its migrations; give
-          # it room before readiness counts. /info is the server's own
-          # unauthenticated info endpoint, the one the page asks before login.
+          # The kubelet's HTTP probes dial the pod IP, which a server on
+          # 127.0.0.1 never answers, so the probes run the guard inside the
+          # pod: port 8095 must listen on loopback only, and /info (the
+          # server's unauthenticated info endpoint) must answer there. A
+          # listener on any other address fails liveness and restarts the
+          # container. The first start creates the database and runs its
+          # migrations; the startup probe gives it room.
           startupProbe:
-            httpGet:
-              path: /info
-              port: http
+            exec:
+              command: ["python", "/guard/guard.py", "probe"]
             periodSeconds: 10
+            timeoutSeconds: 10
             failureThreshold: 30
           readinessProbe:
-            httpGet:
-              path: /info
-              port: http
+            exec:
+              command: ["python", "/guard/guard.py", "probe"]
             periodSeconds: 15
+            timeoutSeconds: 10
           livenessProbe:
-            httpGet:
-              path: /info
-              port: http
+            exec:
+              command: ["python", "/guard/guard.py", "probe"]
             periodSeconds: 30
-            failureThreshold: 4
+            timeoutSeconds: 10
+            failureThreshold: 2
           resources:
             requests:
               cpu: 100m
@@ -94,6 +124,9 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: guard
+              mountPath: /guard
+              readOnly: true
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -101,3 +134,6 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 1Gi
+        - name: guard
+          configMap:
+            name: music-assistant-guard
