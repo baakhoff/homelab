@@ -1450,18 +1450,47 @@ def test_image_check_runs_the_server_as_the_setup_deployment_does():
     assert 'server_env("setup")' in src and 'server_env("open")' in src
 
 
-# Which Deployment each stage's Flux root has, and the guard stage it declares.
-DEPLOYMENT_AT = {"setup": MA / "deployment.yaml", "admission": MA / "deployment.yaml",
-                 "pod-security": MA / "deployment.yaml",
-                 "host-network": step_tree(ROOT, "host-network") / "deployment.yaml"}
+# The guard stage the Flux root's Deployment declares at each STAGE marker.
+GUARD_STAGE_AT = {"setup": "setup", "admission": "setup", "pod-security": "setup",
+                  "host-network": "open"}
+STEP3_DEPLOYMENT = step_tree(ROOT, "host-network") / "deployment.yaml"
 
 
-def smoke_root(tmp_path: Path, marker: str, deployment: Path) -> Path:
-    """A Flux root with only a Deployment and its STAGE marker."""
+def guard_stage_entry(docs: list) -> dict:
+    (dep,) = [d for d in docs if d["kind"] == "Deployment"]
+    (server,) = [c for c in dep["spec"]["template"]["spec"]["containers"]
+                 if c["name"] == "music-assistant"]
+    (entry,) = [e for e in server["env"] if e["name"] == "MA_GUARD_STAGE"]
+    return entry
+
+
+def deployment_declaring(tmp_path: Path, guard_stage: str) -> Path:
+    """A server Deployment that declares `guard_stage`, whatever the Flux root's stage.
+
+    The real file where the tree has one: the Flux root's own, or step 3's for
+    `open`. Once step 3 has replaced the setup Deployment, a copy of the Flux
+    root's with only MA_GUARD_STAGE changed stands in for it."""
+    for real in (MA / "deployment.yaml", STEP3_DEPLOYMENT):
+        if real.exists():
+            docs = [d for d in yaml.safe_load_all(real.read_text()) if d]
+            if guard_stage_entry(docs)["value"] == guard_stage:
+                return real
+    docs = [d for d in yaml.safe_load_all((MA / "deployment.yaml").read_text()) if d]
+    guard_stage_entry(docs)["value"] = guard_stage
+    synthetic = tmp_path / f"deployment-{guard_stage}.yaml"
+    synthetic.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="utf-8")
+    return synthetic
+
+
+def smoke_root(tmp_path: Path, marker: str, guard_stage: str) -> Path:
+    """A Flux root with only its STAGE marker and a Deployment declaring `guard_stage`."""
+    source = deployment_declaring(tmp_path, guard_stage)
     root = tmp_path / "music-assistant"
     root.mkdir()
-    shutil.copyfile(deployment, root / "deployment.yaml")
+    shutil.copyfile(source, root / "deployment.yaml")
     (root / "STAGE").write_text(marker + "\n", encoding="utf-8")
+    docs = [d for d in yaml.safe_load_all((root / "deployment.yaml").read_text()) if d]
+    assert guard_stage_entry(docs)["value"] == guard_stage
     return root / "deployment.yaml"
 
 
@@ -1470,6 +1499,9 @@ def smoke_server_env():
 
 
 def test_image_check_takes_the_env_of_the_flux_root_as_it_is():
+    # the live Deployment must declare what its live marker needs
+    docs = [d for d in yaml.safe_load_all((MA / "deployment.yaml").read_text()) if d]
+    assert guard_stage_entry(docs)["value"] == GUARD_STAGE_AT[stage_of(ROOT)]
     server_env = smoke_server_env()
     for mode in ("setup", "open"):
         env = dict(a.split("=", 1) for a in server_env(mode)[1::2])
@@ -1478,7 +1510,7 @@ def test_image_check_takes_the_env_of_the_flux_root_as_it_is():
 
 @pytest.mark.parametrize("marker", STAGES)
 def test_image_check_runs_both_guard_modes_at_every_stage(tmp_path, marker):
-    deployment = smoke_root(tmp_path, marker, DEPLOYMENT_AT[marker])
+    deployment = smoke_root(tmp_path, marker, GUARD_STAGE_AT[marker])
     server_env = smoke_server_env()
     for mode in ("setup", "open"):
         args = server_env(mode, deployment)
@@ -1488,23 +1520,24 @@ def test_image_check_runs_both_guard_modes_at_every_stage(tmp_path, marker):
         assert env["PATH"] == GUARDED_PATH and env["HOME"] == "/data"
 
 
-@pytest.mark.parametrize("marker, deployment", [
-    ("setup", DEPLOYMENT_AT["host-network"]),
-    ("admission", DEPLOYMENT_AT["host-network"]),
-    ("pod-security", DEPLOYMENT_AT["host-network"]),
-    ("host-network", DEPLOYMENT_AT["setup"]),
-    ("activated", DEPLOYMENT_AT["setup"]),
-    ("", DEPLOYMENT_AT["setup"]),
+@pytest.mark.parametrize("marker, guard_stage", [
+    ("setup", "open"),
+    ("admission", "open"),
+    ("pod-security", "open"),
+    ("host-network", "setup"),
+    ("activated", "setup"),
+    ("", "setup"),
 ])
-def test_image_check_refuses_a_deployment_its_stage_does_not_declare(tmp_path, marker, deployment):
-    path = smoke_root(tmp_path, marker, deployment)
+def test_image_check_refuses_a_deployment_its_stage_does_not_declare(tmp_path, marker,
+                                                                     guard_stage):
+    path = smoke_root(tmp_path, marker, guard_stage)
     server_env = smoke_server_env()
     with pytest.raises(SystemExit, match="STAGE"):
         server_env("setup", path)
 
 
 def test_image_check_refuses_a_flux_root_without_its_stage(tmp_path):
-    path = smoke_root(tmp_path, "setup", DEPLOYMENT_AT["setup"])
+    path = smoke_root(tmp_path, "setup", "setup")
     path.with_name("STAGE").unlink()
     with pytest.raises(SystemExit, match="STAGE"):
         smoke_server_env()("setup", path)
