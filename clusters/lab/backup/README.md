@@ -165,13 +165,7 @@ whose loss would hurt most are written first:
 | 28 | `data/data-clickhouse-0` | the warehouse's history |
 | 29-30 | `agents/slot-2`, `agents/slot-3` | session transcripts and unpushed work |
 | 31 | `knowledge/data-postgres-0` | the knowledge base's documents, passages and sync state; Qdrant vectors are rebuilt from the sources |
-
-Staged, not on the list yet: `music-assistant/music-assistant-data`, Music
-Assistant's library, accounts and tokens, and play history. Its RoleBinding and
-`restic-repo` Secret are in place; the target joins `BACKUP_TARGETS` in a later
-change, once the owner has seen those, the volume and its data live
-(`clusters/lab/music-assistant/README.md`, "Stages"). Listing it before then
-would fail that target, and with it the night's run.
+| 32 | `music-assistant/music-assistant-data` | Music Assistant's library, accounts and tokens, and play history; caches can be fetched again |
 
 Firefly is near the front because the household's books cannot be rebuilt,
 and because an agent can now delete through the Firefly
