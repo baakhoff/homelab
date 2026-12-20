@@ -42,6 +42,7 @@ data:
     import ipaddress
     import json
     import os
+    import sqlite3
     import sys
     import urllib.request
 
@@ -190,7 +191,35 @@ data:
             fail(f"/info did not answer: {err}")
 
 
-    COMMANDS = {"seed": seed, "probe": probe}
+    def release() -> None:
+        # Open the server to every interface only if an enabled admin account
+        # exists, so the setup page (which answers only while no account
+        # exists, controllers/webserver/controller.py:1546-1558) is never open
+        # beyond loopback. Users table: controllers/webserver/auth.py:2124-2136;
+        # the Home Assistant system user does not count (auth.py:2381-2384).
+        data = read_settings()
+        if data is None:
+            fail(f"{SETTINGS} is missing: run the setup stage first")
+        db = os.path.join(DATA, "auth.db")
+        if not os.path.exists(db):
+            fail(f"{db} is missing: no admin account yet")
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+            try:
+                (admins,) = con.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1"
+                    " AND username != 'homeassistant_system'").fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error as err:
+            fail(f"cannot read the accounts in {db}: {err}")
+        if admins < 1:
+            fail("no enabled admin account yet: make it through the port-forward first")
+        set_bind_ip(data, "0.0.0.0")
+        print("guard: an admin exists; web server opened to all interfaces")
+
+
+    COMMANDS = {"seed": seed, "probe": probe, "release": release}
 
     if __name__ == "__main__":
         if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:

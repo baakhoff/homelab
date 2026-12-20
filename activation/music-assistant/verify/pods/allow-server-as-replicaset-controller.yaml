@@ -1,0 +1,36 @@
+# The server's pod as the ReplicaSet controller creates it: host network,
+# hardened. Must be admitted - but only with
+#   --as=system:serviceaccount:kube-system:replicaset-controller
+# (the same file without --as must be refused).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: allow-server-as-replicaset-controller
+  labels:
+    app.kubernetes.io/name: music-assistant
+  ownerReferences:
+    - apiVersion: apps/v1
+      kind: ReplicaSet
+      name: music-assistant-0000000000
+      uid: 00000000-0000-0000-0000-000000000000
+      controller: true
+spec:
+  automountServiceAccountToken: false
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: music-assistant
+      image: ghcr.io/music-assistant/server:2.11.1
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      ports:
+        - name: http
+          containerPort: 8095

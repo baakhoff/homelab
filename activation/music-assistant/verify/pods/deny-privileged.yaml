@@ -1,0 +1,15 @@
+# A restic-like pod with a privileged container. Must be refused.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deny-privileged
+  labels:
+    app.kubernetes.io/name: restic-backup
+spec:
+  restartPolicy: Never
+  containers:
+    - name: restic
+      image: restic/restic:0.19.1
+      command: ["true"]
+      securityContext:
+        privileged: true

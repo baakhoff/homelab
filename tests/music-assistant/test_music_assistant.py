@@ -526,3 +526,250 @@ def test_backup_readme_lists_the_volume_as_staged():
     assert f"| 32 | `{TARGET}` |" not in text
     staged = [p for p in text.split("\n\n") if TARGET in p]
     assert staged and all("staged" in p.lower() for p in staged), staged
+
+
+# --- Activation: the guard opens the server only once an admin exists ---------------------
+
+import sqlite3  # noqa: E402
+
+# The users table as Music Assistant 2.11.1 creates it
+# (controllers/webserver/auth.py:2124-2136).
+USERS_DDL = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, role TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '',
+    display_name TEXT, avatar_url TEXT, preferences json, player_filter json,
+    provider_filter json)
+"""
+
+
+def auth_db(data: Path, users: list[tuple[str, str, int]]) -> None:
+    con = sqlite3.connect(data / "auth.db")
+    con.execute(USERS_DDL)
+    con.executemany("INSERT INTO users (user_id, username, role, enabled) VALUES (?, ?, ?, ?)",
+                    [(f"id-{i}", u, r, e) for i, (u, r, e) in enumerate(users)])
+    con.commit()
+    con.close()
+
+
+def settings_pinned(guard) -> dict:
+    data = {"server_id": "abc", "core": {"webserver": {
+        "domain": "webserver", "values": {"bind_ip": LOOPBACK, "bind_port": 8095}}}}
+    guard.settings.write_text(json.dumps(data))
+    return data
+
+
+def test_release_opens_the_server_once_an_admin_exists(guard):
+    before = settings_pinned(guard)
+    auth_db(guard.data, [("homeassistant_system", "service", 1), ("owner", "admin", 1)])
+    r = guard.run("release")
+    assert r.returncode == 0, r.stderr
+    after = json.loads(guard.settings.read_text())
+    assert bind_ip(guard.settings) == "0.0.0.0"
+    after["core"]["webserver"]["values"]["bind_ip"] = LOOPBACK
+    assert after == before
+
+
+@pytest.mark.parametrize("users", [
+    [],
+    [("homeassistant_system", "service", 1)],
+    [("homeassistant_system", "admin", 1)],
+    [("owner", "admin", 0)],
+    [("guest", "user", 1), ("svc", "service", 1)],
+])
+def test_release_refuses_without_an_enabled_admin(guard, users):
+    settings_pinned(guard)
+    auth_db(guard.data, users)
+    r = guard.run("release")
+    assert r.returncode != 0
+    assert bind_ip(guard.settings) == LOOPBACK
+
+
+def test_release_refuses_without_a_database(guard):
+    settings_pinned(guard)
+    r = guard.run("release")
+    assert r.returncode != 0
+    assert bind_ip(guard.settings) == LOOPBACK
+    assert not (guard.data / "auth.db").exists()
+
+
+def test_release_refuses_a_database_without_users_table(guard):
+    settings_pinned(guard)
+    sqlite3.connect(guard.data / "auth.db").close()
+    assert guard.run("release").returncode != 0
+    assert bind_ip(guard.settings) == LOOPBACK
+
+
+@pytest.mark.parametrize("content", [None, "{not json", "[]"])
+def test_release_refuses_settings_it_cannot_read(guard, content):
+    auth_db(guard.data, [("owner", "admin", 1)])
+    if content is not None:
+        guard.settings.write_text(content)
+    r = guard.run("release")
+    assert r.returncode != 0
+    if content is None:
+        assert not guard.settings.exists()
+    else:
+        assert guard.settings.read_text() == content
+
+
+# --- Activation files: staged outside the Flux root ----------------------------------------
+
+ACT = ROOT / "activation/music-assistant"
+STEP1 = ACT / "step-1-admission/clusters/lab/music-assistant"
+STEP2 = ACT / "step-2-pod-security/clusters/lab/music-assistant"
+STEP3 = ACT / "step-3-host-network/clusters/lab/music-assistant"
+VERIFY = ACT / "verify/pods"
+POLICY = "music-assistant-pod-security"
+
+
+def test_activation_is_outside_flux():
+    sync = load(LAB / "flux-system/gotk-sync.yaml")
+    paths = [d["spec"]["path"] for d in sync if d["kind"] == "Kustomization"]
+    assert paths == ["./clusters/lab"]
+    assert not str(ACT.relative_to(ROOT)).startswith("clusters/")
+
+
+def test_admission_policy_is_scoped_and_fails_closed():
+    objs = objects(STEP1)
+    vap = one(objs, "ValidatingAdmissionPolicy", POLICY)
+    binding = one(objs, "ValidatingAdmissionPolicyBinding", POLICY)
+    only_here = {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}}
+    assert vap["spec"]["failurePolicy"] == "Fail"
+    assert vap["spec"]["matchConstraints"]["namespaceSelector"] == only_here
+    assert binding["spec"]["matchResources"]["namespaceSelector"] == only_here
+    assert binding["spec"]["policyName"] == POLICY
+    assert binding["spec"]["validationActions"] == ["Deny"]
+    rules = vap["spec"]["matchConstraints"]["resourceRules"]
+    assert {(tuple(r["resources"]), tuple(r["operations"])) for r in rules} == {
+        (("pods",), ("CREATE",)), (("pods/ephemeralcontainers",), ("UPDATE",))}
+    assert [o["kind"] for _, o in objs] == ["ValidatingAdmissionPolicy",
+                                             "ValidatingAdmissionPolicyBinding"]
+
+
+def test_admission_policy_covers_every_baseline_control():
+    vap = one(objects(STEP1), "ValidatingAdmissionPolicy", POLICY)
+    text = " ".join(v["expression"] for v in vap["spec"]["validations"])
+    for field in ("hostNetwork", "hostPID", "hostIPC", "privileged", "capabilities.add",
+                  "hostPath", "hostPort", "procMount", "seccompProfile", "appArmorProfile",
+                  "container.apparmor.security.beta.kubernetes.io/", "seLinuxOptions",
+                  "sysctls", "hostProcess"):
+        assert field in text, field
+    for cap in BASELINE_CAPS:
+        assert f"'{cap}'" in text, cap
+    for sysctl in BASELINE_SYSCTLS:
+        assert f"'{sysctl}'" in text, sysctl
+    variables = {v["name"]: v["expression"] for v in vap["spec"]["variables"]}
+    server = variables["isServer"]
+    assert "system:serviceaccount:kube-system:replicaset-controller" in server
+    assert "r.kind == 'ReplicaSet'" in server and "startsWith('music-assistant-')" in server
+    assert "Job" not in server
+    # Containers and ephemeral containers are different CEL types: never one list.
+    assert "ephemeralContainers" not in variables["containers"]
+
+
+def test_pod_security_moves_to_the_policy_only_in_this_namespace():
+    (ns,) = load(STEP2 / "namespace.yaml")
+    labels = ns["metadata"]["labels"]
+    assert ns["metadata"]["name"] == NAMESPACE
+    assert labels["pod-security.kubernetes.io/enforce"] == "privileged"
+    assert labels["pod-security.kubernetes.io/warn"] == "baseline"
+    assert labels["pod-security.kubernetes.io/audit"] == "baseline"
+    assert [p.name for p in STEP2.iterdir()] == ["namespace.yaml"]
+
+
+def test_host_network_server_keeps_its_hardening():
+    dep = one(objects(STEP3), "Deployment", "music-assistant")
+    current = server_deployment(objects(MA))
+    meta, spec = dep["spec"]["template"]["metadata"], dep["spec"]["template"]["spec"]
+    assert dep["spec"]["selector"] == current["spec"]["selector"]
+    assert meta["labels"] == SERVER_LABEL
+    assert spec["hostNetwork"] is True
+    assert spec["dnsPolicy"] == "ClusterFirstWithHostNet"
+    # baseline, except for the host network itself
+    assert baseline_violations(meta, spec) == ["hostNetwork"]
+    assert spec["automountServiceAccountToken"] is False
+    assert spec["securityContext"] == current["spec"]["template"]["spec"]["securityContext"]
+    for c in containers(spec):
+        assert c["image"] == IMAGE
+        assert c["securityContext"] == {"allowPrivilegeEscalation": False,
+                                        "capabilities": {"drop": ["ALL"]}}
+    assert all({"persistentVolumeClaim", "emptyDir", "configMap"} & set(v) for v in spec["volumes"])
+    claims = [v["persistentVolumeClaim"]["claimName"] for v in spec["volumes"]
+              if "persistentVolumeClaim" in v]
+    assert claims == ["music-assistant-data"]
+
+
+def test_host_network_server_opens_only_after_the_admin_check():
+    spec = one(objects(STEP3), "Deployment", "music-assistant")["spec"]["template"]["spec"]
+    (init,) = spec["initContainers"]
+    assert init["command"] == ["python", "/guard/guard.py", "release"]
+    assert init["image"] == IMAGE
+    assert {m["mountPath"] for m in init["volumeMounts"]} == {"/data", "/guard"}
+    assert "release" in guard_source()
+
+
+def test_host_network_server_declares_its_lan_ports():
+    spec = one(objects(STEP3), "Deployment", "music-assistant")["spec"]["template"]["spec"]
+    (server,) = spec["containers"]
+    ports = {p["name"]: p["containerPort"] for p in server["ports"]}
+    # web 8095, stream 8097 (streams/constants.py:385), Sendspin 8927
+    # (providers/sendspin/constants.py:47), all Music Assistant 2.11.1 defaults
+    assert ports == {"http": 8095, "stream": 8097, "sendspin": 8927}
+    assert not any(p.get("hostPort") for p in server["ports"])
+
+
+def test_step_3_routes_to_the_server_and_lifts_the_setup_lock():
+    objs = objects(STEP3)
+    svc = one(objs, "Service", "music-assistant")
+    assert svc["spec"]["selector"] == SERVER_LABEL
+    ing = one(objs, "Ingress", "music-assistant")
+    (rule,) = ing["spec"]["rules"]
+    assert rule["host"] == "music.lab.baakhoff.com"
+    remove = (ACT / "step-3-host-network/REMOVE").read_text().split()
+    assert remove == ["clusters/lab/music-assistant/networkpolicy-setup-no-ingress.yaml"]
+    assert (ROOT / remove[0]).is_file()
+    for _, obj in objs:
+        assert obj["metadata"].get("namespace") == NAMESPACE
+
+
+def test_step_files_mirror_paths_in_the_flux_root():
+    for step in ("step-1-admission", "step-2-pod-security", "step-3-host-network"):
+        for f in (ACT / step / "clusters").rglob("*.yaml"):
+            target = ROOT / f.relative_to(ACT / step)
+            assert target.parent == MA, f
+
+
+def test_backup_enrolment_patch_applies_and_only_enrols():
+    patch = ACT / "backup/backup-target.patch"
+    r = subprocess.run(["git", "apply", "--check", str(patch)], cwd=ROOT,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    added = sorted(l[1:] for l in patch.read_text().splitlines()
+                   if l.startswith("+") and not l.startswith("+++"))
+    assert added == sorted([
+        "                    music-assistant/music-assistant-data",
+        "| 32 | `music-assistant/music-assistant-data` | Music Assistant's library, accounts "
+        "and tokens, and play history; caches can be fetched again |"])
+
+
+@pytest.mark.parametrize("path", sorted(VERIFY.glob("*.yaml")), ids=lambda p: p.name)
+def test_verify_pods_match_what_baseline_says(path):
+    (pod,) = load(path)
+    assert pod["kind"] == "Pod" and "namespace" not in pod["metadata"]
+    assert pod["metadata"]["name"] == path.stem
+    found = baseline_violations(pod["metadata"], pod["spec"])
+    if path.stem.startswith("allow-restic"):
+        assert found == []
+    elif path.stem == "allow-server-as-replicaset-controller":
+        assert found == ["hostNetwork"]
+    else:
+        assert path.stem.startswith("deny-")
+
+
+def test_verify_pods_cover_the_exception_and_its_limits():
+    names = {p.stem for p in VERIFY.glob("*.yaml")}
+    assert names == {
+        "allow-restic-root", "allow-restic-uid-1000", "allow-server-as-replicaset-controller",
+        "deny-server-not-hardened", "deny-host-network-job-pod", "deny-privileged",
+        "deny-host-path", "deny-added-capability"}

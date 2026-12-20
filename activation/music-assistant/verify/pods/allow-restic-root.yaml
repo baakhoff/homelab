@@ -1,0 +1,17 @@
+# The backup's restic Job pod as the driver writes it by default: root, no
+# seccomp profile (driver-script.yaml). Must be admitted.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: allow-restic-root
+  labels:
+    app.kubernetes.io/name: restic-backup
+    app.kubernetes.io/part-of: backup
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsUser: 0
+  containers:
+    - name: restic
+      image: restic/restic:0.19.1
+      command: ["true"]

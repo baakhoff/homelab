@@ -1,0 +1,14 @@
+# A pod adding a capability beyond baseline's list. Must be refused.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deny-added-capability
+spec:
+  restartPolicy: Never
+  containers:
+    - name: restic
+      image: restic/restic:0.19.1
+      command: ["true"]
+      securityContext:
+        capabilities:
+          add: [SYS_ADMIN]
