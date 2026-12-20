@@ -12,6 +12,7 @@ stages exist: `clusters/lab/music-assistant/README.md`, "Stages", and ADR 0013.
 | 2 | `step-2-pod-security/` | the namespace's Pod Security enforce label becomes `privileged`; baseline stays as warn and audit, and the policy enforces |
 | 3 | `step-3-host-network/` | the server moves to the host network and opens its web server to the LAN while an admin exists; Service and Ingress come back; the setup stage's ingress lock goes (`step-3-host-network/REMOVE`) |
 | backup | `backup/backup-target.patch` | the volume joins `BACKUP_TARGETS`. Independent of steps 1-3 |
+| helper | none yet | the PO token helper stays stopped at every step; starting it is its own later pull request ("The PO token helper") |
 
 Each step also copies its `STAGE` file, so `clusters/lab/music-assistant/STAGE`
 always names the step the Flux root is at: `setup`, `admission`,
@@ -202,6 +203,31 @@ step 3.
 
 Rollback: revert the step-3 pull request. The setup-stage pod pins the server
 to loopback again at its next start.
+
+## The PO token helper
+
+`pot-provider` (`clusters/lab/music-assistant/pot-provider.yaml`) ships with
+`replicas: 0`, so its Service has no endpoints, and
+`pot-provider-no-ingress` refuses all ingress to its pods. That holds at every
+step above: none of them changes it. Its HTTP endpoint on port 4416 has no
+authentication, and only the YouTube Music source calls it, so it stays
+stopped until that source is added. No file for starting it ships yet.
+
+Starting it is its own pull request, after step 3 and its checks, with
+`replicas: 1` and a policy that replaces `pot-provider-no-ingress` and admits
+the server alone. Before that pull request, work out and write down:
+
+- **What address the server's requests come from.** From step 3 the server is
+  on the host network: it has no pod a NetworkPolicy can select, and its
+  requests reach the helper from an address of the node it runs on. Which
+  one (the node's LAN address or its pod-network gateway) is not verified;
+  check it live before writing the rule.
+- **What else that rule admits.** An address rule admits every host-network
+  pod and process on those nodes, not only the server. Name them, and keep
+  the rule to the nodes the server can run on.
+- **That the rule holds.** After the merge, the server's YouTube Music source
+  gets a token, and an ordinary pod in another namespace and one in this
+  namespace both time out on port 4416.
 
 ## Backup enrolment
 

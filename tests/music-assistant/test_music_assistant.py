@@ -459,6 +459,43 @@ def test_helper_stays_on_the_pod_network():
     assert baseline_violations(pot["spec"]["template"]["metadata"], spec) == []
 
 
+def test_helper_is_stopped_and_closed_until_its_own_step():
+    # Nothing calls the PO token helper before YouTube Music is set up, and its
+    # HTTP endpoint has no authentication: no running pod (so its Service has
+    # no endpoints), and no ingress to its pods should one ever run.
+    objs = objects(MA)
+    pot = one(objs, "Deployment", "pot-provider")
+    assert pot["spec"]["replicas"] == 0
+    labels = pot["spec"]["template"]["metadata"]["labels"]
+    assert labels == {"app.kubernetes.io/name": "pot-provider"}
+    assert one(objs, "Service", "pot-provider")["spec"]["selector"] == labels
+    closed = one(objs, "NetworkPolicy", "pot-provider-no-ingress")
+    assert closed["metadata"]["namespace"] == NAMESPACE
+    assert closed["spec"]["podSelector"] == {"matchLabels": labels}
+    assert closed["spec"]["policyTypes"] == ["Ingress"]
+    assert "ingress" not in closed["spec"]
+    # no policy in the Flux root admits ingress to anything
+    assert not any(o["kind"] == "NetworkPolicy" and o["spec"].get("ingress") for _, o in objs)
+    # no activation step starts, exposes or reopens it: each step's root keeps it stopped
+    for step in STEP_DIRS:
+        for name, obj in objects(step_tree(ROOT, step)):
+            assert name != "pot-provider.yaml", step
+            assert "pot-provider" not in obj["metadata"]["name"], step
+            assert obj["kind"] != "NetworkPolicy", step
+    assert "pot-provider" not in (ACT / STEP_DIRS["host-network"] / "REMOVE").read_text()
+
+
+def test_docs_defer_the_helper_to_its_own_step():
+    act = section(ACT_README.read_text(), "The PO token helper")
+    for needed in ("replicas: 1", "pot-provider-no-ingress", "host network", "4416"):
+        assert needed in act, needed
+    svc = README.read_text()
+    assert "`pot-provider-...` `1/1 Running`" not in svc
+    assert "The PO token helper" in section(svc, "Setup, in this order")
+    assert "replicas: 0" in svc and "pot-provider-no-ingress" in svc
+    assert "cluster-only" not in ADR.read_text()
+
+
 def guard_volume_ok(spec: dict) -> None:
     (vol,) = [v for v in spec["volumes"] if v["name"] == "guard"]
     cm = vol["configMap"]

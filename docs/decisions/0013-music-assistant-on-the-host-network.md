@@ -80,7 +80,12 @@ network, in stages (the service README, "Stages"):
   and 8927 (Sendspin) bind on the node it is scheduled on. Nothing else in
   the lab uses them.
 - **The PO token server** the YouTube Music source needs runs as a normal pod
-  in the same namespace, so its unauthenticated HTTP port is cluster-only.
+  in the same namespace, never on the host network, where its unauthenticated
+  HTTP port would be on the node's LAN address. It ships stopped with all
+  ingress to it refused; starting it is a later step that admits the server
+  alone. Once the server is on the host network a NetworkPolicy can only name
+  it by node address, which admits every host-network process on that node,
+  so the step must check what its rule admits before use.
 - **Not `restricted`**, at any stage: besides the host network, the backup's
   restic worker runs as root in namespaces not listed in
   `RESTIC_NONROOT_NAMESPACES`, as here. Moving this namespace to restricted

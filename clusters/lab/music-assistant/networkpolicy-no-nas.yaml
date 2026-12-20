@@ -1,6 +1,7 @@
 # No pod here reaches the NAS; everything else stays as open as before.
 #
-# The policy applies to every pod here: the pot-provider pod, the backup's
+# The policy applies to every pod here: the pot-provider pod (once its own
+# step starts it), the backup's
 # restic Job pods and, in the setup stage (STAGE), the Music Assistant pod.
 # From activation step 3 that pod is on the host network (ADR 0013), where no
 # NetworkPolicy applies at all: it reaches the LAN the node does, the NAS

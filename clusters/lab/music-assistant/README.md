@@ -65,8 +65,10 @@ is refused by the namespace's Pod Security baseline.
   change outside this namespace.
 - **The PO token server** (`pot-provider.yaml`), a second Deployment in the
   pod network. The YouTube Music source asks it for Google's proof-of-origin
-  tokens; it is stateless, has no Ingress, and stays in the pod network
-  because the endpoint is unauthenticated.
+  tokens; it is stateless and has no Ingress. Its endpoint is
+  unauthenticated, so it ships stopped (`replicas: 0`, no Service endpoints)
+  with `pot-provider-no-ingress` refusing all ingress to its pods, until its
+  own step after activation (setup step 4 below).
 - **The volume** `music-assistant-data` (10Gi, `ceph-block`) holds everything:
   the settings, the database, accounts and tokens, and the caches under
   `/data/.cache`.
@@ -109,7 +111,8 @@ Setup-stage checks, before any activation step:
 kubectl -n music-assistant get pods
 ```
 
-Expect `music-assistant-...` `1/1 Running` and `pot-provider-...` `1/1 Running`.
+Expect one pod, `music-assistant-...` `1/1 Running`. The PO token server is
+stopped (`replicas: 0`) until its own step.
 
 ```bash
 kubectl -n music-assistant logs deploy/music-assistant -c music-assistant | grep 'guard:'
@@ -121,10 +124,11 @@ and the container restarting means the server tried to listen elsewhere:
 send the log back.
 
 ```bash
-kubectl -n music-assistant get svc,ingress
+kubectl -n music-assistant get svc,ingress,endpoints
 ```
 
-Expect only `service/pot-provider`.
+Expect only `service/pot-provider` and `endpoints/pot-provider` with no
+addresses (`<none>`), and no Ingress.
 
 ## Setup, in this order
 
@@ -138,7 +142,10 @@ Expect only `service/pot-provider`.
    flat network and reachable: the server must see the multicast on the node
    it runs on (the station's log prints the announce), and the station must
    reach the node on 8927 and 8097.
-4. **YouTube Music source.** Settings -> Music -> Add a music source ->
+4. **YouTube Music source.** First **The PO token helper**: its own pull
+   request after step 3 (`activation/music-assistant/README.md`, "The PO
+   token helper") starts it and admits the server only; until then it
+   is stopped. Then Settings -> Music -> Add a music source ->
    YouTube Music. It needs YouTube Music Premium on the Google account (Free
    and Premium Lite fail to add), the account's login cookie, and the PO token
    server URL:

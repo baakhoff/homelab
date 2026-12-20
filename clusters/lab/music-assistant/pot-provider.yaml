@@ -2,22 +2,26 @@
 # will not hand out playable streams without a token its player would have
 # produced, and this small Node service generates them for Music Assistant.
 # The source asks it at http://pot-provider.music-assistant.svc.cluster.local:4416
-# (the "PO Token server" setting); nothing else calls it, and it has no
-# Ingress. Stateless: a restart costs nothing, so there is no volume and no
-# backup entry.
+# (the "PO token server" setting). Stateless: a restart costs nothing, so
+# there is no volume and no backup entry.
+#
+# Stopped until YouTube Music is added: `replicas: 0`, so its Service has no
+# endpoints, and `pot-provider-no-ingress` below refuses all ingress to its
+# pods. Its HTTP endpoint has no authentication at all, and nothing calls it
+# before then. Starting it is its own later step, after activation step 3,
+# with a policy that admits the server only and checks that other pods are
+# refused (activation/music-assistant/README.md, "The PO token helper").
 #
 # Its own pod rather than a container beside the server: the server moves to
-# the host network at activation step 3, and this HTTP endpoint has no
-# authentication at all - a LAN-reachable one would let anyone generate tokens
-# on the node's address.
-# In the pod network only the cluster can reach it.
+# the host network at activation step 3, where a container beside it would
+# serve this endpoint on the node's LAN address.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: pot-provider
   namespace: music-assistant
 spec:
-  replicas: 1
+  replicas: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: pot-provider
@@ -77,3 +81,16 @@ spec:
     - name: http
       port: 4416
       targetPort: http
+---
+# No ingress to the helper's pods from anywhere: the default for every stage
+# until its own step replaces this with an allow for the server alone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pot-provider-no-ingress
+  namespace: music-assistant
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pot-provider
+  policyTypes: [Ingress]
