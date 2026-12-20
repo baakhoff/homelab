@@ -168,8 +168,9 @@ with all ingress refused, and moves to the host network in a later step
 (`activation/music-assistant/`). Then no NetworkPolicy applies to it, it
 reaches the NAS the way its node does, and it takes ports 8095, 8097 and
 8927 on its node. The `no-nas` policy in its namespace selects every other pod
-there: the PO token server (stopped until its own step, all ingress to it
-refused) and the backup's restic Job pods.
+there: the PO token server (port 4416, ingress only from the `.0`/`.1` of
+each node's pod-network block - the addresses the server's requests arrive
+under) and the backup's restic Job pods.
 
 ## Names instead of addresses
 

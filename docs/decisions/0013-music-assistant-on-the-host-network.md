@@ -81,11 +81,13 @@ network, in stages (the service README, "Stages"):
   the lab uses them.
 - **The PO token server** the YouTube Music source needs runs as a normal pod
   in the same namespace, never on the host network, where its unauthenticated
-  HTTP port would be on the node's LAN address. It ships stopped with all
-  ingress to it refused; starting it is a later step that admits the server
-  alone. Once the server is on the host network a NetworkPolicy can only name
-  it by node address, which admits every host-network process on that node,
-  so the step must check what its rule admits before use.
+  HTTP port would be on the node's LAN address. It is held stopped with all
+  ingress refused until its own step starts it (`replicas: 1`). The server is
+  on the host network by then, so a NetworkPolicy cannot name it by pod: the
+  rule admits the six node pod-network addresses the server's requests arrive
+  from (each node's flannel.1 `.0` and cni0 `.1`, measured live), port 4416
+  only. That also admits every host-network pod and node process on those
+  nodes on that port - kubelet's probes included - and nothing else.
 - **Not `restricted`**, at any stage: besides the host network, the backup's
   restic worker runs as root in namespaces not listed in
   `RESTIC_NONROOT_NAMESPACES`, as here. Moving this namespace to restricted
