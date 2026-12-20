@@ -1,0 +1,41 @@
+# No tls: block - the controller serves the lab wildcard as its default
+# certificate, so this gets HTTPS without naming a Secret, like every other
+# Ingress here.
+#
+# No oauth2-proxy gate, and that is deliberate: Music Assistant has accounts
+# of its own (a username and a password, or a Home Assistant sign-in) and a
+# token API that the phone app and the Home Assistant integration use. A
+# cookie gate would answer both with a login page they cannot pass, and
+# Music Assistant speaks no OIDC to put Pocket ID in front natively. So, like
+# Immich and Paperless, the host is reachable and the app's own login is the
+# lock.
+#
+# Added at activation step 3, after the owner made the admin account through
+# a port-forward: by then the server's setup page refuses (an account
+# exists), and the guard starts the server on the LAN only while one does.
+# This is also the URL Home Assistant pairs with: its integration opens
+# <url>/login in the browser, so the URL must work from the browser too.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: music-assistant
+  namespace: music-assistant
+  annotations:
+    gethomepage.dev/enabled: "true"
+    gethomepage.dev/name: Music Assistant
+    gethomepage.dev/group: Play
+    gethomepage.dev/icon: mdi-music
+    gethomepage.dev/description: Music from streaming services to the speakers
+    gethomepage.dev/href: https://music.lab.baakhoff.com
+spec:
+  rules:
+    - host: music.lab.baakhoff.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: music-assistant
+                port:
+                  number: 80
