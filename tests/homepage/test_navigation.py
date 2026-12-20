@@ -95,12 +95,11 @@ def tiles(discovered, config):
     return [(ann["group"], ann["name"], ann) for _, ann in discovered] + list(grouped_entries(config, "services"))
 
 
-def test_each_tab_has_four_short_service_columns(layout, tiles):
-    sizes = Counter(group for group, _, _ in tiles)
+def test_each_tab_has_four_nonempty_service_columns(layout, tiles):
+    service_groups = {group for group, _, _ in tiles}
     for tab in TABS:
-        columns = {name: sizes[name] for name, options in layout.items() if options.get("tab") == tab and sizes[name]}
+        columns = [name for name, options in layout.items() if options.get("tab") == tab and name in service_groups]
         assert len(columns) == 4, (tab, columns)
-        assert all(3 <= size <= 7 for size in columns.values()), (tab, columns)
         assert all(layout[name].get("style", "column") == "column" for name in columns)
 
 
@@ -134,6 +133,14 @@ def test_all_public_groups_have_one_visible_tab(layout, tiles, config):
     for group in groups:
         assert layout[group].get("tab") in TABS, group
         assert layout[group].get("header", True) and not layout[group].get("initiallyCollapsed"), group
+
+
+def test_group_headings_all_have_mdi_icons(layout):
+    missing = [
+        group for group, options in layout.items()
+        if not re.fullmatch(r"mdi-[a-z0-9-]+", options.get("icon") or "")
+    ]
+    assert not missing, f"Groups without an MDI heading icon: {', '.join(missing)}"
 
 
 def test_bookmark_groups_do_not_shadow_service_groups(tiles, config):

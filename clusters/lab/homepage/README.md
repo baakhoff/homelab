@@ -7,7 +7,7 @@ Homepage is the start page for household apps and lab operations. Both tabs use 
 | **Everyday** | **Home** (household services), **Play** (music and games), **Library** (photos, documents, maps, and saved content), **Tools** (utilities) |
 | **Ops** | **Platform** (infrastructure), **Monitoring** (dashboards and alerts), **Data** (warehouse and pipelines), **Development** (code and automation), **Elsewhere** (bookmarks) |
 
-Service cards use Homepage's native compact `hairline` style. The service groups fit one column on phones, two from 48rem, and four from 80rem, so each tab's four service groups fill a row on wide screens. **Elsewhere** is a separate, compact bookmark row, with two links side by side from 48rem. The stylesheet uses the bundled Homepage markup; it does not add scripts or load assets. Tabs and links remain keyboard operable with visible focus, and the stylesheet respects reduced-motion preferences.
+Service cards use Homepage's native `hairline` style for a thin border. The service groups fit one column on phones, two from 48rem, and four from 80rem, so each tab's four service groups fill a row on wide screens. **Elsewhere** is a separate, compact bookmark row, with two links side by side from 48rem. The stylesheet uses the bundled Homepage markup; it does not add scripts or load assets. Tabs and links remain keyboard operable with visible focus, and the stylesheet respects reduced-motion preferences.
 
 ## Updating the dashboard
 
@@ -16,7 +16,7 @@ Service cards use Homepage's native compact `hairline` style. The service groups
 - If a chart starts defining Homepage Ingress annotations in a non-Ingress manifest, include that specific file in the embedded-source list in `tests/homepage/test_navigation.py`. The tests check public files only.
 - When changing ConfigMap data, also bump `homepage.lab/config-revision` on the Deployment's pod template. Files mounted using `subPath` require a new pod to pick up ConfigMap changes.
 
-From the repository root, check the config and public Ingress placement without a cluster:
+The Homepage tests are local only; CI does not run them. From the repository root, check the config and public Ingress placement without a cluster:
 
 ```sh
 uv run --offline --no-project --python 3.13 \

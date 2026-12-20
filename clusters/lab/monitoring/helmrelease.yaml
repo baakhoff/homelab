@@ -428,23 +428,10 @@ spec:
 
       # No tls block and no ingressClassName: ingress-nginx is the default
       # class and serves the lab wildcard as its default certificate.
-      #
-      # THE HOSTNAME IS THE SAME AS NODE01'S, and that is the migration
-      # working as designed rather than a collision. Both clusters hold a
-      # valid certificate for `*.lab.baakhoff.com`; what decides which one you
-      # reach is DNS, and today the wildcard still points at node01. This
-      # Ingress is live and serving the moment an explicit A record for
-      # grafana.lab.baakhoff.com appears pointing here - and the rollback is
-      # deleting that one record. See clusters/lab/ingress-nginx/certificate.yaml.
       ingress:
         enabled: true
         # Discovered by Homepage. href given explicitly because there is no tls
         # block here, so it would otherwise be inferred as http:// and redirect.
-        #
-        # Homepage itself is still on node01 and does not read this cluster, so
-        # these annotations do nothing yet. They stay because the alternative
-        # is remembering to add them during whichever change moves Homepage,
-        # and a card that appears by itself then is the point of annotations.
         annotations:
           gethomepage.dev/enabled: "true"
           gethomepage.dev/name: Grafana

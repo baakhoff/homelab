@@ -43,6 +43,7 @@ data:
         icon: mdi-gamepad-variant
       Library:
         tab: Everyday
+        icon: mdi-bookshelf
       Tools:
         tab: Everyday
         icon: mdi-toolbox
@@ -51,11 +52,13 @@ data:
         icon: mdi-server
       Monitoring:
         tab: Ops
+        icon: mdi-chart-line
       Data:
         tab: Ops
         icon: mdi-database
       Development:
         tab: Ops
+        icon: mdi-code-tags
       Elsewhere:
         tab: Ops
         icon: mdi-link-variant
