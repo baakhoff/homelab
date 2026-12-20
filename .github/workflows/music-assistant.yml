@@ -1,6 +1,10 @@
 # Checks Music Assistant's manifests, staged activation files, guard script
-# and docs: pod admission, the owner-only first setup, backup staging and the
-# documented ports and URLs. Static: it does not talk to a cluster.
+# and docs: pod admission, the owner-only first setup, the stage marker,
+# backup staging and the documented ports and URLs (job `test`, static: it
+# does not talk to a cluster). Then runs the guard against the real server
+# image (job `image`): unprivileged, disposable containers on an internal
+# Docker network, no published ports, no repository credentials, synthetic
+# data only (tests/music-assistant/image_smoke.py says what it checks).
 name: music-assistant manifests
 
 on:
@@ -44,3 +48,22 @@ jobs:
 
       - name: Test
         run: python -B -m pytest -p no:cacheprovider -q tests/music-assistant
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install the test packages
+        run: python -m pip install --no-cache-dir -r tests/music-assistant/requirements.txt
+
+      - name: The guard against the real server image
+        run: python -B tests/music-assistant/image_smoke.py

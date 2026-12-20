@@ -1395,3 +1395,53 @@ def test_activation_steps_move_the_stage_marker():
         assert f"cp -R activation/music-assistant/{step}/clusters/. clusters/" in body, heading
     assert "git rm $(cat activation/music-assistant/step-3-host-network/REMOVE)" in section(
         text, "Step 3")
+
+
+# --- The real-image check: bounded, isolated, run by CI only -------------------------------
+
+SMOKE = ROOT / "tests/music-assistant/image_smoke.py"
+WORKFLOW = ROOT / ".github/workflows/music-assistant.yml"
+
+
+def test_image_check_runs_in_ci_after_the_static_tests():
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    assert wf["permissions"] == {"contents": "read"}
+    jobs = wf["jobs"]
+    assert set(jobs) == {"test", "image"}
+    image = jobs["image"]
+    assert image["needs"] == "test"
+    assert image["timeout-minutes"] <= 30
+    steps = image["steps"]
+    assert steps[0]["uses"] == "actions/checkout@v7"
+    assert steps[0]["with"] == {"persist-credentials": False}
+    assert jobs["test"]["steps"][0]["with"] == {"persist-credentials": False}
+    runs = [s.get("run", "") for s in steps]
+    assert "python -B tests/music-assistant/image_smoke.py" in runs
+    assert not any("secrets." in json.dumps(s) for s in steps)
+
+
+def test_image_check_keeps_its_containers_unprivileged_and_offline():
+    src = SMOKE.read_text()
+    for banned in ("--privileged", "--publish", '"-p"', "-p ", "docker.sock", '"--pid"', "--pid=",
+                   '"--ipc"', "--ipc=", '"host"', "--network=host", "--userns", "--device",
+                   "seccomp=unconfined", "apparmor=unconfined", "systempaths", "SYS_ADMIN",
+                   "NET_ADMIN", "NET_RAW", "secrets", "GITHUB_TOKEN"):
+        assert banned not in src, banned
+    assert '"--internal"' in src
+    assert '"--cap-drop", "ALL"' in src and '"no-new-privileges"' in src
+    assert '"--user", "1000:1000"' in src
+    # the one root container only chowns the empty volume, with no network
+    assert src.count('"--user", "0:0"') == 1 and src.count('"--cap-add"') == 1
+    assert '"--cap-add", "CHOWN"' in src
+    # the guard is the only thing mounted from the checkout, read-only
+    assert src.count("type=bind") == 1 and "readonly" in src
+    assert "sha256:bc5fc89e943cd4821ee8af1c810a426c95121d9021cc4d8c7fd1105463bf84cc" in src
+
+
+def test_image_check_runs_the_server_as_the_setup_deployment_does():
+    # The server's env (the guard's PATH, its stage, HOME) comes from the
+    # setup stage's Deployment, not from a copy that could drift from it.
+    src = SMOKE.read_text()
+    assert '"clusters/lab/music-assistant/deployment.yaml"' in src
+    assert "/guard/bin:" not in src and "GUARDED_PATH" not in src
+    assert "MA_GUARD_STAGE" in src
