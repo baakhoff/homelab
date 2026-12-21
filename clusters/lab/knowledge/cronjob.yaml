@@ -1,6 +1,8 @@
 # The sync: reads every enabled source in full, embeds what changed and
 # publishes each source as one complete snapshot to Postgres and Qdrant.
 #
+# suspend: false since docs/runbooks/knowledge.md step 6; true stops new
+# scheduled runs and leaves a running Job alone.
 # The first manual run is while suspended; further sources use the schedule.
 # Forbid covers scheduled runs, not manual concurrency. See the runbook for
 # manual-run exclusion, emergency draining and backup maintenance. A regular
@@ -13,7 +15,7 @@ metadata:
 spec:
   schedule: "40 6-22/4 * * *"
   timeZone: Europe/Copenhagen
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
   successfulJobsHistoryLimit: 1
