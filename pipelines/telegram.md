@@ -224,6 +224,13 @@ so a picture deleted in Immich stays deleted. Its progress is the Variable
 from that moment, not from the beginning. Run step 2 once more after its
 first run, and the photos sent between the two are caught too.
 
+The photo loop checks its shared 10-minute budget again when a download
+returns. At or past the deadline it discards that temporary file rather
+than starting the Immich upload, and leaves that message for a later run.
+Earlier work is saved after Kafka acknowledges its media records. This is
+a check before starting new work, not an interruption of an in-flight
+request; the separate 15-minute Airflow task timeout still applies.
+
 **6. In the warehouse.** `ads.chat_media` ties each of these pictures to
 its message: the chat and person, when it was sent and which way, the
 text with it, and the picture's Immich link, type and description. The

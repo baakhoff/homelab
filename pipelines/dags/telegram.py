@@ -451,7 +451,7 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
                 if key not in state and d.message.date <= since:
                     state[key] = d.message.id  # first seen now, but nothing in it since
                     continue
-                if time.monotonic() - started > PHOTO_BUDGET.total_seconds():
+                if time.monotonic() - started >= PHOTO_BUDGET.total_seconds():
                     print(f"{account}: photo budget spent; the next run carries on")
                     break
                 # A chat first seen after the start gives only what was sent
@@ -462,10 +462,15 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
                     async for m in client.iter_messages(d.entity, reverse=True, **after):
                         k = media_kind(m)
                         if k and not (k == "video" and m.file and (m.file.size or 0) > VIDEO_LIMIT):
-                            if time.monotonic() - started > PHOTO_BUDGET.total_seconds():
+                            if time.monotonic() - started >= PHOTO_BUDGET.total_seconds():
                                 break  # the rest next run
                             name = media_name(owner, d.id, m, k)
                             path = await client.download_media(m, file=os.path.join(tmp, name))
+                            if time.monotonic() - started >= PHOTO_BUDGET.total_seconds():
+                                print(f"{account}: photo budget spent; the next run carries on")
+                                # Flush and save earlier work in finally; the temp
+                                # directory discards this file without moving its cursor.
+                                return
                             asset_id, status = immich.upload(path, name, m.date)
                             os.unlink(path)
                             # Which picture the message's file is: its own,
