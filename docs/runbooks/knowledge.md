@@ -352,8 +352,11 @@ for every later source.
 The owner authorized this sync, then starting the API (Step 5), and on
 2026-12-21, once the Step 5 checks had passed, scheduling the sync (Step 6),
 each with the Step 3 smoke still not passed in full: the approved embedding
-and rerank calls succeeded, and the exclusions remain unverified. The
-lab-mcp tools (Step 7) are a separate decision.
+and rerank calls succeeded, and the exclusions remain unverified.
+The owner authorized the lab-mcp tools (Step 7) the same day, after the
+first scheduled run had succeeded, with the exclusions still unverified.
+The tools have no per-caller source rules: every holder of the lab-mcp
+token can search what is indexed.
 
 ## Step 5: Start the API
 

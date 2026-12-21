@@ -90,7 +90,9 @@ whole or cut to a square around the face. The Immich key needs
 
 ### Knowledge
 
-Release 0.4.0 ships with knowledge disabled. The four read-only tools cover
+Release 0.4.0 shipped with knowledge disabled. It was turned on in step 7 of
+[the knowledge runbook](../../../docs/runbooks/knowledge.md) on 2026-12-21,
+with Outline as the only indexed source. The four read-only tools cover
 indexed passages from approved sources (Outline, Paperless, Karakeep and
 Vikunja). `knowledge_sources` lists enabled sources, `knowledge_status`
 reports index counts and sync times, `knowledge_search` finds passages, and

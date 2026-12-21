@@ -7,23 +7,26 @@ passages, each checked against the live source first. The code is
 `images/knowledge` (`ghcr.io/baakhoff/knowledge`); why it is built this way is
 [ADR 0012](../../../docs/decisions/0012-knowledge-base-is-a-gated-derived-index.md).
 
-**Step 6: the sync is scheduled.** The first manual Outline sync completed on
-2026-12-20 and the index is populated. Both workloads set `KNOWLEDGE_SOURCES`
-to `"outline"` and `KNOWLEDGE_ZDR_VERIFIED` to `"true"`. The encrypted runtime
-Secret holds the dedicated provider key and a scoped, read-only Outline key.
-The API runs at `replicas: 1`; its step 5 checks passed on 2026-12-21. The
-sync is no longer suspended: a run starts every fourth hour from 06:40 to
-22:40 (`Europe/Copenhagen`), reads the enabled source in full and embeds what
-changed. lab-mcp discovery is off, so no tool reaches the API yet.
+**Step 7: the lab-mcp tools are on.** The first manual Outline sync completed
+on 2026-12-20 and the index is populated. Both workloads set
+`KNOWLEDGE_SOURCES` to `"outline"` and `KNOWLEDGE_ZDR_VERIFIED` to `"true"`.
+The encrypted runtime Secret holds the dedicated provider key and a scoped,
+read-only Outline key. The API runs at `replicas: 1`; its step 5 checks passed
+on 2026-12-21. A sync run starts every fourth hour from 06:40 to 22:40
+(`Europe/Copenhagen`), reads the enabled source in full and embeds what
+changed; the first scheduled run succeeded on 2026-12-21. lab-mcp holds the
+same bearer and has `KNOWLEDGE_URL` set, so its four knowledge tools reach
+the API. Outline is the only indexed source.
 
 PostgreSQL and Qdrant each request one replica. Only PostgreSQL is enrolled
 in nightly backups; a nonempty snapshot was verified on 2026-12-19 and no
 restore has been tested. The [runbook](../../../docs/runbooks/knowledge.md)
 records two one-time exceptions: provider approval (step 3) and the first
-sync (step 4). The owner authorized indexing, starting the API and
-scheduling the sync with the step 3 exclusion probes still unverified.
-`tests/knowledge-manifests` checks that each checkout is compatible with the
-runbook; it cannot prove the order of merges or reconciliation.
+sync (step 4). The owner authorized indexing, starting the API, scheduling
+the sync and the lab-mcp tools with the step 3 exclusion probes still
+unverified. `tests/knowledge-manifests` checks that each checkout is
+compatible with the runbook; it cannot prove the order of merges or
+reconciliation.
 
 | File | What it is |
 |---|---|
@@ -133,8 +136,9 @@ recorded, or 24 hours since the last success plus 6 hours pending.
   through the existing log pipeline. A model over them follows once the
   events are live.
 - **lab-mcp tools:** `knowledge_search`, `knowledge_retrieve`,
-  `knowledge_status` and `knowledge_sources`, in lab-mcp 0.4.0, off until
-  `KNOWLEDGE_URL` is set (step 7). Restart the Hermes gateway after.
+  `knowledge_status` and `knowledge_sources`, in lab-mcp 0.4.0, on since
+  step 7: `KNOWLEDGE_URL` is set and lab-mcp's Secret holds the bearer.
+  Restart the Hermes gateway after a change to either.
 
 ## Pinned upstream behaviour
 
