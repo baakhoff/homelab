@@ -17,7 +17,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from . import core, services
+from . import core, freshness, services
 from .core import ToolError, clip
 from .services import SERVICES, ask, env
 
@@ -64,6 +64,8 @@ async def lab_services() -> str:
     lines += [
         "",
         "Also: warehouse_* tools read the data warehouse (ClickHouse) that collects every service's data; "
+        "warehouse_freshness says whether Telegram, Garmin and Home Assistant synced and whether the warehouse "
+        "rebuilt, from the jobs' receipts and the newest build, and calls anything not proved UNKNOWN; "
         "web_search, web_read and web_download reach the internet; media_download saves video or audio from a link.",
         "",
         "metrics_query asks Prometheus (metrics) one instant or range query and gives compact rows. "
@@ -302,6 +304,12 @@ async def warehouse_query(sql: str, max_rows: int = 100, max_cell: int = 300) ->
         raise ToolError("max_cell must be an integer from 1 to 8192")
     result = await _clickhouse(sql.strip().rstrip(";"))
     return _table(result, max(1, min(int(max_rows), 1000)), max_cell)
+
+
+@tool
+async def warehouse_freshness(source: str = "") -> str:
+    """Whether each source synced and whether the warehouse rebuilt, judged against the warehouse's own clock (UTC). `source`: telegram, garmin, homeassistant, warehouse, or empty for all. Each line gives a health (OK, LATE, STALE, FAILING or UNKNOWN) with the last try and success, the expected cadence and the newest event and extraction. Sync health comes from the jobs' receipts, never from the newest row; anything not proved, including a warehouse that cannot be read, is UNKNOWN, never OK. Two fixed queries; no SQL is taken."""
+    return await freshness.report(_clickhouse, source)
 
 
 # --- the internet ---------------------------------------------------------------
