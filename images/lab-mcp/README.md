@@ -93,7 +93,7 @@ keeps its name and default.
 
 | Tool | Takes | Gives |
 |---|---|---|
-| `warehouse_freshness` (new) | `source`: `telegram`, `garmin`, `homeassistant`, `warehouse`, or empty (default) for all | as of the warehouse's clock (UTC), the build's health and each source's: `OK`, `PARTIAL`, `LATE`, `STALE`, `FAILING` or `UNKNOWN`, led by the newest try, with the last complete success and its age apart, the cadence, the newest event and extraction, Home Assistant's raw and ODS arrival apart, and warnings |
+| `warehouse_freshness` (new) | `source`: `telegram`, `garmin`, `homeassistant`, `warehouse`, or empty (default) for all | as of the warehouse's clock (UTC), the build's health and each source's: `OK`, `PARTIAL`, `LATE`, `STALE`, `FAILING` or `UNKNOWN`, led by the newest observed try, with the last observed complete success and its age apart, the cadence, the newest event and extraction, Home Assistant's raw and ODS arrival apart, and warnings |
 | `warehouse_query` | new `max_cell` (integer 1–8192, default 300) | an over-budget header now also says how many rows it left out |
 | `notes_read` | new `find` or `section`, and `context` (0–4000, default 200) | one literal passage or one heading's subtree, with its offset in the normal view |
 | `notes_write` | unchanged | after the write, a read-back of the exact document: `[verified at revision N; saved length L characters]`, or why it could not be verified and not to repeat the write |

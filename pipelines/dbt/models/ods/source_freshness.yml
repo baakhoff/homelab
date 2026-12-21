@@ -26,13 +26,13 @@ models:
       - name: last_error_kind
         description: That try's error kind, when it failed.
       - name: in_latest_run
-        description: 1 when the account has a receipt from the source's newest run, 0 when not.
+        description: 1 when the account has a receipt from the source's newest observed try (the highest try with any receipt in the source's newest run), 0 when not - even if an earlier try succeeded. A try that sent no receipt at all is not seen.
       - name: order_uncertain
-        description: 1 when the runs' clocks and the order their receipts arrived in name different newest runs less than 30 minutes apart.
+        description: 1 when which run is newest is in doubt - another run ended at most 30 minutes before it by the clocks (inclusive, to the millisecond) and its receipts cannot be shown, by offsets in one partition, to have arrived first - judged for the whole source and for the account's own runs.
       - name: last_success_at
-        description: When the newest `ok` try ended. NULL when none in 35 days.
+        description: When the newest observed `ok` try ended. NULL when none in 35 days.
       - name: last_success_records
-        description: Records that try delivered.
+        description: Records that try delivered, at their full 64-bit width.
       - name: failures_since_success
         description: Failed tries after the newest success, or all of them when there is none.
       - name: attempts_7d

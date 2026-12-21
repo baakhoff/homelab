@@ -10,9 +10,11 @@ The judgement is made here, against the warehouse's own clock, from fixed
 queries only: the caller picks a source from a fixed list, never SQL.
 Anything not proved is UNKNOWN - a failed or odd reply, a missing row, a
 malformed value, a time ahead of the clock, receipts that disagree or whose
-order is in doubt, an account with no receipt from the newest run - and
-never OK. The newest try leads each line; when the last complete success
-was, and how old that is for the job's cadence, is a line of its own. The
+order is in doubt, an account with no receipt from the source's newest
+observed try - and never OK. Only tries with a receipt are observed: a try
+that sent none at all is not seen. The newest observed try leads each line;
+when the last observed complete success was, and how old that is for the
+job's cadence, is a line of its own. The
 newest row alone decides nothing: a quiet chat is idle, not stale, and a
 job that stopped is stale however recent its last data. No text from the
 warehouse's replies is shown: only fixed reasons.
@@ -72,13 +74,17 @@ _COUNTS = ("in_latest_run", "order_uncertain", "last_success_records", "failures
 # What a row with receipts must also say, or its newest try cannot be told.
 _WITH_RECEIPTS = ("in_latest_run", "order_uncertain")
 _TIME = re.compile(r"(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?")
-_COUNT = re.compile(r"-?\d{1,19}")
+# Counts are never negative, and at most UInt64's: ClickHouse sends 64-bit
+# numbers as strings, and a wider one is malformed rather than cut down.
+_COUNT = re.compile(r"\d{1,20}")
+_COUNT_MAX = 2**64 - 1
 _ACCOUNT = re.compile(r"[a-z0-9._-]{0,64}")
 _BUILD_ID = re.compile(r"[0-9a-f-]{8,64}")
 # lab-mcp's own words in _clickhouse (tools.py): matched, never passed on.
 _NO_PASSWORD = "the warehouse has no password set on the server yet, so it cannot be used"
 _REFUSED = "ClickHouse refused the query"
 _FOOTER = ("Sync health comes from the jobs' receipts, never from the newest row; "
+           "a try that sent no receipt at all is not seen, so every try named here is an observed one; "
            "pipelines/freshness.md says how each line is judged.")
 
 
@@ -102,10 +108,10 @@ def _count(value):
         return None
     if isinstance(value, bool):
         raise _Malformed
-    if isinstance(value, int):
-        return value
     if isinstance(value, str) and _COUNT.fullmatch(value):
-        return int(value)
+        value = int(value)
+    if isinstance(value, int) and 0 <= value <= _COUNT_MAX:
+        return value
     raise _Malformed
 
 
@@ -202,15 +208,16 @@ class _Report:
             health = "UNKNOWN"
             details.append(f"  no sync receipts in the last {RECEIPT_DAYS} days: whether it ran is not known")
         else:
-            # The newest evidence leads: a success before it does not make it OK.
+            # The newest observed evidence leads: a success before it does not make it OK.
             if row["order_uncertain"]:
                 health = "UNKNOWN"
                 details.append("  which try came last is not certain: the job's clock and the order "
                                "its receipts arrived in disagree")
             elif row["in_latest_run"] == 0:
                 health = "UNKNOWN"
-                details.append(f"  no receipt from the newest run of {dag_id} that sent any: stopped, "
-                               "removed, still running or not delivered - not known which")
+                details.append(f"  no receipt from the newest observed try of {dag_id} (the highest try "
+                               "of its newest run that sent any): stopped, removed, still running or "
+                               "not delivered - not known which")
             elif status == "conflict":
                 health = "UNKNOWN"
             elif (late := _health(self.age(last), every)) != "OK":
@@ -225,13 +232,13 @@ class _Report:
                 how = "its receipts disagree, so it is not judged"
             else:
                 how = "ok"
-            details.append(f"  latest try {self.ago(last)}: {how}")
+            details.append(f"  latest observed try {self.ago(last)}: {how}")
             if success is None:
-                details.append(f"  no complete success in the last {RECEIPT_DAYS} days")
+                details.append(f"  no complete success observed in the last {RECEIPT_DAYS} days")
             else:
                 records = row["last_success_records"]
                 count = f", {_plural(records, 'record', 'records')}" if records is not None else ""
-                details.append(f"  last complete success {self.ago(success)}{count}: "
+                details.append(f"  last observed complete success {self.ago(success)}{count}: "
                                f"{_health(self.age(success), every)}")
             if row["failures_since_success"]:
                 details.append(f"  {_plural(row['failures_since_success'], 'failed try', 'failed tries')}"

@@ -27,13 +27,13 @@ models:
         description: "`ok` (finished), `partial` (stopped on purpose, work left for the next run), `failed`, or `conflict` (copies of the receipt disagree: not judged)."
         tests: [not_null]
       - name: error_kind
-        description: For a failed try, one of auth, rate_limited, timeout, network, delivery, other; never the error's text.
+        description: For a failed try, one of auth, rate_limited, timeout, network, delivery, other (a kind off that list counts as other); never the error's text. A receipt must carry it - a string on a failure, null otherwise - or it is left out.
       - name: started_at
         description: When the try started, by the job's clock.
       - name: finished_at
         description: When the try ended, by the job's clock.
       - name: records
-        description: Records the try handed to Kafka; for ok and partial tries, delivered before the receipt was sent. NULL for a conflict.
+        description: Records the try handed to Kafka, kept whole up to 64 bits (a wider or fractional count is left out); for ok and partial tries, delivered before the receipt was sent. NULL for a conflict.
       - name: arrived_at
         description: When the receipt's first copy reached raw, by the warehouse's clock.
       - name: ended_at

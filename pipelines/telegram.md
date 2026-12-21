@@ -100,7 +100,10 @@ its turn within the same task budget. The task reports real account failures
 after the loop. Sync receipts describe only the account and try they belong
 to: an unconfirmed batch has no receipt, not an `ok` receipt. Receipt
 delivery itself is best effort and cannot turn a successful sync into a
-failed one. Logs report failure categories, not exception text or session
+failed one. A receipt is only queued after its account's records are
+confirmed; waiting for receipts happens once, after every account was read,
+bounded by `RECEIPT_WAIT` (10 seconds) and never taken from the reading
+budget. Logs report failure categories, not exception text or session
 contents.
 
 The same person written with from two accounts is two rows in

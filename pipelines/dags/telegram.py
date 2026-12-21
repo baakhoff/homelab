@@ -84,6 +84,9 @@ STATE = "telegram_sync"
 # Reading stops after this long, at the next save, and the next run carries
 # on; the first runs work through the history this way.
 BUDGET = timedelta(minutes=40)
+# Seconds the sync receipts get, between them, once every account was read
+# (sync_receipts.py): never taken from the reading's budget.
+RECEIPT_WAIT = 10.0
 EDIT_DAYS = 3
 # The newest message id sent is saved every this many messages, so a run
 # that fails part-way through a long chat does not start it over.
@@ -489,7 +492,7 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
 def _read_accounts(run_id: str, found: dict[str, str], attempt: int | None, started: float) -> list[str]:
     """Read each account in turn, returning all failures. An unconfirmed
     batch leaves no receipt, and only acknowledged checkpoints stay saved."""
-    failed = []
+    failed, receipts_sent = [], []
     extracted_at = datetime.now(timezone.utc).isoformat()
     for account, session_key in found.items():
         var = STATE if account == "main" else f"{STATE}_{account}"
@@ -517,11 +520,17 @@ def _read_accounts(run_id: str, found: dict[str, str], attempt: int | None, star
         if error is not None:
             print(f"{account}: sync failed ({error_kind(error)})")
             failed.append(account)
-        # Flush the receipt only after data and before moving off this
-        # producer. A stuck receipt cannot taint another account's flush.
+        # The receipt follows the account's confirmed records, on that
+        # account's own producer, so a stuck receipt cannot taint another
+        # account's flush. It is only queued here: waiting for it would
+        # spend the next account's budget.
         receipts = Receipts(raw.producer, TOPIC, "telegram", run_id, extracted_at, attempt)
         receipts.send(account, status, began, sum(raw.counts.values()), error)
-        receipts.flush()
+        receipts_sent.append(receipts)
+    # Every account read, the receipts get one bounded wait between them.
+    until = time.monotonic() + RECEIPT_WAIT
+    for receipts in receipts_sent:
+        receipts.flush(max(0.0, until - time.monotonic()))
     return failed
 
 

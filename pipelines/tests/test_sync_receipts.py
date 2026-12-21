@@ -121,12 +121,40 @@ def test_account_less_receipts_have_stable_keys():
 
 def test_a_try_less_receipt_is_declined_rather_than_aliased(capsys):
     # Without a try number every try of a run would share one key, so a
-    # receipt could stand for a different try: none is sent, and the
-    # report shows the try as unknown.
+    # receipt could stand for a different try: none is sent. The log does
+    # not promise the report will show it: a try no receipt speaks for is
+    # not seen there at all.
     producer, receipts = make(source="garmin", attempt=None)
     assert receipts.send("", "ok", T0, 0) is False
     assert producer.messages == [] and receipts.failures == 1
-    assert "try number unknown" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "try number unknown" in out and sr.UNSEEN in out
+    assert "shows this try as unknown" not in out
+
+
+def test_a_failed_receipt_always_names_a_kind_and_no_other_does():
+    producer, receipts = make()
+    assert receipts.send("main", "failed", T0, 0) is True  # no exception at hand
+    assert receipts.send("work", "ok", T0, 1, TimeoutError()) is True
+    assert receipts.send("spare", "partial", T0, 1, TimeoutError()) is True
+    records = [b["record"] for b in receipts_of(producer)]
+    assert [(r["status"], r["error_kind"]) for r in records] == [
+        ("failed", "other"), ("ok", None), ("partial", None)]
+    assert all("error_kind" in r for r in records)  # present, null when there is none
+
+
+@pytest.mark.parametrize("records", [0, 2**32, 2**64 - 1])
+def test_counts_keep_their_full_width(records):
+    producer, receipts = make()
+    assert receipts.send("main", "ok", T0, records) is True
+    assert receipts_of(producer)[0]["record"]["records"] == records
+
+
+@pytest.mark.parametrize("attempt, sent", [(0, True), (2**32 - 1, True), (2**32, False), (True, False)])
+def test_try_numbers_outside_the_models_width_are_not_sent(attempt, sent):
+    producer, receipts = make(attempt=attempt)
+    assert receipts.send("main", "ok", T0, 1) is sent
+    assert len(producer.messages) == int(sent)
 
 
 @pytest.mark.parametrize("error, kind", [
@@ -163,19 +191,71 @@ def test_bad_account_or_status_is_not_sent_and_does_not_raise(account, status):
     assert producer.messages == [] and receipts.failures == 1
 
 
-@pytest.mark.parametrize("records", [-1, None, True, 1.5])
+@pytest.mark.parametrize("records", [-1, None, True, 1.5, 2**64])
 def test_bad_counts_are_not_sent(records):
     producer, receipts = make()
     assert receipts.send("main", "ok", T0, records) is False
     assert producer.messages == []
 
 
-def test_a_full_queue_is_retried_a_few_times_then_given_up():
-    producer, receipts = make(Producer(produce_error=BufferError("queue full")))
-    started = time.monotonic()
-    assert receipts.send("main", "ok", T0, 1) is False
-    assert producer.polls <= 3 and time.monotonic() - started < 5
-    assert receipts.failures == 1
+class BusyProducer(Producer):
+    """A full queue on a clock of its own: produce() raises BufferError for
+    the first `busy` tries, and poll() and flush() take the time they are
+    given, as librdkafka's do when nothing is delivered."""
+
+    def __init__(self, clock, busy, deliver=True):
+        super().__init__()
+        self.clock, self.busy, self.deliver = clock, busy, deliver
+        self.tries, self.waited = 0, []
+
+    def produce(self, topic, key, value, on_delivery=None):
+        self.tries += 1
+        if self.tries <= self.busy:
+            raise BufferError("queue full")
+        super().produce(topic, key, value, on_delivery)
+
+    def poll(self, timeout=0):
+        self.waited.append(timeout)
+        self.clock[0] += timeout
+        return super().poll(timeout)
+
+    def flush(self, timeout=None):
+        if self.deliver:
+            return super().flush(timeout)
+        self.waited.append(timeout)
+        self.clock[0] += timeout
+        return len(self.pending)
+
+
+def test_a_full_queue_never_holds_up_the_send_and_is_retried_within_the_wait(capsys):
+    clock = [0.0]
+    producer, receipts = make(BusyProducer(clock, busy=2))
+    assert receipts.send("main", "ok", T0, 1) is True  # held for the flush
+    assert clock[0] == 0.0 and producer.messages == []
+    receipts.flush(5.0)
+    assert [b["record"]["account"] for b in receipts_of(producer)] == ["main"]
+    assert receipts.undelivered == 0 and 0 < clock[0] <= 5.0
+
+
+def test_a_queue_that_stays_full_is_given_up_within_the_wait(capsys):
+    clock = [0.0]
+    producer, receipts = make(BusyProducer(clock, busy=10**6))
+    assert receipts.send("main", "ok", T0, 1) is True
+    assert clock[0] == 0.0
+    receipts.flush(5.0)
+    assert producer.messages == [] and receipts.undelivered == 1
+    assert clock[0] <= 5.0 and sum(producer.waited) <= 5.0
+    out = capsys.readouterr().out
+    assert "1 sync receipt(s) not delivered" in out and sr.UNSEEN in out
+
+
+def test_a_receipt_that_times_out_is_counted_and_the_wait_is_bounded(capsys):
+    clock = [0.0]
+    producer, receipts = make(BusyProducer(clock, busy=0, deliver=False))
+    assert receipts.send("main", "ok", T0, 1) is True
+    receipts.flush(5.0)
+    assert receipts.undelivered == 1 and clock[0] == 5.0
+    assert "shows those tries as unknown" not in capsys.readouterr().out
 
 
 def test_any_producer_error_is_swallowed():
@@ -285,10 +365,12 @@ def test_one_receipt_per_account_once_its_records_are_delivered(telegram_run, ca
     assert [(b["record"]["account"], b["record"]["status"], b["record"]["records"],
              b["record"]["error_kind"]) for b in bodies] == [
         ("main", "ok", 3, None), ("work", "failed", 1, "auth"), ("spare", "partial", 2, None)]
-    # Each receipt follows its account's delivered records.
-    assert log == [("flush-data", 1), ("produce", f"sync:{RUN}/main/1"), ("flush", None),
-                   ("flush-data", 2), ("produce", f"sync:{RUN}/work/1"), ("flush", None),
-                   ("flush-data", 3), ("produce", f"sync:{RUN}/spare/1"), ("flush", None)]
+    # Each receipt follows its account's delivered records; the receipts are
+    # waited on together once every account was read.
+    assert log == [("flush-data", 1), ("produce", f"sync:{RUN}/main/1"),
+                   ("flush-data", 2), ("produce", f"sync:{RUN}/work/1"),
+                   ("flush-data", 3), ("produce", f"sync:{RUN}/spare/1"),
+                   ("flush", None), ("flush", None), ("flush", None)]
     assert all(SECRET_TEXT not in json.dumps(b) for b in bodies)
     captured = capsys.readouterr()
     assert "work: sync failed (auth)" in captured.out
@@ -612,6 +694,67 @@ def test_a_receipt_stuck_in_one_accounts_queue_never_fails_the_next(monkeypatch,
     assert reads == ["main", "second"]
     assert [b["record"]["account"] for p in QueueProducer.built for b in receipts_of(p)] == ["main", "second"]
     assert [len(p.pending) for p in QueueProducer.built] == ([1, 1] if hold else [0, 0])
+
+
+@pytest.mark.parametrize("stuck", ["unconfirmed", "queue_full"])
+def test_waiting_on_a_receipt_never_spends_the_next_accounts_budget(monkeypatch, capsys, stuck):
+    # main's records are confirmed with two seconds of the run's budget
+    # left, and its receipt cannot be delivered: the broker confirms nothing
+    # in the time given, or the queue has no room for it. The next account
+    # still reads in those two seconds; the receipts then share one
+    # bounded wait. The clock is the task's own, moved only by the stand-ins.
+    module, tasks = load_wired(monkeypatch, "telegram", {"run_id": RUN, "ti": SimpleNamespace(try_number=2)})
+    clock = [0.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    QueueProducer.hold_receipts, QueueProducer.built = False, []
+
+    class Broker(QueueProducer):
+        def stuck(self, key=b"sync:"):
+            return self is QueueProducer.built[0] and key.startswith(b"sync:")
+
+        def produce(self, topic, key, value, on_delivery=None):
+            if stuck == "queue_full" and self.stuck(key):
+                raise BufferError("queue full")
+            super().produce(topic, key, value, on_delivery)
+
+        def poll(self, timeout=0):
+            clock[0] += timeout
+            return 0
+
+        def flush(self, timeout=None):
+            if stuck == "unconfirmed" and self.stuck() and any(k.startswith(b"sync:") for k, _ in self.pending):
+                clock[0] += timeout
+                return len(self.pending)
+            return super().flush(timeout)
+
+    class First(Client):
+        async def __aexit__(self, *_):
+            clock[0] = module.BUDGET.total_seconds() - 2
+            return False
+
+    monkeypatch.setitem(sys.modules, "confluent_kafka", SimpleNamespace(Producer=Broker))
+    monkeypatch.setattr(module, "accounts", lambda: {"main": "first", "other": "second"})
+    monkeypatch.setattr(module, "_client", lambda key: First([]) if key == "first" else Client([Dialog(1, 3)]))
+    monkeypatch.setattr(module, "chat_record", lambda d: {"id": d.id})
+    monkeypatch.setattr(module, "message_record", lambda _chat, m: {"id": m.id})
+    tasks["sync"]()  # a receipt never fails the task
+    main, other = QueueProducer.built
+    assert module.Variable.get("telegram_sync_other") == '{"1": 3}'
+    assert [key for _, key, _ in other.messages if key.startswith(b"messages:")] == [
+        b"messages:other:1/1", b"messages:other:1/2", b"messages:other:1/3"]
+    [receipt] = receipts_of(other)
+    assert (receipt["record"]["status"], receipt["record"]["records"]) == ("ok", 4)
+    assert not other.pending
+    # main's receipt was given up within the wait, and the wait was bounded.
+    if stuck == "queue_full":
+        assert receipts_of(main) == []
+    else:
+        assert len(receipts_of(main)) == 1 and len(main.pending) == 1
+    read = module.BUDGET.total_seconds() - 2
+    assert read < clock[0] <= read + module.RECEIPT_WAIT
+    out = capsys.readouterr().out
+    assert "budget spent" not in out
+    assert f"telegram: 1 sync receipt(s) not delivered; {sr.UNSEEN}" in out
 
 
 def test_telegram_unreadable_saved_state_is_a_failed_receipt(monkeypatch):

@@ -7,17 +7,26 @@
 --
 -- - sync: the jobs' own receipts (source_syncs). Tries are put in order by
 --   run, then by try number within a run - never by a job's clock alone,
---   which can run slow. A run's place is when its last try ended
---   (`ended_at`: capped at arrival, so a clock running ahead cannot move it
---   forward). The newest try says how the account stands (`last_status`,
---   `conflict` when its copies disagree); `last_success_at` is when the
---   last complete success ended, a separate thing. `in_latest_run` says
---   whether the account sent a receipt in the source's newest run.
---   `order_uncertain` is 1 when the runs' clocks and the order their
---   receipts arrived in name different newest runs less than
---   {{ order_tolerance_minutes }} minutes apart: which came last is then
---   not known. A receipt delivered much later than its run ended is put by
---   its run's time, so it cannot pass for the newest.
+--   which can run slow. A run's place is when its last try ended, over all
+--   the source's accounts (`ended_at`: capped at arrival, so a clock
+--   running ahead cannot move it forward). One task try reads every
+--   account, so the source's newest observed try is the newest run's
+--   highest try with any receipt; `in_latest_run` is 1 when the account
+--   has a receipt from that very try, and 0 when not - even if an earlier
+--   try or run succeeded. The account's newest try says how it stands
+--   (`last_status`, `conflict` when its copies disagree), and is that
+--   very try whenever `in_latest_run` is 1; `last_success_at` is when the
+--   last complete success ended, a separate thing. Only tries with a
+--   receipt are seen: a try that sent none at all cannot be told from one
+--   that never ran. `order_uncertain` is 1 when the newest run by the
+--   clocks is in doubt: another run ended at most
+--   {{ order_tolerance_minutes }} minutes (to the millisecond) before it,
+--   and its receipts cannot be shown to have arrived before the newest's.
+--   Offsets order receipts only within one partition, so receipts in
+--   different partitions are never put in order by them. This is judged
+--   for the whole source, so it holds for every account, and again for
+--   each account's own runs. A receipt delivered long after its run ended
+--   is put by its run's time, so it cannot pass for the newest.
 -- - data: the newest extraction, the newest event (a message sent, a state
 --   changed; anything dated more than 5 minutes ahead of the build is
 --   counted in `future_events` and left out), and for Telegram when each
@@ -40,45 +49,75 @@
 -- history kept. Absent evidence is NULL, never a zero or an old date.
 {% set no_time = "CAST(NULL AS Nullable(DateTime64(3, 'UTC')))" %}
 {% set no_count = "CAST(NULL AS Nullable(UInt32))" %}
+{% set no_records = "CAST(NULL AS Nullable(UInt64))" %}
 {% set no_text = "CAST(NULL AS Nullable(String))" %}
 {% set no_flag = "CAST(NULL AS Nullable(UInt8))" %}
 {% set no_seconds = "CAST(NULL AS Nullable(Int64))" %}
 {% set no_sync = no_time ~ ", " ~ no_text ~ ", " ~ no_text ~ ", " ~ no_flag ~ ", " ~ no_flag ~ ", " ~ no_time
-   ~ ", " ~ no_count ~ ", " ~ no_count ~ ", " ~ no_count ~ ", " ~ no_count ~ ", " ~ no_count ~ ", " ~ no_seconds %}
+   ~ ", " ~ no_records ~ ", " ~ no_count ~ ", " ~ no_count ~ ", " ~ no_count ~ ", " ~ no_count ~ ", " ~ no_seconds %}
 with tries as (
   select source, account, run_id, try_number, status, ifNull(error_kind, '') as error_kind,
-         ended_at, records, clock_ahead_s, (kafka_partition, kafka_offset) as arrival
+         ended_at, records, clock_ahead_s, kafka_partition, kafka_offset
   from {{ ref('source_syncs') }}
 ),
+-- Each run's place, for the whole source (scope '*', never an account's
+-- name) and for each account on its own: when its last try ended, its
+-- highest try, and where its receipts sit in the topic.
 runs as (
-  select source, account, run_id, max(ended_at) as run_ended_at, max(arrival) as run_arrival
-  from tries
-  group by source, account, run_id
-),
-newest_runs as (
-  select source, argMax(run_id, (run_ended_at, run_id)) as run_id
-  from (select source, run_id, max(run_ended_at) as run_ended_at from runs group by source, run_id)
-  group by source
-),
-run_order as (
   select
     source,
-    account,
-    argMax(run_id, (run_ended_at, run_id)) as by_clock,
-    argMax(run_id, run_arrival) as by_arrival,
-    max(run_ended_at) as clock_ended_at,
-    argMax(run_ended_at, run_arrival) as arrival_ended_at
+    scope,
+    run_id,
+    max(ended_at) as run_ended_at,
+    max(try_number) as run_last_try,
+    min(kafka_partition) as low_partition,
+    max(kafka_partition) as high_partition,
+    max(kafka_offset) as last_offset
+  from tries
+  array join [account, '*'] as scope
+  group by source, scope, run_id
+),
+newest as (
+  select
+    source,
+    scope,
+    n.1 as newest_run,
+    n.2 as newest_ended_at,
+    n.3 as newest_try,
+    n.4 as newest_low,
+    n.5 as newest_high,
+    n.6 as newest_offset
+  from (
+    select source, scope,
+           argMax((run_id, run_ended_at, run_last_try, low_partition, high_partition, last_offset),
+                  (run_ended_at, run_id)) as n
+    from runs
+    group by source, scope
+  )
+),
+disputes as (
+  select
+    runs.source as source,
+    runs.scope as scope,
+    max(runs.run_id != newest.newest_run
+        and dateDiff('millisecond', runs.run_ended_at, newest.newest_ended_at)
+            <= {{ order_tolerance_minutes }} * 60 * 1000
+        and not (runs.low_partition = runs.high_partition and newest.newest_low = newest.newest_high
+                 and runs.low_partition = newest.newest_low and runs.last_offset < newest.newest_offset))
+      as disputed
   from runs
-  group by source, account
+  inner join newest on newest.source = runs.source and newest.scope = runs.scope
+  group by runs.source, runs.scope
 ),
 ordered as (
-  select tries.*, (runs.run_ended_at, tries.run_id, tries.try_number) as position
+  select tries.*, (source_runs.run_ended_at, tries.run_id, tries.try_number) as position
   from tries
-  inner join runs on runs.source = tries.source and runs.account = tries.account and runs.run_id = tries.run_id
+  inner join (select source, run_id, run_ended_at from runs where scope = '*') as source_runs
+    on source_runs.source = tries.source and source_runs.run_id = tries.run_id
 ),
 per_account as (
   select
-    source,
+    ordered.source as source,
     account,
     argMax(ended_at, position) as last_attempt_at,
     argMax(status, position) as last_status,
@@ -88,13 +127,15 @@ per_account as (
     argMaxIf(records, position, status = 'ok') as success_records,
     argMaxIf(position, position, status = 'ok') as success_position,
     groupArray((position, status)) as tried,
-    max((source, run_id) in (select source, run_id from newest_runs)) as in_latest_run,
+    max(run_id = source_newest.newest_run and try_number = source_newest.newest_try) as in_latest_run,
     countIf(ended_at >= now64(3, 'UTC') - interval 7 day) as attempts_7d,
     countIf(status = 'failed' and ended_at >= now64(3, 'UTC') - interval 7 day) as failures_7d,
     countIf(status = 'conflict' and ended_at >= now64(3, 'UTC') - interval 7 day) as conflicts_7d,
     greatest(0, maxIf(clock_ahead_s, ended_at >= now64(3, 'UTC') - interval 7 day)) as clock_ahead_s
   from ordered
-  group by source, account
+  inner join (select source, newest_run, newest_try from newest where scope = '*') as source_newest
+    on source_newest.source = ordered.source
+  group by ordered.source, account
 ),
 evidence as (
   select
@@ -104,11 +145,9 @@ evidence as (
     CAST(last_status AS Nullable(String)) as last_status,
     CAST(if(last_status = 'failed', last_error_kind, NULL) AS Nullable(String)) as last_error_kind,
     CAST(in_latest_run AS Nullable(UInt8)) as in_latest_run,
-    CAST(run_order.by_clock != run_order.by_arrival
-         and dateDiff('second', run_order.arrival_ended_at, run_order.clock_ended_at)
-             <= {{ order_tolerance_minutes }} * 60 AS Nullable(UInt8)) as order_uncertain,
+    CAST(source_order.disputed or account_order.disputed AS Nullable(UInt8)) as order_uncertain,
     CAST(if(succeeded, success_ended_at, NULL) AS Nullable(DateTime64(3, 'UTC'))) as last_success_at,
-    CAST(if(succeeded, success_records, NULL) AS Nullable(UInt32)) as last_success_records,
+    CAST(if(succeeded, success_records, NULL) AS Nullable(UInt64)) as last_success_records,
     CAST(arrayCount(t -> t.2 = 'failed' and (not succeeded or t.1 > success_position), tried)
          AS Nullable(UInt32)) as failures_since_success,
     CAST(attempts_7d AS Nullable(UInt32)) as attempts_7d,
@@ -122,7 +161,10 @@ evidence as (
     {{ no_time }} as raw_arrived_at,
     {{ no_time }} as model_ingested_at
   from per_account
-  inner join run_order on run_order.source = per_account.source and run_order.account = per_account.account
+  inner join (select source, disputed from disputes where scope = '*') as source_order
+    on source_order.source = per_account.source
+  inner join disputes as account_order
+    on account_order.source = per_account.source and account_order.scope = per_account.account
 
   union all
 

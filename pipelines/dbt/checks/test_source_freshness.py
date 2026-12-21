@@ -179,9 +179,10 @@ class Native(unittest.TestCase):
     def json(self, sql):
         return json.loads(self.db.query(sql, "JSONCompact").bytes())
 
-    def insert(self, table, payload, kafka_ts, ingested_at=None, key=""):
+    def insert(self, table, payload, kafka_ts, ingested_at=None, key="", partition=0):
+        # Offsets count up in the order rows are inserted: the order they arrived in.
         self.offset += 1
-        row = {"partition": 0, "offset": self.offset, "key": key, "kafka_ts": stamp(kafka_ts),
+        row = {"partition": partition, "offset": self.offset, "key": key, "kafka_ts": stamp(kafka_ts),
                "ingested_at": stamp(ingested_at or kafka_ts), "payload": payload}
         self.db.query(f"INSERT INTO raw.{table} FORMAT JSONEachRow " + json.dumps(row))
 
@@ -193,11 +194,11 @@ class Native(unittest.TestCase):
         self.insert(source, payload, extracted, key=f"{endpoint}:{rid}")
 
     def receipt(self, source, run, account, status, finished, *, attempt=1, records=1, error=None,
-                ingested=None, started=None):
+                ingested=None, started=None, partition=0):
         body = sr.receipt(source, f"scheduled__{run.isoformat()}", run.isoformat(), account, attempt,
                           status, started or run, finished, records, error)
         self.insert(source, json.dumps(body, ensure_ascii=False), finished, ingested or finished,
-                    key=f"sync:{body['id']}")
+                    key=f"sync:{body['id']}", partition=partition)
         return body
 
     def insert_body(self, table, body, key=None, at=None):
@@ -237,8 +238,11 @@ class Native(unittest.TestCase):
         self.receipt("telegram", last, "main", "ok", last + timedelta(minutes=5), records=4)
         self.receipt("telegram", last, "main", "ok", last + timedelta(minutes=5), records=4)  # redelivered
         self.receipt("telegram", last, "work", "failed", last + timedelta(minutes=4), error=ended)
-        self.receipt("telegram", last, "work", "failed", last + timedelta(minutes=9), attempt=2, error=ended)
         self.receipt("telegram", last, "quiet", "partial", last + timedelta(minutes=5))
+        # The task failed for work's sake, so its retry read every account again.
+        self.receipt("telegram", last, "main", "ok", last + timedelta(minutes=7), attempt=2, records=4)
+        self.receipt("telegram", last, "quiet", "partial", last + timedelta(minutes=8), attempt=2)
+        self.receipt("telegram", last, "work", "failed", last + timedelta(minutes=9), attempt=2, error=ended)
         # An old receipt delivered late must not pass for the newest.
         self.receipt("telegram", old, "work", "ok", old + timedelta(minutes=5), ingested=now - timedelta(minutes=10))
         for account, sent, extracted in (("main", last - timedelta(minutes=10), last),
@@ -277,7 +281,7 @@ class Native(unittest.TestCase):
         self.scenario()
         self.build()
         syncs = self.json("SELECT count(), uniqExact(attempt_key) FROM ods.source_syncs")["data"][0]
-        self.assertEqual([int(v) for v in syncs], [13, 13])  # duplicates once, bogus ones not at all
+        self.assertEqual([int(v) for v in syncs], [15, 15])  # duplicates once, bogus ones not at all
         rows = self.freshness()
         self.assertEqual(sorted(rows), [("garmin", ""), ("homeassistant", ""), ("telegram", "main"),
                                         ("telegram", "quiet"), ("telegram", "spare"), ("telegram", "work"),
@@ -286,7 +290,7 @@ class Native(unittest.TestCase):
         main, work = rows[("telegram", "main")], rows[("telegram", "work")]
         self.assertEqual((main["last_status"], int(main["in_latest_run"]), int(main["failures_since_success"]),
                           int(main["order_uncertain"]), int(main["conflicts_7d"])), ("ok", 1, 0, 0, 0))
-        self.assertNear(main["last_success_at"], self.now - h + timedelta(minutes=5))
+        self.assertNear(main["last_success_at"], self.now - h + timedelta(minutes=7))
         self.assertEqual(int(main["future_events"]), 1)
         self.assertEqual((work["last_status"], work["last_error_kind"], int(work["failures_since_success"])),
                          ("failed", "auth", 3))
@@ -325,10 +329,10 @@ class Native(unittest.TestCase):
         # The newest try failed: FAILING, with the old success as its own line.
         self.assertRegex(text, r"telegram/work: sync FAILING")
         self.assertIn("auth", text)
-        self.assertRegex(block(text, "telegram/work"), r"last complete success .*: STALE")
-        # No receipt from the newest run: not known why, so not judged.
+        self.assertRegex(block(text, "telegram/work"), r"last observed complete success .*: STALE")
+        # No receipt from the newest observed try: not known why, so not judged.
         self.assertRegex(text, r"telegram/spare: sync UNKNOWN")
-        self.assertIn("no receipt from the newest run", text)
+        self.assertIn("no receipt from the newest observed try", text)
         self.assertRegex(text, r"telegram/quiet: sync PARTIAL")
         self.assertRegex(text, r"garmin: sync OK")
         self.assertIn("clock", text)
@@ -379,12 +383,13 @@ class Native(unittest.TestCase):
                 self.assertTrue(block(text, f"telegram/{account}").startswith(
                     f"telegram/{account}: sync {health}, warehouse OK"), text)
         for account in ("failed", "partial", "stopped"):
-            self.assertRegex(block(text, f"telegram/{account}"), r"last complete success .*\(1h 1\dm ago\)")
-        self.assertRegex(block(text, "telegram/healthy"), r"last complete success .*\(13m ago\), 3 records: OK")
+            self.assertRegex(block(text, f"telegram/{account}"), r"last observed complete success .*\(1h 1\dm ago\)")
+        self.assertRegex(block(text, "telegram/healthy"),
+                         r"last observed complete success .*\(13m ago\), 3 records: OK")
         self.assertIn("idle - no new events for 3d", block(text, "telegram/healthy"))
         self.assertIn("failed (timeout)", block(text, "telegram/failed"))
         self.assertIn("not known which", block(text, "telegram/stopped"))
-        self.assertIn("no complete success in the last 35 days", block(text, "telegram/initial"))
+        self.assertIn("no complete success observed in the last 35 days", block(text, "telegram/initial"))
         self.assertRegex(block(text, "telegram/zero"), r"0 records: OK")
         self.assertNotRegex(block(text, "telegram/zero"), r"sync (FAILING|UNKNOWN)")
 
@@ -445,7 +450,8 @@ class Native(unittest.TestCase):
         now, m = self.now, timedelta(minutes=1)
         earlier, later, long_ago = now - 80 * m, now - 25 * m, now - 4 * 60 * m
         # Arrival order says the earlier run's failure came last; its clock says
-        # it ended three minutes before the later run's success.
+        # it ended three minutes before the later run's success. Which run is
+        # the source's newest is then not known, so no account is judged.
         self.receipt("telegram", later, "order", "ok", now - 20 * m)
         self.receipt("telegram", later, "late", "ok", now - 21 * m)
         self.receipt("telegram", earlier, "order", "failed", now - 23 * m, error=TimeoutError())
@@ -454,14 +460,152 @@ class Native(unittest.TestCase):
                      ingested=now - 5 * m)
         self.build()
         rows = self.freshness()
-        self.assertEqual(int(rows[("telegram", "order")]["order_uncertain"]), 1)
-        late = rows[("telegram", "late")]
+        for account in ("order", "late"):
+            self.assertEqual(int(rows[("telegram", account)]["order_uncertain"]), 1, account)
+        text = self.report("telegram")
+        for account in ("order", "late"):
+            self.assertTrue(block(text, f"telegram/{account}").startswith(f"telegram/{account}: sync UNKNOWN"))
+            self.assertIn("which try came last is not certain", block(text, f"telegram/{account}"))
+
+    def test_an_old_receipt_delivered_late_does_not_replace_the_newer_run(self):
+        now, m = self.now, timedelta(minutes=1)
+        later, long_ago = now - 25 * m, now - 4 * 60 * m
+        self.receipt("telegram", later, "late", "ok", now - 21 * m)
+        self.receipt("telegram", long_ago, "late", "failed", long_ago + 10 * m, error=TimeoutError(),
+                     ingested=now - 5 * m)
+        self.build()
+        late = self.freshness()[("telegram", "late")]
         self.assertEqual((late["last_status"], int(late["order_uncertain"]), int(late["in_latest_run"])),
                          ("ok", 0, 1))
+        self.assertTrue(block(self.report("telegram"), "telegram/late").startswith("telegram/late: sync OK"))
+
+    def test_every_account_is_judged_by_the_newest_observed_try_of_the_newest_run(self):
+        # One task try reads every account, so a retry that sent a receipt
+        # for one account and none for another leaves that other unknown,
+        # whatever its earlier try or run said.
+        now, m = self.now, timedelta(minutes=1)
+        first, second = now - 80 * m, now - 20 * m
+        for account in ("primary", "secondary"):
+            self.receipt("telegram", first, account, "ok", first + 5 * m)
+        self.receipt("telegram", second, "primary", "ok", second + 3 * m, records=2)
+        self.receipt("telegram", second, "secondary", "failed", second + 4 * m, error=TimeoutError())
+        self.receipt("telegram", second, "secondary", "ok", second + 12 * m, attempt=2)
+        self.build()
+        rows = self.freshness()
+        primary, secondary = rows[("telegram", "primary")], rows[("telegram", "secondary")]
+        self.assertEqual((int(primary["in_latest_run"]), int(secondary["in_latest_run"])), (0, 1))
+        self.assertEqual((secondary["last_status"], int(secondary["order_uncertain"])), ("ok", 0))
+        self.assertNear(primary["last_success_at"], second + 3 * m)  # its history is kept apart
         text = self.report("telegram")
-        self.assertTrue(block(text, "telegram/order").startswith("telegram/order: sync UNKNOWN"))
-        self.assertIn("which try came last is not certain", block(text, "telegram/order"))
-        self.assertTrue(block(text, "telegram/late").startswith("telegram/late: sync OK"))
+        main = block(text, "telegram/primary")
+        self.assertTrue(main.startswith("telegram/primary: sync UNKNOWN"), main)
+        self.assertIn("no receipt from the newest observed try", main)
+        self.assertRegex(main, r"last observed complete success .*, 2 records: OK")
+        self.assertTrue(block(text, "telegram/secondary").startswith("telegram/secondary: sync OK"))
+        # Its own receipt from that try is what leads, once there is one.
+        self.receipt("telegram", second, "primary", "failed", second + 11 * m, attempt=2, error=TimeoutError())
+        self.build()
+        primary = self.freshness()[("telegram", "primary")]
+        self.assertEqual((int(primary["in_latest_run"]), primary["last_status"]), (1, "failed"))
+        self.assertTrue(block(self.report("telegram"), "telegram/primary").startswith("telegram/primary: sync FAILING"))
+
+    def order_flag(self, gap, *, disjoint=False, partitions=(0, 0)):
+        """Two runs; the one that ended `gap` seconds earlier by its clock arrived last."""
+        self.tearDown()
+        self.setUp()
+        newer = self.now - timedelta(minutes=20)
+        older_account = "older" if disjoint else "newer"
+        older_end = newer - timedelta(seconds=gap)
+        self.receipt("telegram", newer - timedelta(minutes=10), "newer", "ok", newer, partition=partitions[0])
+        # The older run started before it ended, however wide the gap.
+        self.receipt("telegram", min(newer - timedelta(minutes=50), older_end - timedelta(minutes=10)),
+                     older_account, "ok", older_end, partition=partitions[1])
+        self.build()
+        rows = self.freshness()
+        return {account: int(row["order_uncertain"]) for (_, account), row in rows.items() if _ == "telegram"}
+
+    def test_a_disputed_order_is_at_most_thirty_minutes_inclusive(self):
+        flags = [self.order_flag(gap)["newer"] for gap in (1799, 1800, 1800.001, 1801)]
+        self.assertEqual(flags, [1, 1, 0, 0])
+
+    def test_the_order_is_disputed_for_the_whole_source_even_across_disjoint_accounts(self):
+        # Each account sent one receipt, in a different run: five minutes
+        # apart by the clocks, the other way round by arrival.
+        self.assertEqual(self.order_flag(300, disjoint=True), {"newer": 1, "older": 1})
+        text = self.report("telegram")
+        for account in ("newer", "older"):
+            self.assertTrue(block(text, f"telegram/{account}").startswith(f"telegram/{account}: sync UNKNOWN"))
+        # Arrival agreeing with the clocks: the newest run is known, and the
+        # account without a receipt there is the one not judged.
+        self.tearDown()
+        self.setUp()
+        newer = self.now - timedelta(minutes=20)
+        self.receipt("telegram", newer - timedelta(minutes=15), "older", "ok", newer - timedelta(minutes=5))
+        self.receipt("telegram", newer - timedelta(minutes=10), "newer", "ok", newer)
+        self.build()
+        text = self.report("telegram")
+        self.assertTrue(block(text, "telegram/newer").startswith("telegram/newer: sync OK"))
+        self.assertTrue(block(text, "telegram/older").startswith("telegram/older: sync UNKNOWN"))
+        self.assertIn("no receipt from the newest observed try", block(text, "telegram/older"))
+
+    def test_offsets_in_different_partitions_do_not_order_runs(self):
+        # The newer run's receipt sits in another partition: its offset says
+        # nothing about the older one's, so within the band the order is in doubt.
+        self.assertEqual(self.order_flag(300, disjoint=True, partitions=(1, 0)), {"newer": 1, "older": 1})
+        self.assertEqual(self.order_flag(300, partitions=(1, 0))["newer"], 1)
+        # Outside the band the clocks decide, partitions or not.
+        self.assertEqual(self.order_flag(7200, disjoint=True, partitions=(1, 0)), {"newer": 0, "older": 0})
+
+    def test_receipts_must_carry_every_field_with_its_type_and_their_full_count(self):
+        now, m = self.now, timedelta(minutes=1)
+        run = now - 30 * m
+        run_id = f"scheduled__{run.isoformat()}"
+
+        def body(account, status="ok", attempt=1, **record):
+            error = TimeoutError() if status == "failed" else None
+            made = json.loads(json.dumps(sr.receipt("telegram", run_id, run.isoformat(), account, 1, status, run,
+                                                    now - 25 * m, 0, error)))
+            made["id"] = f"{run_id}/{account}/{attempt}"
+            made["record"]["try"] = attempt
+            for field, value in record.items():
+                if value is KeyError:
+                    del made["record"][field]
+                else:
+                    made["record"][field] = value
+            return made
+
+        cases = {
+            "kindless": body("kindless", "failed", error_kind=KeyError),
+            "kindnumber": body("kindnumber", "failed", error_kind=1),
+            "kindunknown": body("kindunknown", "failed", error_kind="boom"),
+            "failed": body("failed", "failed"),
+            "nullkind": body("nullkind"),
+            "nokind": body("nokind", error_kind=KeyError),
+            "kindonok": body("kindonok", error_kind="timeout"),
+            "zero": body("zero", records=0),
+            "wide": body("wide", records=2**32),
+            "widest": body("widest", records=2**64 - 1),
+            "beyond": body("beyond", records=2**64),
+            "negative": body("negative", records=-1),
+            "fraction": body("fraction", records=1.0),
+            "widetry": body("widetry", attempt=2**32),
+        }
+        for made in cases.values():
+            self.insert_body("telegram", made, at=now - 25 * m)
+        self.build()
+        kept = self.json("SELECT account, status, error_kind, toString(records) FROM ods.source_syncs ORDER BY 1")
+        # A kind off the fixed list is still a string on a failure: `other`.
+        self.assertEqual(kept["data"], [["failed", "failed", "timeout", "0"],
+                                        ["kindunknown", "failed", "other", "0"], ["nullkind", "ok", None, "0"],
+                                        ["wide", "ok", None, "4294967296"],
+                                        ["widest", "ok", None, "18446744073709551615"], ["zero", "ok", None, "0"]])
+        rows = self.freshness()
+        self.assertEqual(int(rows[("telegram", "widest")]["last_success_records"]), 2**64 - 1)
+        self.assertEqual(int(rows[("telegram", "wide")]["last_success_records"]), 2**32)
+        text = self.report("telegram")
+        self.assertRegex(block(text, "telegram/widest"), r"18446744073709551615 records: OK")
+        self.assertRegex(block(text, "telegram/wide"), r"4294967296 records: OK")
+        self.assertTrue(block(text, "telegram/failed").startswith("telegram/failed: sync FAILING"))
 
     def test_homeassistant_raw_and_ods_arrivals_are_told_apart(self):
         now = self.now

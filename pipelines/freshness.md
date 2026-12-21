@@ -35,11 +35,14 @@ small record to its own topic with the usual envelope, endpoint `sync`, key
   chats left for the next run), `failed`.
 - `error_kind`: from the exception's class, never its text: `auth` (the
   session or login is no longer accepted), `rate_limited`, `timeout`,
-  `network`, `delivery`, `other`. A saved state that cannot be read is a
-  `failed` try too, and the task still fails.
-- `records`: what the try handed to Kafka. An `ok` or `partial` Telegram
-  receipt goes out only after the account's records were flushed; an `ok`
-  Garmin receipt only after the last flush and the saved login.
+  `network`, `delivery`, `other`. Always present: on a `failed` receipt a
+  kind (`other` when no exception was at hand), on any other `null`. A saved
+  state that cannot be read is a `failed` try too, and the task still fails.
+- `records`: what the try handed to Kafka, a whole number up to 64 bits; a
+  count outside that, or a try number above 32 bits, sends no receipt
+  rather than one the warehouse would cut down. An `ok` or `partial`
+  Telegram receipt goes out only after the account's records were flushed;
+  an `ok` Garmin receipt only after the last flush and the saved login.
 - No message text, names, chat ids, or error messages: nothing to mask, and
   the sensitive flags are set, all clear.
 
@@ -48,6 +51,11 @@ cannot raise, its delivery errors are counted apart from the data's, and a
 receipt that is not delivered is simply missing. Telegram gives each account
 a producer of its own, so a receipt still queued never counts against the
 next account's records; Garmin has one account and sends its receipt last.
+Sending a receipt never waits: one the producer's queue has no room for is
+held, and the waiting - for room, then for delivery - happens once, after
+every account was read, within `RECEIPT_WAIT` (10 seconds) for all of them,
+never out of the reading budget. A receipt still not delivered then is
+counted and logged.
 Where no producer could be built, or the records were not confirmed, there
 is no receipt. A try whose try number the job cannot tell sends none either:
 every such try of a run would share one key. Telegram's photos task sends
@@ -58,7 +66,8 @@ none: it runs whatever the sync did, so it proves nothing about it.
 own order). A receipt counts only if all of it agrees: the topic and the
 body name the same source, the key is `sync:` and the id, the id is the
 run, the account and the try, the account is one that source has, and every
-field is there with its type - a missing count or try is not read as 0.
+field is there with its type as sent - a missing count, try or `error_kind`
+is not read as 0 or null, and a count is kept whole to 64 bits.
 Anything else is left out. Copies of one try that agree are one row; copies
 that disagree are one row with status `conflict`, never a success.
 `ended_at` is the earlier of the job's `finished_at` and the warehouse's
@@ -66,12 +75,24 @@ that disagree are one row with status `conflict`, never a success.
 
 ### Which try is the newest
 
-Tries are ordered by run - when the run's last try ended - then by try
-number within the run, so a retry on a slow clock still comes after the try
-it retried, and a receipt delivered hours late is placed by its run's time.
-When the runs' clocks and the order their receipts arrived in name
-different newest runs less than 30 minutes apart, `order_uncertain` is 1
-and the report does not judge the account.
+Only tries with a receipt are observed: a try that sent none at all cannot
+be told from one that never ran, so every "try" and "success" below is an
+observed one. Tries are ordered by run - when the run's last try ended, over
+all the source's accounts - then by try number within the run, so a retry on
+a slow clock still comes after the try it retried, and a receipt delivered
+hours late is placed by its run's time. One task try reads every account, so
+the source's newest observed try is the highest try with any receipt in its
+newest run. An account with no receipt from that very try is not judged,
+whatever an earlier try or run said; its last success is still shown apart.
+
+The newest run is in doubt - `order_uncertain` is 1 and the report does not
+judge the account - when another run ended at most 30 minutes before it by
+the clocks (inclusive, to the millisecond) and its receipts cannot be shown
+to have arrived first. Arrival is shown only by offsets within one
+partition (the raw topics have one); receipts in different partitions are
+never put in order that way. This is judged for the whole source, so a
+doubt about which run is newest holds for every account, even one with
+receipts in only one of the runs, and again for each account's own runs.
 
 ### The build
 
@@ -95,8 +116,8 @@ lab-mcp's `freshness.py`, `report(clickhouse, source="")`: two fixed queries
 to the warehouse's clock now. When a query fails the reason is one of a few
 fixed sentences: no text of the warehouse's reply is shown.
 
-Each sync line leads with the newest try, then gives the last complete
-success and its age on a line of its own:
+Each sync line leads with the newest observed try, then gives the last
+observed complete success and its age on a line of its own:
 
 | Health | Meaning |
 |---|---|
@@ -105,7 +126,7 @@ success and its age on a line of its own:
 | FAILING | the newest try failed |
 | LATE | no try within one interval plus an hour, but within two |
 | STALE | no try for longer; for Home Assistant, no arrival in 2 hours (30 minutes is OK) - a guess, not a schedule |
-| UNKNOWN | not proved: no receipt from the newest run (stopped, removed, still running or not delivered - not known which), receipts that disagree or whose order is in doubt, no receipts in 35 days, the table or a value missing or malformed, a time ahead of the clock, conflicting rows, a query refused |
+| UNKNOWN | not proved: no receipt from the source's newest observed try (stopped, removed, still running or not delivered - not known which), receipts that disagree or whose order is in doubt, no receipts in 35 days, the table or a value missing or malformed, a time ahead of the clock, conflicting rows, a query refused |
 
 The last complete success is judged on its own line by the same intervals
 (OK, LATE, STALE). A success with no new records is a success.
@@ -127,8 +148,10 @@ not OK, each line says its evidence stops at that build.
   Scheduler log lines are not used: they say a run was mentioned, not that it
   synced.
 - A try that is killed (time limit, out of memory, a lost pod) sends no
-  receipt. It shows as no receipt from the newest run, then as the tries
-  growing old - never as a failure kind.
+  receipt. When another account's receipt shows that try, the account shows
+  as having no receipt from the newest observed try; when no account sent
+  one, the try is not seen at all and the line speaks of the try before it
+  until the tries grow old - never as a failure kind.
 - An account with nothing in 35 days of receipts and 7 days of data is not
   listed; the source then shows as missing from the build.
 - ODS arrival is read among states that changed in the last 7 days: a state

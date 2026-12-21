@@ -111,8 +111,8 @@ def test_healthy_sources_report_cadence_age_and_both_kinds_of_success():
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync OK, warehouse OK")
     assert "expected hourly at :20 (job ingest_telegram)" in main
-    assert "latest try 2026-12-21 15:25:00Z (35m ago): ok" in main
-    assert "last complete success 2026-12-21 15:25:00Z (35m ago), 12 records: OK" in main
+    assert "latest observed try 2026-12-21 15:25:00Z (35m ago): ok" in main
+    assert "last observed complete success 2026-12-21 15:25:00Z (35m ago), 12 records: OK" in main
     assert "newest event 2026-12-21 15:19:00Z (41m ago)" in main
     assert "newest extraction 2026-12-21 15:20:01Z (39m ago)" in main
     garmin = block(text, "garmin")
@@ -134,8 +134,8 @@ def test_a_failing_account_leads_with_the_failure_and_ages_its_last_success_apar
         data_event_at="2026-12-18 09:15:00.000")})))
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync FAILING, warehouse OK")
-    assert "last complete success 2026-12-18 09:31:00Z (3d 6h 29m ago), 12 records: STALE" in main
-    assert "latest try 2026-12-21 15:21:00Z (39m ago): failed (auth)" in main
+    assert "last observed complete success 2026-12-18 09:31:00Z (3d 6h 29m ago), 12 records: STALE" in main
+    assert "latest observed try 2026-12-21 15:21:00Z (39m ago): failed (auth)" in main
     assert "78 failed tries since the last success" in main
     assert "last 7 days: 168 tries, 78 failed" in main
     assert "idle" not in main
@@ -159,7 +159,7 @@ def test_no_try_for_too_long_is_stale_whatever_the_last_one_said():
         last_success_at="2026-12-18 09:20:00.000")})))
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync STALE")
-    assert "latest try 2026-12-18 09:31:00Z (3d 6h 29m ago): failed (timeout)" in main
+    assert "latest observed try 2026-12-18 09:31:00Z (3d 6h 29m ago): failed (timeout)" in main
 
 
 def test_a_partial_try_is_progress_with_work_left():
@@ -172,11 +172,12 @@ def test_a_partial_try_is_progress_with_work_left():
 # A success 73 minutes ago, then what the newest try said: the headline is
 # the newest evidence, and the success's age is a line of its own.
 @pytest.mark.parametrize("newest, health, says", [
-    (dict(last_status="ok"), "OK", "latest try 2026-12-21 15:40:00Z (20m ago): ok"),
+    (dict(last_status="ok"), "OK", "latest observed try 2026-12-21 15:40:00Z (20m ago): ok"),
     (dict(last_status="failed", last_error_kind="network"), "FAILING", "failed (network)"),
     (dict(last_status="partial"), "PARTIAL", "partial: work left for the next run"),
     (dict(last_status="conflict"), "UNKNOWN", "its receipts disagree"),
-    (dict(last_status="ok", in_latest_run=0), "UNKNOWN", "no receipt from the newest run of ingest_telegram"),
+    (dict(last_status="ok", in_latest_run=0), "UNKNOWN",
+     "no receipt from the newest observed try of ingest_telegram"),
     (dict(last_status="ok", order_uncertain=1), "UNKNOWN", "which try came last is not certain"),
 ])
 def test_the_newest_try_leads_and_the_last_success_is_aged_apart(newest, health, says):
@@ -185,7 +186,7 @@ def test_the_newest_try_leads_and_the_last_success_is_aged_apart(newest, health,
     main = block(text, "telegram/main")
     assert main.startswith(f"telegram/main: sync {health}, warehouse OK")
     assert says in main
-    assert "last complete success 2026-12-21 14:47:00Z (1h 13m ago), 12 records: OK" in main
+    assert "last observed complete success 2026-12-21 14:47:00Z (1h 13m ago), 12 records: OK" in main
 
 
 def test_a_missing_receipt_names_no_cause():
@@ -201,7 +202,7 @@ def test_a_first_partial_try_is_partial_not_failing():
         last_status="partial", last_success_at=None, last_success_records=None)})))
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync PARTIAL")
-    assert "no complete success in the last 35 days" in main
+    assert "no complete success observed in the last 35 days" in main
 
 
 def test_a_success_with_no_new_records_is_ok():
@@ -246,7 +247,7 @@ def test_tries_without_any_success_are_failing():
         last_status="failed", last_error_kind="rate_limited", last_success_at=None,
         last_success_records=None, failures_since_success=4)})))
     assert block(text, "garmin").startswith("garmin: sync FAILING, warehouse OK")
-    assert "no complete success in the last 35 days" in block(text, "garmin")
+    assert "no complete success observed in the last 35 days" in block(text, "garmin")
 
 
 def test_sources_missing_from_the_build_are_unknown():
@@ -347,7 +348,9 @@ def test_an_account_missing_from_the_newest_run_is_unknown():
     text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(in_latest_run=0)})))
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync UNKNOWN")
-    assert "no receipt from the newest run" in main
+    assert "no receipt from the newest observed try" in main
+    # A try that sent no receipt at all is not seen: nothing promises it is.
+    assert "a try that sent no receipt at all is not seen" in text
 
 
 @pytest.mark.parametrize("event, says", [
@@ -395,6 +398,24 @@ def test_counts_arrive_as_strings_too():
         failures_since_success="3", attempts_7d="168", failures_7d="3", last_status="failed",
         last_error_kind="timeout")})))
     assert "3 failed tries since the last success" in block(text, "telegram/main")
+
+
+@pytest.mark.parametrize("records, says", [
+    ("0", "0 records: OK"),
+    ("4294967296", "4294967296 records: OK"),
+    ("18446744073709551615", "18446744073709551615 records: OK"),
+])
+def test_record_counts_keep_their_full_width(records, says):
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(last_success_records=records)})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync OK") and says in main
+
+
+@pytest.mark.parametrize("records", ["18446744073709551616", "-1", "1.5", True, 1.5])
+def test_a_count_outside_its_width_is_malformed_not_cut(records):
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(last_success_records=records)})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync UNKNOWN") and "malformed" in main
 
 
 def test_error_text_never_appears_even_if_a_row_carried_it():

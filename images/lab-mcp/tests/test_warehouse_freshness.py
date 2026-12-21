@@ -77,8 +77,8 @@ def test_two_fixed_queries_judge_stale_and_missing_evidence(monkeypatch, clickho
     # The newest try failed: that leads; the success three days back is aged on its own line.
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync FAILING, warehouse OK")
-    assert "latest try 2026-12-21 15:21:00Z (39m ago): failed (auth)" in main
-    assert "last complete success 2026-12-18 09:31:00Z (3d 6h 29m ago), 12 records: STALE" in main
+    assert "latest observed try 2026-12-21 15:21:00Z (39m ago): failed (auth)" in main
+    assert "last observed complete success 2026-12-18 09:31:00Z (3d 6h 29m ago), 12 records: STALE" in main
     assert "garmin: UNKNOWN - nothing about it in the newest build" in text
     assert block(text, "homeassistant").startswith("homeassistant: raw arrival OK, ODS arrival OK, warehouse OK")
     assert sent(seen) == [("POST", "/", JSON_COMPACT, freshness.NOW_QUERY),

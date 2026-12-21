@@ -15,7 +15,10 @@
 -- the same source, the key is `sync:` and the id, the id is the run, the
 -- account (`-` for none) and the try, the account is one that source has
 -- (Telegram's are named, Garmin's is ''), and every field is there with
--- its type - a missing count or try is not read as 0. Anything else is
+-- its type as the job sent it - a missing count or try is not read as 0,
+-- a count is a whole number of at most 64 bits, kept whole, and
+-- `error_kind` is there on every receipt: a string on a failure (one off
+-- the fixed list counts as `other`), null on any other. Anything else is
 -- left out rather than guessed at. Copies of one try that agree are one
 -- row (`copies`); copies that disagree are one row with status `conflict`,
 -- which is never taken for a success.
@@ -62,18 +65,24 @@ typed as (
     parseDateTime64BestEffortOrNull(JSONExtractString(record, 'finished_at'), 3, 'UTC') as finished_at,
     JSONExtractUInt(record, 'records') as records
   from receipts
+  -- Types are read from the body as sent: `record` above is re-written,
+  -- and that turns 1.0 into 1.
   where JSONType(payload, 'run_id') = 'String' and run_id != ''
     and JSONType(payload, 'id') = 'String'
     and key = concat('sync:', attempt_key)
-    and JSONType(record, 'receipt') in ('Int64', 'UInt64') and JSONExtractInt(record, 'receipt') = 1
-    and JSONType(record, 'account') = 'String'
-    and JSONType(record, 'try') in ('Int64', 'UInt64') and JSONExtractInt(record, 'try') between 0 and 4294967295
+    and JSONType(payload, 'record', 'receipt') in ('Int64', 'UInt64') and JSONExtractInt(record, 'receipt') = 1
+    and JSONType(payload, 'record', 'account') = 'String'
+    and JSONType(payload, 'record', 'try') in ('Int64', 'UInt64')
+    and JSONExtractInt(record, 'try') between 0 and 4294967295
     and attempt_key = concat(run_id, '/', if(account = '', '-', account), '/', toString(try_number))
-    and JSONType(record, 'status') = 'String' and status in ('ok', 'partial', 'failed')
-    and (status = 'failed' or JSONType(record, 'error_kind') = 'Null')
-    and JSONType(record, 'records') in ('Int64', 'UInt64') and JSONExtractInt(record, 'records') >= 0
-    and JSONType(record, 'started_at') = 'String' and started_at is not null
-    and JSONType(record, 'finished_at') = 'String' and finished_at is not null
+    and JSONType(payload, 'record', 'status') = 'String' and status in ('ok', 'partial', 'failed')
+    and JSONHas(payload, 'record', 'error_kind')
+    and ((status = 'failed' and JSONType(payload, 'record', 'error_kind') = 'String')
+         or (status != 'failed' and JSONType(payload, 'record', 'error_kind') = 'Null'))
+    and (JSONType(payload, 'record', 'records') = 'UInt64'
+         or (JSONType(payload, 'record', 'records') = 'Int64' and JSONExtractInt(record, 'records') >= 0))
+    and JSONType(payload, 'record', 'started_at') = 'String' and started_at is not null
+    and JSONType(payload, 'record', 'finished_at') = 'String' and finished_at is not null
     and started_at <= finished_at
 ),
 copies as (

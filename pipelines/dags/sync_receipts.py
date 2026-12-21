@@ -17,10 +17,14 @@ receipt cannot raise, and a receipt's delivery errors are counted apart
 from the data's. A receipt is sent only after the last flush of the records
 it speaks for, on that producer: Telegram gives each account a producer of
 its own, so a receipt still queued never counts against another account's
-records, and Garmin has one account and sends its receipt last. Where no
-producer could be built, or the records were not confirmed, there is no
-receipt: a missing receipt reads as "unknown", never as "ok" or "failed".
-A try without a try number sends none either (see Receipts.send).
+records, and Garmin has one account and sends its receipt last. Sending
+never waits: a receipt the queue has no room for is held, and only
+Receipts.flush waits - for room, then for delivery - within the time it is
+given. Where no producer could be built, or the records were not
+confirmed, there is no receipt. A try without a try number sends none
+either (see Receipts.send). The report can only judge the tries it has a
+receipt for: a try with none is not seen at all, so a missing receipt is
+never read as "ok" or "failed".
 
 This file is imported by the ingest jobs and is not one itself, which is why
 it never mentions the scheduler by name: the scheduler parses only files
@@ -55,7 +59,13 @@ _KINDS = {
 }
 # An account is its Secret key's suffix, lower-cased (telegram.py, accounts()).
 _ACCOUNT = re.compile(r"[a-z0-9._-]{0,64}")
-_TRIES = 3
+# The widths ods.source_syncs keeps (try_number UInt32, records UInt64):
+# anything wider is refused here rather than cut down there.
+_MAX_TRY = 2**32 - 1
+_MAX_RECORDS = 2**64 - 1
+# How a lost receipt is described in the job's log: the report has nothing
+# to show for such a try, so the log never promises that it shows one.
+UNSEEN = "the freshness report cannot see a try whose receipt it never got"
 
 
 def error_kind(error: BaseException | None) -> str | None:
@@ -91,8 +101,14 @@ def receipt(source: str, run_id: str, extracted_at: str, account: str, attempt: 
         raise ValueError("unknown status")
     if not isinstance(account, str) or not _ACCOUNT.fullmatch(account):
         raise ValueError("unexpected account name")
-    if not isinstance(records, int) or isinstance(records, bool) or records < 0:
+    if not isinstance(records, int) or isinstance(records, bool) or not 0 <= records <= _MAX_RECORDS:
         raise ValueError("records must be a count")
+    if attempt is not None and (not isinstance(attempt, int) or isinstance(attempt, bool)
+                                or not 0 <= attempt <= _MAX_TRY):
+        raise ValueError("try out of range")
+    # Always there: the failure's kind ("other" when none was at hand), and
+    # null for any other status.
+    kind = (error_kind(error) or "other") if status == "failed" else None
     rid = f"{run_id}/{account or '-'}/{'-' if attempt is None else attempt}"
     return {
         "source": source,
@@ -108,7 +124,7 @@ def receipt(source: str, run_id: str, extracted_at: str, account: str, attempt: 
             "started_at": _iso(started_at),
             "finished_at": _iso(finished_at),
             "records": records,
-            "error_kind": error_kind(error),
+            "error_kind": kind,
         },
         "sensitive": False,
         "sensitive_kinds": [],
@@ -128,7 +144,8 @@ class Receipts:
         self._extracted_at = extracted_at
         self._attempt = attempt
         self._errors = 0
-        self.sent = 0
+        self._held = []  # (key, value) the producer's queue had no room for yet
+        self.sent = 0  # handed to the producer
         self.failures = 0
         self.undelivered = 0
 
@@ -136,49 +153,70 @@ class Receipts:
         if err is not None:
             self._errors += 1
 
+    def _offer(self) -> set:
+        """Hands held receipts to the producer while its queue has room,
+        never waiting; returns the keys it refused outright."""
+        refused = set()
+        while self._held:
+            key, value = self._held[0]
+            try:
+                self._producer.produce(self._topic, key=key, value=value, on_delivery=self._delivered)
+            except BufferError:
+                break  # no room yet: kept for flush()
+            except Exception as e:
+                self._held.pop(0)
+                refused.add(key)
+                self.failures += 1
+                print(f"{self._source}: sync receipt not sent ({type(e).__name__}); {UNSEEN}")
+                continue
+            self._held.pop(0)
+            self.sent += 1
+        try:
+            self._producer.poll(0)
+        except Exception:
+            pass
+        return refused
+
     def send(self, account: str, status: str, started_at: datetime, records: int,
              error: BaseException | None = None) -> bool:
-        """Queues one receipt; True if queued. Never raises.
+        """Queues one receipt, never waiting and never raising; True unless
+        it was refused. One the queue has no room for is held for flush().
 
         A try without a number is declined: every such try of a run would
         share one key, so its receipt could stand for another try."""
         if self._attempt is None:
             self.failures += 1
-            print(f"{self._source}: try number unknown, so no sync receipt; "
-                  "the freshness report shows this try as unknown")
+            print(f"{self._source}: try number unknown, so no sync receipt; {UNSEEN}")
             return False
         try:
             body = receipt(self._source, self._run_id, self._extracted_at, account, self._attempt,
                            status, started_at, datetime.now(timezone.utc), records, error)
             value = json.dumps(body, ensure_ascii=False).encode()
             key = f"{ENDPOINT}:{body['id']}".encode()
-            for _ in range(_TRIES):
-                try:
-                    self._producer.produce(self._topic, key=key, value=value,
-                                           on_delivery=self._delivered)
-                    break
-                except BufferError:
-                    self._producer.poll(1)
-            else:
-                raise BufferError("queue full")
-            self._producer.poll(0)
         except Exception as e:
             self.failures += 1
-            print(f"{self._source}: sync receipt not sent ({type(e).__name__}); "
-                  "the freshness report shows this try as unknown")
+            print(f"{self._source}: sync receipt not sent ({type(e).__name__}); {UNSEEN}")
             return False
-        self.sent += 1
-        return True
+        self._held.append((key, value))
+        return key not in self._offer()
 
     def flush(self, timeout: float = 10.0) -> None:
-        """Waits for the receipts' delivery, at most `timeout`. Never raises."""
+        """Waits at most `timeout` seconds in all - for room for any held
+        receipt, then for delivery - and counts what is still not delivered
+        in `undelivered`. Never raises."""
+        left_time = max(0.0, float(timeout))
         try:
-            left = self._producer.flush(timeout)
+            while self._held and left_time > 0:
+                step = min(1.0, left_time)
+                self._producer.poll(step)
+                left_time -= step
+                self._offer()
+            left = self._producer.flush(left_time) if self.sent else 0
         except Exception as e:
-            self.undelivered = self.sent
-            print(f"{self._source}: sync receipts not confirmed ({type(e).__name__})")
+            self.undelivered = self.sent + len(self._held)
+            print(f"{self._source}: sync receipts not confirmed ({type(e).__name__}); {UNSEEN}")
             return
-        self.undelivered = min(self.sent, (left if isinstance(left, int) else 0) + self._errors)
+        queued = min(self.sent, (left if isinstance(left, int) else 0) + self._errors)
+        self.undelivered = queued + len(self._held)
         if self.undelivered:
-            print(f"{self._source}: {self.undelivered} sync receipt(s) not delivered; "
-                  "the freshness report shows those tries as unknown")
+            print(f"{self._source}: {self.undelivered} sync receipt(s) not delivered; {UNSEEN}")
