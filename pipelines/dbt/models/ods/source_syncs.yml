@@ -6,7 +6,10 @@ models:
       One row per try of an ingest job (Telegram per account, Garmin), from the
       content-free sync receipts the jobs write next to their records
       (pipelines/dags/sync_receipts.py). Rebuilt every run from the last 35 days
-      of receipts. No error text, no content. See pipelines/freshness.md.
+      of receipts. A receipt counts only when its topic, key, id, run, account
+      and try agree and every field is there with its type; copies of one try
+      that disagree are one row with status `conflict`. No error text, no
+      content. See pipelines/freshness.md.
     columns:
       - name: source
         description: The ingest job's source, telegram or garmin.
@@ -14,14 +17,14 @@ models:
       - name: account
         description: Telegram's account (`main` first); empty for Garmin.
       - name: attempt_key
-        description: "`<run_id>/<account or ->/<try or ->`; a receipt delivered twice is one row."
+        description: "`<run_id>/<account or ->/<try>`, as in the Kafka key; copies of a receipt are one row."
         tests: [not_null]
       - name: run_id
         description: The scheduler's run id the try belongs to.
       - name: try_number
-        description: Which try of the task this was, when the job could tell.
+        description: Which try of the task this was. A try whose number the job could not tell sends no receipt.
       - name: status
-        description: "`ok` (finished), `partial` (stopped on purpose, work left for the next run) or `failed`."
+        description: "`ok` (finished), `partial` (stopped on purpose, work left for the next run), `failed`, or `conflict` (copies of the receipt disagree: not judged)."
         tests: [not_null]
       - name: error_kind
         description: For a failed try, one of auth, rate_limited, timeout, network, delivery, other; never the error's text.
@@ -30,11 +33,17 @@ models:
       - name: finished_at
         description: When the try ended, by the job's clock.
       - name: records
-        description: Records the try handed to Kafka; for ok and partial tries, delivered before the receipt was sent.
+        description: Records the try handed to Kafka; for ok and partial tries, delivered before the receipt was sent. NULL for a conflict.
       - name: arrived_at
-        description: When the receipt reached raw, by the warehouse's clock.
+        description: When the receipt's first copy reached raw, by the warehouse's clock.
       - name: ended_at
         description: The earlier of finished_at and arrived_at, so a job clock running ahead never makes a try look newer.
         tests: [not_null]
       - name: clock_ahead_s
         description: Seconds the job's clock was ahead of the warehouse's; negative is the normal delivery delay.
+      - name: kafka_partition
+        description: The topic partition of the receipt's first copy.
+      - name: kafka_offset
+        description: Its offset there - the order receipts arrived in, whatever the clocks say.
+      - name: copies
+        description: How many copies of the receipt arrived.

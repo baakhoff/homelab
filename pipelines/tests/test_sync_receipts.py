@@ -110,13 +110,23 @@ def test_receipt_is_an_envelope_like_every_record_and_content_free():
     assert b'"endpoint": "sync"' in value
 
 
-def test_account_less_and_try_less_receipts_have_stable_keys():
-    producer, receipts = make(source="garmin", attempt=None)
+def test_account_less_receipts_have_stable_keys():
+    producer, receipts = make(source="garmin", attempt=2)
     assert receipts.send("", "ok", T0, 0) is True
     body = receipts_of(producer)[0]
-    assert body["id"] == f"{RUN}/-/-"
-    assert body["record"]["account"] == "" and body["record"]["try"] is None
+    assert body["id"] == f"{RUN}/-/2"
+    assert body["record"]["account"] == "" and body["record"]["try"] == 2
     assert body["record"]["error_kind"] is None
+
+
+def test_a_try_less_receipt_is_declined_rather_than_aliased(capsys):
+    # Without a try number every try of a run would share one key, so a
+    # receipt could stand for a different try: none is sent, and the
+    # report shows the try as unknown.
+    producer, receipts = make(source="garmin", attempt=None)
+    assert receipts.send("", "ok", T0, 0) is False
+    assert producer.messages == [] and receipts.failures == 1
+    assert "try number unknown" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("error, kind", [
@@ -533,6 +543,85 @@ def test_garmin_broken_receipts_never_change_the_run(garmin_run, monkeypatch):
     monkeypatch.setattr(Producer, "flush", broken)
     run()  # no exception: the data's own flush is GarminRaw's, which works
     assert saved == [True]
+
+
+def test_garmin_unreadable_saved_state_is_a_failed_receipt_and_still_fails(garmin_run, monkeypatch):
+    run, fail, log, saved, raws = garmin_run
+
+    def unreadable(*_a, **_k):
+        raise ValueError(SECRET_TEXT)
+
+    monkeypatch.setattr(garmin.Variable, "get", unreadable)
+    with pytest.raises(ValueError):
+        run()
+    record = only_receipt(raws)
+    assert (record["status"], record["error_kind"], record["records"]) == ("failed", "other", 0)
+    assert SECRET_TEXT not in json.dumps(receipts_of(raws[-1]._producer))
+    assert saved == []  # nothing logged in yet, nothing to save
+
+
+class QueueProducer:
+    """confluent_kafka.Producer as production builds it: flush() returns how
+    many messages are left in the whole queue, receipts included."""
+
+    hold_receipts = False
+    built = []
+
+    def __init__(self, _config):
+        self.messages, self.pending = [], []
+        QueueProducer.built.append(self)
+
+    def produce(self, topic, key, value, on_delivery=None):
+        self.messages.append((topic, key, value))
+        self.pending.append((key, on_delivery))
+
+    def poll(self, _timeout=0):
+        return 0
+
+    def flush(self, _timeout=None):
+        held = []
+        for key, callback in self.pending:
+            if QueueProducer.hold_receipts and key.startswith(b"sync:"):
+                held.append((key, callback))
+            elif callback is not None:
+                callback(None, None)
+        self.pending = held
+        return len(held)
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_a_receipt_stuck_in_one_accounts_queue_never_fails_the_next(monkeypatch, hold):
+    # The review's case: main delivers a record, its receipt stays queued,
+    # and the next account delivers nothing. Each account has a producer of
+    # its own (built where production builds it), so the next flush counts
+    # only its own queue.
+    module, _ = load_wired(monkeypatch, "telegram", {})
+    QueueProducer.hold_receipts, QueueProducer.built = hold, []
+    monkeypatch.setitem(sys.modules, "confluent_kafka", SimpleNamespace(Producer=QueueProducer))
+    reads = []
+
+    async def read(raw, account, *_):
+        reads.append(account)
+        if account == "main":
+            raw.send("messages", "1/1", {"id": 1})
+        return True
+
+    monkeypatch.setattr(module, "_sync", read)
+    found = {"main": "TELEGRAM_SESSION", "second": "TELEGRAM_SESSION_SECOND"}
+    assert module._read_accounts(RUN, found, 1, time.monotonic()) == []
+    assert reads == ["main", "second"]
+    assert [b["record"]["account"] for p in QueueProducer.built for b in receipts_of(p)] == ["main", "second"]
+    assert [len(p.pending) for p in QueueProducer.built] == ([1, 1] if hold else [0, 0])
+
+
+def test_telegram_unreadable_saved_state_is_a_failed_receipt(monkeypatch):
+    module, _ = load_wired(monkeypatch, "telegram", {})
+    QueueProducer.hold_receipts, QueueProducer.built = False, []
+    monkeypatch.setitem(sys.modules, "confluent_kafka", SimpleNamespace(Producer=QueueProducer))
+    monkeypatch.setattr(module.Variable, "get", lambda *_a, **_k: "{")
+    assert module._read_accounts(RUN, {"main": "TELEGRAM_SESSION"}, 1, time.monotonic()) == ["main"]
+    [body] = [b for p in QueueProducer.built for b in receipts_of(p)]
+    assert (body["record"]["status"], body["record"]["error_kind"]) == ("failed", "other")
 
 
 def test_garmin_task_passes_run_and_try(monkeypatch):

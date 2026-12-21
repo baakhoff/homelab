@@ -308,7 +308,7 @@ async def warehouse_query(sql: str, max_rows: int = 100, max_cell: int = 300) ->
 
 @tool
 async def warehouse_freshness(source: str = "") -> str:
-    """Whether each source synced and whether the warehouse rebuilt, judged against the warehouse's own clock (UTC). `source`: telegram, garmin, homeassistant, warehouse, or empty for all. Each line gives a health (OK, LATE, STALE, FAILING or UNKNOWN) with the last try and success, the expected cadence and the newest event and extraction. Sync health comes from the jobs' receipts, never from the newest row; anything not proved, including a warehouse that cannot be read, is UNKNOWN, never OK. Two fixed queries; no SQL is taken."""
+    """Whether each source synced and whether the warehouse rebuilt, judged against the warehouse's own clock (UTC). `source`: telegram, garmin, homeassistant, warehouse, or empty for all. Each line gives a health (OK, PARTIAL, LATE, STALE, FAILING or UNKNOWN) led by the newest try, with the last complete success and its age apart, the expected cadence and the newest event and extraction; Home Assistant gives raw and ODS arrival apart. Sync health comes from the jobs' receipts, never from the newest row; anything not proved, including a warehouse that cannot be read, is UNKNOWN, never OK. Two fixed queries; no SQL is taken."""
     return await freshness.report(_clickhouse, source)
 
 

@@ -74,10 +74,13 @@ def test_two_fixed_queries_judge_stale_and_missing_evidence(monkeypatch, clickho
     text = run_tool(monkeypatch, tools.warehouse_freshness)
     assert text.splitlines()[0] == HEADER
     assert block(text, "warehouse").startswith("warehouse: OK")
-    assert block(text, "telegram/main").startswith("telegram/main: sync STALE, warehouse OK")
-    assert "last try 2026-12-21 15:21:00Z failed (auth)" in block(text, "telegram/main")
+    # The newest try failed: that leads; the success three days back is aged on its own line.
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync FAILING, warehouse OK")
+    assert "latest try 2026-12-21 15:21:00Z (39m ago): failed (auth)" in main
+    assert "last complete success 2026-12-18 09:31:00Z (3d 6h 29m ago), 12 records: STALE" in main
     assert "garmin: UNKNOWN - nothing about it in the newest build" in text
-    assert block(text, "homeassistant").startswith("homeassistant: arrival OK, warehouse OK")
+    assert block(text, "homeassistant").startswith("homeassistant: raw arrival OK, ODS arrival OK, warehouse OK")
     assert sent(seen) == [("POST", "/", JSON_COMPACT, freshness.NOW_QUERY),
                           ("POST", "/", JSON_COMPACT, freshness.QUERY)]
 
@@ -86,19 +89,26 @@ def test_one_source_with_partial_evidence(monkeypatch, clickhouse):
     seen = clickhouse(reply(*healthy_rows(PARTIAL_TELEGRAM_NO_GARMIN)))
     text = run_tool(monkeypatch, tools.warehouse_freshness, source="telegram")
     main = block(text, "telegram/main")
-    assert main.startswith("telegram/main: sync OK") and "partial: work left for the next run" in main
+    assert main.startswith("telegram/main: sync PARTIAL") and "partial: work left for the next run" in main
+    assert "sync OK" not in text
     assert "garmin" not in text and "homeassistant" not in text
     assert [body for *_, body in sent(seen)] == [freshness.NOW_QUERY, freshness.QUERY]
 
 
-def test_a_refused_evidence_query_is_unknown_never_ok(monkeypatch, clickhouse):
-    seen = clickhouse(status=500, body=b"Code: 60. DB::Exception: Unknown table expression identifier")
+@pytest.mark.parametrize("status, body", [
+    (500, b"Code: 60. DB::Exception: Unknown table expression identifier"),
+    (404, b"SYNTHETIC-BACKEND-MARKER first line\nsecond line"),
+])
+def test_a_refused_evidence_query_is_unknown_and_shows_none_of_the_reply(monkeypatch, clickhouse, status, body):
+    seen = clickhouse(status=status, body=body)
     text = run_tool(monkeypatch, tools.warehouse_freshness)
     lines = text.splitlines()
     assert lines[0] == HEADER
-    assert lines[1].startswith("The evidence could not be read: ClickHouse refused the query: Code: 60.")
+    assert lines[1] == "The evidence could not be read: ClickHouse refused the query (its reply is not shown)."
     assert lines[2:6] == [f"{name}: UNKNOWN - not judged" for name in ("warehouse", "telegram", "garmin", "homeassistant")]
     assert "OK" not in text and len(seen) == 2
+    for marker in ("SYNTHETIC-BACKEND-MARKER", "Code: 60", "Unknown table", "second line"):
+        assert marker not in text
 
 
 def test_a_reply_that_is_not_the_table_is_unknown(monkeypatch, clickhouse):
@@ -155,7 +165,7 @@ def test_both_clients_list_it_and_get_the_same_report(mcp, clickhouse):  # noqa:
             seen = clickhouse(reply(*healthy_rows(STALE_TELEGRAM)))
             seen.clear()
             failed, text = call("warehouse_freshness", source="telegram")
-            assert not failed and block(text, "telegram/main").startswith("telegram/main: sync STALE, warehouse OK")
+            assert not failed and block(text, "telegram/main").startswith("telegram/main: sync FAILING, warehouse OK")
             assert [body for *_, body in sent(seen)] == [freshness.NOW_QUERY, freshness.QUERY]
 
             clickhouse(reply(*healthy_rows(PARTIAL_TELEGRAM_NO_GARMIN)))

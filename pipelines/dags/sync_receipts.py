@@ -14,11 +14,13 @@ newest row as one that ran and found nothing.
 
 Telemetry never decides how an ingest run ends: sending or flushing a
 receipt cannot raise, and a receipt's delivery errors are counted apart
-from the data's, so they never fail a flush of real records. Receipts go out
-on the job's own producer to its one-partition topic, so a receipt still
-queued when the data is flushed means the data is stuck too. A receipt that
-is not delivered is simply missing, and a missing receipt reads as
-"unknown", never as "ok".
+from the data's. A receipt is sent only after the last flush of the records
+it speaks for, on that producer: Telegram gives each account a producer of
+its own, so a receipt still queued never counts against another account's
+records, and Garmin has one account and sends its receipt last. Where no
+producer could be built, or the records were not confirmed, there is no
+receipt: a missing receipt reads as "unknown", never as "ok" or "failed".
+A try without a try number sends none either (see Receipts.send).
 
 This file is imported by the ingest jobs and is not one itself, which is why
 it never mentions the scheduler by name: the scheduler parses only files
@@ -136,7 +138,15 @@ class Receipts:
 
     def send(self, account: str, status: str, started_at: datetime, records: int,
              error: BaseException | None = None) -> bool:
-        """Queues one receipt; True if queued. Never raises."""
+        """Queues one receipt; True if queued. Never raises.
+
+        A try without a number is declined: every such try of a run would
+        share one key, so its receipt could stand for another try."""
+        if self._attempt is None:
+            self.failures += 1
+            print(f"{self._source}: try number unknown, so no sync receipt; "
+                  "the freshness report shows this try as unknown")
+            return False
         try:
             body = receipt(self._source, self._run_id, self._extracted_at, account, self._attempt,
                            status, started_at, datetime.now(timezone.utc), records, error)

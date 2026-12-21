@@ -37,15 +37,16 @@ def healthy_rows(overrides=None):
         ("warehouse", ""): row("warehouse"),
         ("telegram", "main"): row(
             "telegram", "main", last_attempt_at="2026-12-21 15:25:00.000", last_status="ok",
-            in_latest_run=1, last_success_at="2026-12-21 15:25:00.000", last_success_records=12,
-            failures_since_success=0, attempts_7d=168, failures_7d=0, clock_ahead_s=0,
+            in_latest_run=1, order_uncertain=0, last_success_at="2026-12-21 15:25:00.000",
+            last_success_records=12, failures_since_success=0, attempts_7d=168, failures_7d=0,
+            conflicts_7d=0, clock_ahead_s=0,
             data_extracted_at="2026-12-21 15:20:01.000", data_event_at="2026-12-21 15:19:00.000",
             future_events=0, listed_at="2026-12-21 15:20:01.000",
             raw_arrived_at="2026-12-21 15:25:00.000"),
         ("garmin", ""): row(
             "garmin", last_attempt_at="2026-12-21 12:50:00.000", last_status="ok", in_latest_run=1,
-            last_success_at="2026-12-21 12:50:00.000", last_success_records=80,
-            failures_since_success=0, attempts_7d=28, failures_7d=0, clock_ahead_s=0,
+            order_uncertain=0, last_success_at="2026-12-21 12:50:00.000", last_success_records=80,
+            failures_since_success=0, attempts_7d=28, failures_7d=0, conflicts_7d=0, clock_ahead_s=0,
             data_extracted_at="2026-12-21 12:35:01.000", data_event_at="2026-12-21 00:00:00.000",
             future_events=0, raw_arrived_at="2026-12-21 12:50:00.000"),
         ("homeassistant", ""): row(
@@ -110,30 +111,34 @@ def test_healthy_sources_report_cadence_age_and_both_kinds_of_success():
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync OK, warehouse OK")
     assert "expected hourly at :20 (job ingest_telegram)" in main
-    assert "last success 2026-12-21 15:25:00Z (35m ago)" in main
+    assert "latest try 2026-12-21 15:25:00Z (35m ago): ok" in main
+    assert "last complete success 2026-12-21 15:25:00Z (35m ago), 12 records: OK" in main
     assert "newest event 2026-12-21 15:19:00Z (41m ago)" in main
     assert "newest extraction 2026-12-21 15:20:01Z (39m ago)" in main
     garmin = block(text, "garmin")
     assert garmin.startswith("garmin: sync OK, warehouse OK")
     assert "every 6 hours at :35 (job ingest_garmin)" in garmin
     ha = block(text, "homeassistant")
-    assert ha.startswith("homeassistant: arrival OK, warehouse OK")
+    assert ha.startswith("homeassistant: raw arrival OK, ODS arrival OK, warehouse OK")
     assert "no sync receipts: a stream" in ha
+    assert "raw arrival 2026-12-21 15:58:00Z (2m ago)" in ha
+    assert "ODS arrival 2026-12-21 15:46:00Z (14m ago)" in ha
     assert "UNKNOWN" not in text and "warning" not in text
 
 
-def test_a_stale_failing_account_shows_when_it_last_worked_and_why_it_fails():
+def test_a_failing_account_leads_with_the_failure_and_ages_its_last_success_apart():
     text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(
         last_attempt_at="2026-12-21 15:21:00.000", last_status="failed", last_error_kind="auth",
         last_success_at="2026-12-18 09:31:00.000", failures_since_success=78, attempts_7d=168,
         failures_7d=78, data_extracted_at="2026-12-18 09:20:00.000",
         data_event_at="2026-12-18 09:15:00.000")})))
     main = block(text, "telegram/main")
-    assert main.startswith("telegram/main: sync STALE, warehouse OK")
-    assert "last success 2026-12-18 09:31:00Z (3d 6h 29m ago)" in main
-    assert "last try 2026-12-21 15:21:00Z failed (auth)" in main
+    assert main.startswith("telegram/main: sync FAILING, warehouse OK")
+    assert "last complete success 2026-12-18 09:31:00Z (3d 6h 29m ago), 12 records: STALE" in main
+    assert "latest try 2026-12-21 15:21:00Z (39m ago): failed (auth)" in main
     assert "78 failed tries since the last success" in main
     assert "last 7 days: 168 tries, 78 failed" in main
+    assert "idle" not in main
 
 
 @pytest.mark.parametrize("success, health", [
@@ -148,11 +153,69 @@ def test_thresholds_follow_the_cadence(success, health):
     assert block(text, "telegram/main").startswith(f"telegram/main: sync {health},")
 
 
+def test_no_try_for_too_long_is_stale_whatever_the_last_one_said():
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(
+        last_attempt_at="2026-12-18 09:31:00.000", last_status="failed", last_error_kind="timeout",
+        last_success_at="2026-12-18 09:20:00.000")})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync STALE")
+    assert "latest try 2026-12-18 09:31:00Z (3d 6h 29m ago): failed (timeout)" in main
+
+
 def test_a_partial_try_is_progress_with_work_left():
     text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(last_status="partial")})))
     main = block(text, "telegram/main")
-    assert main.startswith("telegram/main: sync OK")
+    assert main.startswith("telegram/main: sync PARTIAL")
     assert "partial: work left for the next run" in main
+
+
+# A success 73 minutes ago, then what the newest try said: the headline is
+# the newest evidence, and the success's age is a line of its own.
+@pytest.mark.parametrize("newest, health, says", [
+    (dict(last_status="ok"), "OK", "latest try 2026-12-21 15:40:00Z (20m ago): ok"),
+    (dict(last_status="failed", last_error_kind="network"), "FAILING", "failed (network)"),
+    (dict(last_status="partial"), "PARTIAL", "partial: work left for the next run"),
+    (dict(last_status="conflict"), "UNKNOWN", "its receipts disagree"),
+    (dict(last_status="ok", in_latest_run=0), "UNKNOWN", "no receipt from the newest run of ingest_telegram"),
+    (dict(last_status="ok", order_uncertain=1), "UNKNOWN", "which try came last is not certain"),
+])
+def test_the_newest_try_leads_and_the_last_success_is_aged_apart(newest, health, says):
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(
+        last_attempt_at="2026-12-21 15:40:00.000", last_success_at="2026-12-21 14:47:00.000", **newest)})))
+    main = block(text, "telegram/main")
+    assert main.startswith(f"telegram/main: sync {health}, warehouse OK")
+    assert says in main
+    assert "last complete success 2026-12-21 14:47:00Z (1h 13m ago), 12 records: OK" in main
+
+
+def test_a_missing_receipt_names_no_cause():
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(in_latest_run=0)})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync UNKNOWN")
+    assert "stopped, removed, still running or not delivered - not known which" in main
+    assert "FAILING" not in main
+
+
+def test_a_first_partial_try_is_partial_not_failing():
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(
+        last_status="partial", last_success_at=None, last_success_records=None)})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync PARTIAL")
+    assert "no complete success in the last 35 days" in main
+
+
+def test_a_success_with_no_new_records_is_ok():
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(last_success_records=0)})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync OK")
+    assert "(35m ago), 0 records: OK" in main
+
+
+@pytest.mark.parametrize("column", ["order_uncertain", "in_latest_run"])
+def test_receipts_without_their_order_flags_are_not_judged(column):
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): {column: None}})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync UNKNOWN") and f"{column} is missing" in main
 
 
 def test_a_stale_build_limits_what_can_be_seen_and_ages_count_to_now():
@@ -169,9 +232,9 @@ def test_a_stale_build_limits_what_can_be_seen_and_ages_count_to_now():
 
 def test_no_receipts_is_unknown_with_the_listing_as_partial_evidence():
     text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(
-        last_attempt_at=None, last_status=None, in_latest_run=None, last_success_at=None,
-        last_success_records=None, failures_since_success=None, attempts_7d=None, failures_7d=None,
-        clock_ahead_s=None)})))
+        last_attempt_at=None, last_status=None, in_latest_run=None, order_uncertain=None,
+        last_success_at=None, last_success_records=None, failures_since_success=None, attempts_7d=None,
+        failures_7d=None, conflicts_7d=None, clock_ahead_s=None)})))
     main = block(text, "telegram/main")
     assert main.startswith("telegram/main: sync UNKNOWN, warehouse OK")
     assert "no sync receipts in the last 35 days" in main
@@ -183,7 +246,7 @@ def test_tries_without_any_success_are_failing():
         last_status="failed", last_error_kind="rate_limited", last_success_at=None,
         last_success_records=None, failures_since_success=4)})))
     assert block(text, "garmin").startswith("garmin: sync FAILING, warehouse OK")
-    assert "no success in the last 35 days" in block(text, "garmin")
+    assert "no complete success in the last 35 days" in block(text, "garmin")
 
 
 def test_sources_missing_from_the_build_are_unknown():
@@ -194,19 +257,24 @@ def test_sources_missing_from_the_build_are_unknown():
     assert "sync OK" not in text and "arrival OK" not in text
 
 
-@pytest.mark.parametrize("error", [
-    ToolError("ClickHouse refused the query: Code: 60. DB::Exception: Unknown table "
-              "expression identifier 'ods.source_freshness'.\nmore"),
-    ToolError("the warehouse has no password set on the server yet, so it cannot be used."),
-    RuntimeError("connection reset"),
+@pytest.mark.parametrize("error, reason", [
+    (ToolError(f"ClickHouse refused the query: {SECRET_TEXT} Code: 60. DB::Exception: Unknown table "
+               "expression identifier 'ods.source_freshness'.\nmore"),
+     "The evidence could not be read: ClickHouse refused the query (its reply is not shown)."),
+    (ToolError("the warehouse has no password set on the server yet, so it cannot be used."),
+     "The evidence could not be read: the warehouse has no password set on the server yet, "
+     "so it cannot be used."),
+    (ToolError(SECRET_TEXT), "The evidence could not be read: the warehouse refused (its reply is not shown)."),
+    (RuntimeError(SECRET_TEXT),
+     "The evidence could not be read: the warehouse could not be reached (RuntimeError)."),
 ])
-def test_a_failed_query_is_unknown_never_ok(error):
+def test_a_failed_query_is_unknown_never_ok_and_shows_no_reply_text(error, reason):
     text, _ = run(error=error)
     assert "OK" not in text
     for name in ("warehouse", "telegram", "garmin", "homeassistant"):
         assert f"{name}: UNKNOWN" in text
-    reason = text.splitlines()[1]
-    assert len(reason) <= 240 and "\n" not in reason
+    assert text.splitlines()[1] == reason
+    assert SECRET_TEXT not in text and "Code: 60" not in text and "Unknown table" not in text
 
 
 def test_without_the_warehouse_clock_nothing_is_judged():
@@ -224,6 +292,7 @@ def test_without_the_warehouse_clock_nothing_is_judged():
 def test_a_malformed_reply_is_unknown(table):
     text, _ = run(table)
     assert "OK" not in text and "UNKNOWN" in text
+    assert "<html>" not in text
 
 
 def test_a_malformed_value_makes_that_row_unknown_not_fresh():
@@ -232,6 +301,11 @@ def test_a_malformed_value_makes_that_row_unknown_not_fresh():
     assert main.startswith("telegram/main: sync UNKNOWN")
     assert "malformed" in main
     assert block(text, "garmin").startswith("garmin: sync OK")
+
+
+def test_an_unknown_status_is_unknown_not_fresh():
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(last_status="done")})))
+    assert block(text, "telegram/main").startswith("telegram/main: sync UNKNOWN")
 
 
 def test_conflicting_rows_for_one_account_are_unknown():
@@ -245,12 +319,14 @@ def test_order_of_rows_does_not_matter():
     assert run(reply(*rows))[0] == run(reply(*reversed(rows)))[0]
 
 
-def test_clock_skew_and_future_events_are_warnings():
-    text, _ = run(reply(*healthy_rows({("garmin", ""): dict(clock_ahead_s=3900, future_events=2)})))
+def test_clock_skew_disagreeing_receipts_and_future_events_are_warnings():
+    text, _ = run(reply(*healthy_rows({("garmin", ""): dict(clock_ahead_s=3900, future_events=2,
+                                                            conflicts_7d=1)})))
     garmin = block(text, "garmin")
     assert "warning" in garmin
     assert "job's clock was ahead of the warehouse's by up to 1h 5m" in garmin
     assert "2 events dated in the future" in garmin
+    assert "1 try with receipts that disagree in the last 7 days" in garmin
 
 
 def test_timestamps_ahead_of_the_warehouse_clock_are_not_trusted():
@@ -267,12 +343,26 @@ def test_a_build_ahead_of_the_clock_is_unknown():
     assert "sync OK" not in text
 
 
-def test_an_account_missing_from_the_newest_run_and_an_idle_one():
-    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(
-        in_latest_run=0, data_event_at="2026-12-11 08:00:00.000")})))
+def test_an_account_missing_from_the_newest_run_is_unknown():
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(in_latest_run=0)})))
     main = block(text, "telegram/main")
-    assert "not in the newest run" in main
-    assert "idle" in main and "not a stale sync" in main
+    assert main.startswith("telegram/main: sync UNKNOWN")
+    assert "no receipt from the newest run" in main
+
+
+@pytest.mark.parametrize("event, says", [
+    ("2026-12-18 08:00:00.000", "idle - no new events for 3d 8h, not a stale sync"),
+    (None, "no new event in the records of the last 7 days: idle, not a stale sync"),
+])
+def test_an_idle_account_with_a_fresh_sync_is_idle_not_stale(event, says):
+    text, _ = run(reply(*healthy_rows({("telegram", "main"): dict(data_event_at=event)})))
+    main = block(text, "telegram/main")
+    assert main.startswith("telegram/main: sync OK") and says in main
+
+
+def test_the_build_stamp_proves_only_this_models_build():
+    text, _ = run()
+    assert "not that the models it reads, or any others, were rebuilt in the same run" in block(text, "warehouse")
 
 
 def test_a_filter_keeps_the_warehouse_line():
@@ -285,8 +375,18 @@ def test_homeassistant_quiet_stream_is_flagged_with_a_stated_guess():
     text, _ = run(reply(*healthy_rows({("homeassistant", ""): dict(raw_arrived_at="2026-12-21 11:00:00.000")})),
                   source="homeassistant")
     ha = block(text, "homeassistant")
-    assert ha.startswith("homeassistant: arrival STALE")
+    assert ha.startswith("homeassistant: raw arrival STALE, ODS arrival OK")
     assert "a guess, not a schedule" in ha
+
+
+@pytest.mark.parametrize("ods, health", [
+    (None, "UNKNOWN"), ("2026-12-21 13:00:00.000", "STALE"), ("2026-12-21 15:00:00.000", "LATE")])
+def test_homeassistant_ods_arrival_is_judged_apart_from_raw(ods, health):
+    text, _ = run(reply(*healthy_rows({("homeassistant", ""): dict(model_ingested_at=ods)})),
+                  source="homeassistant")
+    ha = block(text, "homeassistant")
+    assert ha.startswith(f"homeassistant: raw arrival OK, ODS arrival {health}, warehouse OK")
+    assert "among states that changed in the last 7 days" in ha
 
 
 def test_counts_arrive_as_strings_too():

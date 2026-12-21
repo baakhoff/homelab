@@ -193,11 +193,17 @@ class Native(unittest.TestCase):
         self.insert(source, payload, extracted, key=f"{endpoint}:{rid}")
 
     def receipt(self, source, run, account, status, finished, *, attempt=1, records=1, error=None,
-                ingested=None):
+                ingested=None, started=None):
         body = sr.receipt(source, f"scheduled__{run.isoformat()}", run.isoformat(), account, attempt,
-                          status, run, finished, records, error)
+                          status, started or run, finished, records, error)
         self.insert(source, json.dumps(body, ensure_ascii=False), finished, ingested or finished,
                     key=f"sync:{body['id']}")
+        return body
+
+    def insert_body(self, table, body, key=None, at=None):
+        # A receipt as given, however wrong: what reaches raw is not up to the job.
+        at = at or self.now - timedelta(minutes=10)
+        self.insert(table, json.dumps(body, ensure_ascii=False), at, key=key or f"sync:{body.get('id')}")
 
     def build(self):
         for name in MODELS:
@@ -278,8 +284,8 @@ class Native(unittest.TestCase):
                                         ("warehouse", "")])
         h = timedelta(hours=1)
         main, work = rows[("telegram", "main")], rows[("telegram", "work")]
-        self.assertEqual((main["last_status"], int(main["in_latest_run"]), int(main["failures_since_success"])),
-                         ("ok", 1, 0))
+        self.assertEqual((main["last_status"], int(main["in_latest_run"]), int(main["failures_since_success"]),
+                          int(main["order_uncertain"]), int(main["conflicts_7d"])), ("ok", 1, 0, 0, 0))
         self.assertNear(main["last_success_at"], self.now - h + timedelta(minutes=5))
         self.assertEqual(int(main["future_events"]), 1)
         self.assertEqual((work["last_status"], work["last_error_kind"], int(work["failures_since_success"])),
@@ -289,7 +295,8 @@ class Native(unittest.TestCase):
         self.assertEqual(int(rows[("telegram", "spare")]["in_latest_run"]), 0)
         quiet = rows[("telegram", "quiet")]
         self.assertEqual(quiet["last_status"], "partial")
-        self.assertNear(quiet["data_event_at"], self.now - timedelta(days=10))
+        # Its newest message was read ten days ago: outside the seven days of data read.
+        self.assertIsNone(quiet["data_event_at"])
         self.assertNear(quiet["listed_at"], self.now - h)
         garmin = rows[("garmin", "")]
         self.assertNear(garmin["last_success_at"], self.now - timedelta(minutes=5))
@@ -305,6 +312,9 @@ class Native(unittest.TestCase):
         self.assertNear(built["built_at"], self.now, slack=timedelta(minutes=1))
         self.assertEqual(built["build_id"], "00000000-0000-4000-8000-000000000000")
         self.assertEqual(len({r["built_at"] for r in rows.values()}), 1)
+        # Receipts are source_syncs' alone: the general Garmin model keeps to the data.
+        inventory = self.json("SELECT endpoint, count() FROM ods.garmin_records GROUP BY endpoint ORDER BY 1")
+        self.assertEqual([[e, int(n)] for e, n in inventory["data"]], [["daily/summary", 1]])
 
     def test_report_reads_the_built_evidence(self):
         self.scenario()
@@ -312,15 +322,17 @@ class Native(unittest.TestCase):
         text = self.report()
         self.assertIn("warehouse: OK", text)
         self.assertRegex(text, r"telegram/main: sync OK")
-        self.assertRegex(text, r"telegram/work: sync STALE")
+        # The newest try failed: FAILING, with the old success as its own line.
+        self.assertRegex(text, r"telegram/work: sync FAILING")
         self.assertIn("auth", text)
-        self.assertRegex(text, r"telegram/spare: sync STALE")
-        self.assertIn("not in the newest run", text)
-        self.assertRegex(text, r"telegram/quiet: sync OK")
-        self.assertIn("idle", text)
+        self.assertRegex(block(text, "telegram/work"), r"last complete success .*: STALE")
+        # No receipt from the newest run: not known why, so not judged.
+        self.assertRegex(text, r"telegram/spare: sync UNKNOWN")
+        self.assertIn("no receipt from the newest run", text)
+        self.assertRegex(text, r"telegram/quiet: sync PARTIAL")
         self.assertRegex(text, r"garmin: sync OK")
         self.assertIn("clock", text)
-        self.assertRegex(text, r"homeassistant: arrival OK")
+        self.assertRegex(text, r"homeassistant: raw arrival OK, ODS arrival OK")
         self.assertIn("dated in the future", text)
         only = self.report("garmin")
         self.assertIn("garmin: sync OK", only)
@@ -341,6 +353,168 @@ class Native(unittest.TestCase):
         text = self.report()
         self.assertIn("UNKNOWN", text)
         self.assertNotIn("OK", text)
+
+    def test_the_newest_try_leads_whatever_the_last_success(self):
+        # Every account worked 73 minutes ago; then the newest run said this.
+        now, h = self.now, timedelta(hours=1)
+        before, newest = now - 78 * timedelta(minutes=1), now - 18 * timedelta(minutes=1)
+        for account in ("healthy", "failed", "partial", "stopped", "zero"):
+            self.receipt("telegram", before, account, "ok", before + timedelta(minutes=5))
+        for account, status, records, error in (("healthy", "ok", 3, None),
+                                                ("failed", "failed", 0, TimeoutError()),
+                                                ("partial", "partial", 2, None), ("initial", "partial", 2, None),
+                                                ("zero", "ok", 0, None)):
+            self.receipt("telegram", newest, account, status, newest + timedelta(minutes=5), records=records,
+                         error=error)
+        # healthy's newest message is three days old: idle, not stale.
+        self.record("telegram", "messages", "healthy:1",
+                    {"account": "healthy", "chat_id": 1, "id": 1, "date": (now - 3 * 24 * h).isoformat()},
+                    now - timedelta(minutes=13))
+        self.build()
+        text = self.report("telegram")
+        expected = {"healthy": "OK", "failed": "FAILING", "partial": "PARTIAL", "stopped": "UNKNOWN",
+                    "initial": "PARTIAL", "zero": "OK"}
+        for account, health in expected.items():
+            with self.subTest(account=account):
+                self.assertTrue(block(text, f"telegram/{account}").startswith(
+                    f"telegram/{account}: sync {health}, warehouse OK"), text)
+        for account in ("failed", "partial", "stopped"):
+            self.assertRegex(block(text, f"telegram/{account}"), r"last complete success .*\(1h 1\dm ago\)")
+        self.assertRegex(block(text, "telegram/healthy"), r"last complete success .*\(13m ago\), 3 records: OK")
+        self.assertIn("idle - no new events for 3d", block(text, "telegram/healthy"))
+        self.assertIn("failed (timeout)", block(text, "telegram/failed"))
+        self.assertIn("not known which", block(text, "telegram/stopped"))
+        self.assertIn("no complete success in the last 35 days", block(text, "telegram/initial"))
+        self.assertRegex(block(text, "telegram/zero"), r"0 records: OK")
+        self.assertNotRegex(block(text, "telegram/zero"), r"sync (FAILING|UNKNOWN)")
+
+    def test_receipts_that_disagree_with_themselves_are_never_a_success(self):
+        now, m = self.now, timedelta(minutes=1)
+        run = now - 60 * m
+        good = sr.receipt("telegram", "scheduled__x", "x", "bad", 1, "ok", run, now - 30 * m, 0)
+        wrong = []
+        body = json.loads(json.dumps(good))
+        body["source"] = "garmin"  # another source's receipt on this topic
+        wrong.append((body, None))
+        wrong.append((json.loads(json.dumps(good)), "sync:scheduled__y/bad/1"))  # key is not the id
+        body = json.loads(json.dumps(good))
+        body["id"] = "scheduled__y/bad/1"  # id is not this run's
+        wrong.append((body, None))
+        for field in ("account", "try", "started_at", "finished_at", "records", "status", "receipt"):
+            body = json.loads(json.dumps(good))
+            del body["record"][field]
+            wrong.append((body, None))
+        body = json.loads(json.dumps(good))
+        del body["run_id"]
+        wrong.append((body, None))
+        body = json.loads(json.dumps(good))
+        body["record"]["records"] = "0"  # a count as text is not a count
+        wrong.append((body, None))
+        body = json.loads(json.dumps(good))
+        body["record"]["finished_at"] = "soon"
+        wrong.append((body, None))
+        wrong.append((sr.receipt("telegram", "scheduled__x", "x", "bad", None, "ok", run, now - 30 * m, 0), None))
+        wrong.append((sr.receipt("telegram", "scheduled__x", "x", "", 1, "ok", run, now - 30 * m, 0), None))
+        for body, key in wrong:
+            self.insert_body("telegram", body, key)
+        self.insert_body("garmin", sr.receipt("garmin", "scheduled__x", "x", "main", 1, "ok", run, now - 30 * m, 0))
+        # Two copies of one try that disagree: neither is believed.
+        self.receipt("telegram", run, "conflict", "ok", now - 30 * m, records=0)
+        self.receipt("telegram", run, "conflict", "failed", now - 30 * m, records=0, error=TimeoutError())
+        # A retry on a worker whose clock is 14 minutes slow: it still comes after try 1.
+        self.receipt("telegram", run, "retry", "ok", now - 30 * m)
+        self.receipt("telegram", run, "retry", "failed", now - 32 * m, attempt=2, started=run - 14 * m,
+                     error=TimeoutError(), ingested=now - 18 * m)
+        self.build()
+        accounts = self.json("SELECT DISTINCT source, account FROM ods.source_syncs ORDER BY 1, 2")["data"]
+        self.assertEqual(accounts, [["telegram", "conflict"], ["telegram", "retry"]])
+        rows = self.freshness()
+        self.assertNotIn(("telegram", "bad"), rows)
+        self.assertNotIn(("telegram", ""), rows)
+        conflict, retry = rows[("telegram", "conflict")], rows[("telegram", "retry")]
+        self.assertEqual((conflict["last_status"], int(conflict["conflicts_7d"])), ("conflict", 1))
+        self.assertIsNone(conflict["last_success_at"])
+        self.assertEqual((retry["last_status"], int(retry["failures_since_success"])), ("failed", 1))
+        text = self.report("telegram")
+        self.assertTrue(block(text, "telegram/conflict").startswith("telegram/conflict: sync UNKNOWN"))
+        self.assertIn("receipts disagree", block(text, "telegram/conflict"))
+        self.assertTrue(block(text, "telegram/retry").startswith("telegram/retry: sync FAILING"))
+        self.assertNotIn("telegram/bad", text)
+
+    def test_runs_whose_order_clock_and_arrival_dispute_are_unknown(self):
+        now, m = self.now, timedelta(minutes=1)
+        earlier, later, long_ago = now - 80 * m, now - 25 * m, now - 4 * 60 * m
+        # Arrival order says the earlier run's failure came last; its clock says
+        # it ended three minutes before the later run's success.
+        self.receipt("telegram", later, "order", "ok", now - 20 * m)
+        self.receipt("telegram", later, "late", "ok", now - 21 * m)
+        self.receipt("telegram", earlier, "order", "failed", now - 23 * m, error=TimeoutError())
+        # Hours older by its clock: a receipt delivered late, not the newest.
+        self.receipt("telegram", long_ago, "late", "failed", long_ago + 10 * m, error=TimeoutError(),
+                     ingested=now - 5 * m)
+        self.build()
+        rows = self.freshness()
+        self.assertEqual(int(rows[("telegram", "order")]["order_uncertain"]), 1)
+        late = rows[("telegram", "late")]
+        self.assertEqual((late["last_status"], int(late["order_uncertain"]), int(late["in_latest_run"])),
+                         ("ok", 0, 1))
+        text = self.report("telegram")
+        self.assertTrue(block(text, "telegram/order").startswith("telegram/order: sync UNKNOWN"))
+        self.assertIn("which try came last is not certain", block(text, "telegram/order"))
+        self.assertTrue(block(text, "telegram/late").startswith("telegram/late: sync OK"))
+
+    def test_homeassistant_raw_and_ods_arrivals_are_told_apart(self):
+        now = self.now
+        # Arrives now with a state eight days old: in ods.ha_states, outside the event window read.
+        old = now - timedelta(days=8)
+        self.insert("homeassistant", json.dumps({"entity_id": "sensor.synthetic_late", "state": "1",
+                                                 "attributes": {}, "last_changed": old.isoformat(),
+                                                 "last_updated": old.isoformat()}), now - timedelta(minutes=2),
+                    key="sensor.synthetic_late")
+        # A fresh arrival ods.ha_states does not take (no entity).
+        self.insert("homeassistant", json.dumps({"state": "1"}), now - timedelta(minutes=1), key="")
+        self.build()
+        taken = self.json("SELECT count() FROM ods.ha_states")["data"][0][0]
+        self.assertEqual(int(taken), 1)
+        ha = self.freshness()[("homeassistant", "")]
+        self.assertNear(ha["raw_arrived_at"], now - timedelta(minutes=1))
+        self.assertIsNone(ha["model_ingested_at"])
+        text = self.report("homeassistant")
+        self.assertTrue(block(text, "homeassistant").startswith(
+            "homeassistant: raw arrival OK, ODS arrival UNKNOWN, warehouse OK"), text)
+        self.assertIn("a state dated earlier that arrived later is not seen", text)
+
+    def test_history_outside_the_windows_is_neither_read_nor_reported(self):
+        ancient = self.now - timedelta(days=200)
+        self.record("telegram", "messages", "ancient:1",
+                    {"account": "ancient", "chat_id": 1, "id": 1, "date": ancient.isoformat()}, ancient)
+        self.record("telegram", "chats", "ancient:1", {"account": "ancient", "id": 1}, ancient)
+        self.receipt("telegram", ancient, "ancient", "ok", ancient + timedelta(minutes=5))
+        self.record("garmin", "daily/summary", "2026-01-01", {"steps": 1}, ancient)
+        self.insert("homeassistant", json.dumps({"entity_id": "sensor.synthetic_old", "state": "1",
+                                                 "attributes": {}, "last_changed": ancient.isoformat(),
+                                                 "last_updated": ancient.isoformat()}), ancient,
+                    key="sensor.synthetic_old")
+        self.build()
+        self.assertEqual(sorted(self.freshness()), [("warehouse", "")])
+        sql = render("source_freshness")
+        plan = "\n".join(r[0] for r in self.json(f"EXPLAIN indexes = 1 {sql}")["data"])
+        for table in ("raw.telegram", "raw.garmin", "raw.homeassistant"):
+            with self.subTest(table=table):
+                self.assertRegex(plan, rf"ReadFromMergeTree \({re.escape(table)}\)")
+        # The raw tables are read through their time order, never whole.
+        self.assertNotIn("ods.telegram_messages", plan)
+        self.assertNotIn("ods.garmin_records", plan)
+        self.assertRegex(plan, r"PrimaryKey[\s\S]*?Keys:[\s\S]*?kafka_ts")
+
+
+def block(text, name):
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith(f"{name}:")), None)
+    if start is None:
+        raise AssertionError(f"no line for {name} in:\n{text}")
+    end = next((i for i in range(start + 1, len(lines)) if not lines[i].startswith(" ")), len(lines))
+    return "\n".join(lines[start:end])
 
 
 def telegram_session_ended():

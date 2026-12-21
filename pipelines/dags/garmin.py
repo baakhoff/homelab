@@ -240,10 +240,11 @@ def _sync_run(run_id: str, attempt: int | None) -> None:
     receipts = Receipts(raw._producer, TOPIC, "garmin", run_id, raw._extracted_at, attempt)
     began, status, error, g = datetime.now(timezone.utc), "failed", None, None
     today = began.date()
-    state = Variable.get(BACKFILL, default=None, deserialize_json=True) or {
-        "next": (today - timedelta(days=DAYS_AGAIN)).isoformat(), "empty": 0,
-    }
     try:
+        # Inside the try, so an unreadable place is a failed receipt too.
+        state = Variable.get(BACKFILL, default=None, deserialize_json=True) or {
+            "next": (today - timedelta(days=DAYS_AGAIN)).isoformat(), "empty": 0,
+        }
         g = _Garmin()
         # The recent days, every run.
         for i in range(DAYS_AGAIN + 1):
