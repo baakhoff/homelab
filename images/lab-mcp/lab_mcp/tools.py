@@ -594,8 +594,9 @@ async def notes_search(query: str, limit: int = 8) -> str:
 
 
 def _notes_headings(markdown: str):
-    """Yield top-level Markdown heading source (level, text, offset)."""
+    """Yield column-zero Outline heading source (level, text, offset)."""
     fence = ""
+    in_callout = False
     previous = None
     for line_match in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", markdown):
         offset = line_match.start()
@@ -609,19 +610,36 @@ def _notes_headings(markdown: str):
             fence = opening[1]
             previous = None
             continue
-        atx = re.match(r" {0,3}(#{1,6})(?:[ \t]+|$)(.*)", line)
-        underline = re.fullmatch(r" {0,3}(=+|-+)[ \t]*", line)
+        # Fence markers take precedence: `:::` can be code inside a callout.
+        if in_callout:
+            if line.rstrip(" \t") == ":::":
+                in_callout = False
+            continue
+        if re.fullmatch(r":::[A-Za-z]+[ \t]*", line):
+            in_callout, previous = True, None
+            continue
+        # Outline indents list continuations, including nested headings.
+        if not line or line[0] in " \t":
+            previous = None
+            continue
+        atx = re.match(r"(#{1,6})(?:[ \t]+|$)(.*)", line)
+        underline = re.fullmatch(r"(=+|-+)[ \t]*", line)
         if atx:
-            title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", atx[2]).strip()
-            yield len(atx[1]), title, offset
+            # Strip a closing run only when separated from the heading text.
+            # Work from the end rather than rescanning runs of whitespace.
+            title = atx[2].rstrip(" \t")
+            bare = title.rstrip("#")
+            if not bare or bare[-1] in " \t":
+                title = bare
+            yield len(atx[1]), title.strip(), offset
             previous = None
         elif underline:
             if previous:
                 title, first_offset = previous
                 yield (1 if underline[1][0] == "=" else 2), title, first_offset
             previous = None
-        elif line.strip() and not re.match(r" {4}|\t| {0,3}(?:[><]|[-+*][ \t]|\d+[.)][ \t])", line):
-            previous = (line.strip(), offset)
+        elif (title := line.strip()) and not re.match(r"[><]|[-+*][ \t]|\d+[.)][ \t]", line):
+            previous = (title, offset)
         else:
             previous = None
 
@@ -644,7 +662,7 @@ async def notes_read(
     id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0, *,
     find: str | None = None, section: str | None = None, context: int = 200,
 ) -> str:
-    """Read a wiki document as Markdown. `find` selects one case-sensitive literal match with up to `context` characters on each side (0–4000); `section` selects one exact heading and its subtree, excluding headings inside code fences. Use either selector, not both. Offsets are absolute Unicode character positions in the normal title-plus-body view. Keep the selector when paging within a selection."""
+    """Read a wiki document as Markdown. `find` selects one case-sensitive literal match with up to `context` characters on each side (0–4000); `section` selects one exact column-zero heading and its subtree, ignoring headings in lists, Outline callouts and code fences. Use either selector, not both. Offsets are absolute Unicode character positions in the normal title-plus-body view. Keep the selector when paging within a selection."""
     if find is not None and (not isinstance(find, str) or not find.strip()):
         raise ToolError("find must be a non-empty literal passage")
     if section is not None and (not isinstance(section, str) or not section.strip() or re.search(r"[\r\n]", section)):

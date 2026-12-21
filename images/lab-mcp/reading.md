@@ -17,10 +17,14 @@ page through that view, with the link outside the window. Use at most one select
 
 - `find` matches one exact, case-sensitive passage in the stored Markdown. `context`
   controls how many characters to include on either side (default 200, range 0–4000).
-- `section` matches the exact source text of one top-level ATX or single-line
-  Setext heading, without its Markdown heading marker. It returns that heading
-  and its descendants, stopping before the next heading of equal or higher level.
-  Backtick and tilde fences are not section boundaries.
+- `section` matches the source text of one column-zero `#` heading (one to six
+  hashes), without the opening marker or any whitespace-separated closing hashes.
+  It also recognizes a column-zero text line immediately above a column-zero
+  Setext underline (`===` or `---`). The selection stops before the next
+  recognized heading of equal or higher level. Headings in Outline callouts
+  (`:::info` and other word styles, closed by `:::`), indented list content, and
+  backtick or tilde fences do not match or end a section; their source remains
+  in the excerpt. This is a scan of Outline Markdown, not a full Markdown parser.
 
 Both selectors report misses and refuse ambiguous matches. The match or heading
 offset refers to the normal title-plus-body view, not to the link or the excerpt.
@@ -34,9 +38,11 @@ passage in a note. After the write acknowledges an ID, the tool reads back
 that exact document. A verified result reports its revision and saved Markdown
 length in Unicode characters. Verification requires the returned revision,
 title and text to agree with read-back, and the requested fields to match
-literally. Append verifies the old Markdown followed by the supplied text;
-if Outline inserts a separator or otherwise normalizes the result, the tool
-reports the observed revision and length without claiming an exact match.
+literally. Append verifies the old Markdown followed by the supplied text.
+Start the appended text with a blank line to request a separate block; otherwise
+Outline may join adjacent paragraphs. If Outline inserts a separator or otherwise
+normalizes the Markdown, the tool reports the observed revision and length without
+claiming an exact match.
 
 Append and passage replacement read the previous revision and send it with the
 update. This refuses concurrent saved changes before writing; it cannot detect

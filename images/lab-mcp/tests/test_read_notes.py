@@ -46,6 +46,54 @@ def test_notes_setext_section(monkeypatch, outline):
     assert result.split('\n', 2)[2] == doc['text'].partition('Peer')[0]
 
 
+def test_notes_section_ends_at_next_top_level_heading(monkeypatch, outline):
+    doc, _, _ = outline
+    subtree = '# First\n:::info\n# Inner\n:::\n- item\n  # ListChild\n'
+    doc['text'] = subtree + '# Second\n'
+    result = run_tool(monkeypatch, tools.notes_read, 'd1', section='First')
+    assert result.split('\n', 2)[2] == subtree
+
+
+@pytest.mark.parametrize('container', [
+    ':::tip\t \n## Tips\n:::\t \n',
+    '- item\n\n  ## Tips\n  text\n',
+    '1. item\n\n   Tips\n   ---\n',
+    ':::warning\nTips\n---\n:::\n',
+])
+def test_notes_nested_headings_do_not_make_selectors_ambiguous(monkeypatch, outline, container):
+    doc, _, _ = outline
+    subtree = '## Tips\n\n' + container + '\nKeep this text.\n'
+    doc['text'] = subtree + '## Next\n'
+    result = run_tool(monkeypatch, tools.notes_read, 'd1', section='Tips')
+    assert result.split('\n', 2)[2] == subtree
+
+
+def test_notes_section_callout_and_fence_markers_do_not_interfere(monkeypatch, outline):
+    doc, _, _ = outline
+    before = '# 道🌱\r\n~~~\r\n:::warning\r\n~~~\r\n'
+    subtree = '##\tTarget ### \t\r\n:::success\r\n```md\r\n:::\r\n```\r\n# Hidden\r\n:::\r\n### Child\r\n'
+    doc['text'] = before + subtree + '## Peer\r\n'
+    result = run_tool(monkeypatch, tools.notes_read, 'd1', section='  Target\t')
+    assert result.split('\n', 2)[1:] == [f'[section at start={len("# Tea 🌱\n\n" + before)}]', subtree]
+    miss = run_tool(monkeypatch, tools.notes_read, 'd1', section='Hidden')
+    assert miss.endswith('[section heading not found]')
+
+
+def test_notes_section_ignores_indented_heading_in_loose_list(monkeypatch, outline):
+    doc, _, _ = outline
+    subtree = '# Title#\n\n- item\n\n  # Hidden\n\n  more list text\n\n'
+    doc['text'] = subtree + '# Peer\n'
+    result = run_tool(monkeypatch, tools.notes_read, 'd1', section='Title#')
+    assert result.split('\n', 2)[2] == subtree
+
+
+def test_notes_heading_long_whitespace_preserves_source():
+    # Intentionally contains a long internal run with no closing hash marker.
+    title = 'Left' + ' \t' * 16_000 + 'Right#'
+    markdown = '# ' + title + ' \t\r\n## End ###\n'
+    assert list(tools._notes_headings(markdown)) == [(1, title, 0), (2, 'End', markdown.index('## End'))]
+
+
 @pytest.mark.parametrize('kwargs', [{'find': ''}, {'find': '  '}, {'section': ''}, {'section': '\n'},
                                     {'section': 'x\ny'}, {'find': 'x', 'section': 'y'}, {'find': 'x', 'context': 4001}])
 def test_notes_reject_invalid_selectors_before_network(monkeypatch, outline, kwargs):
