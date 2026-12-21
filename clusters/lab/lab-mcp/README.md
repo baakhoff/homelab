@@ -88,9 +88,14 @@ Assistant synced and whether the warehouse rebuilt, read from
 when asked and keeps nothing: no schedule, no alert, no history of its own.
 Until the sync receipts and that model have run in the lab, its lines say
 UNKNOWN. The release also extends `warehouse_query`, `notes_read`,
-`notes_write`, `web_read`, `photos_by_person` and `models_package_save`,
+`notes_write`, `web_read`, `photos_by_person`, `models_package_save` and
+the knowledge tools `knowledge_search` and `knowledge_retrieve` (new `view`
+and `document` arguments,
+[`knowledge-views.md`](../../../images/lab-mcp/knowledge-views.md)),
 removing nothing
-([`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md#050)). Once
+([`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md#050)). The
+knowledge tools keep their defaults and stay behind the same switch, so the
+tool counts above are unchanged by them. Once
 the new image runs, restart the Hermes gateway so that it lists the new tool
 and arguments.
 
@@ -310,8 +315,9 @@ carry to `raw.logs` like any other pod's:
 ```
 
 `args` holds what was asked: the query, the path, the address, the SQL.
-Document passages and headings (`find`, `section`) and long text being
-written (`text`, `body`, `form`) are logged as lengths only. The collectors
+Document passages and headings (`find`, `section`), long text being
+written (`text`, `body`, `form`) and `warehouse_freshness`'s `source` are
+logged as lengths only. The collectors
 mask secrets in the line before it leaves the node.
 
 The six Sculta tools, the five model tools, the two package tools, the

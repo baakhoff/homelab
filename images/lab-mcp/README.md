@@ -88,7 +88,7 @@ without reconstructed tables.
 
 ## 0.5.0
 
-Adds one tool and extends six, removing nothing: every earlier argument
+Adds one tool and extends eight, removing nothing: every earlier argument
 keeps its name and default.
 
 | Tool | Takes | Gives |
@@ -100,15 +100,23 @@ keeps its name and default.
 | `web_read` | unchanged | at most one retry on HTTP 429 or 503, honouring `Retry-After` up to 5 seconds |
 | `photos_by_person` | new `favorite`, `media_type`, `min_face_size`, `group_duplicates` | Immich filters, a minimum face size and duplicate marks, with omissions counted |
 | `models_package_save` | new last argument `provenance` | imports one existing STL or 3MF with a provenance record instead of source, under the same two switches |
+| `knowledge_search`, `knowledge_retrieve` | new `view` (`hits`, the default, `context` or `timeline`) and `document` (a hit's `source` and `id`) | the same ranked passages, narrowed to one document or grouped by document or by last edit; without the new arguments the reply is unchanged |
 
-The read changes are in [`reading.md`](reading.md), imports in
+The read changes are in [`reading.md`](reading.md), the knowledge views in
+[`knowledge-views.md`](knowledge-views.md), imports in
 [`packages.md`](packages.md#importing-an-existing-stl-or-3mf), and the
 freshness evidence and judgement in
-[`pipelines/freshness.md`](../../pipelines/freshness.md).
+[`pipelines/freshness.md`](../../pipelines/freshness.md). The knowledge
+tools stay behind the same `KNOWLEDGE_URL` switch and keep their defaults
+and read-only marks, so the tool counts in
+[the cluster README](../../clusters/lab/lab-mcp/README.md) do not change
+with them.
 `warehouse_freshness` sends two fixed queries through the warehouse's own
-client and user; the caller picks a source and never sends SQL. Its only
-argument is logged as given. `notes_read`'s `section` is now logged by
-length, like `find` and `text`.
+client and user; the caller picks a source and never sends SQL. Its
+`source` is logged by length only: the tool takes any string and refuses
+one outside its list itself, after the log line's arguments are taken, so
+free text would otherwise reach the logs. `notes_read`'s `section` is now
+logged by length, like `find` and `text`.
 
 Limits:
 
@@ -138,12 +146,28 @@ rollout keeps the 0.4.0 pod serving: the Deployment's default rolling
 update adds the new pod before it removes the old one, the new pod must pass
 its readiness check first, and both volumes are `emptyDir`, so the two pods
 can run side by side.
-If the tests fail, no tag is pushed and 0.4.0 keeps serving until a fix
-lands or both lines are reverted together. The CVE scan runs after the push:
-a red scan fails the run but cannot hold the tag back, so it can come after
-the cluster has moved; reverting the tag in the Deployment to 0.4.0 moves it
-back. The workflow pushes over an existing tag, so 0.5.0 must not be
-published before this merge.
+
+Rollback never changes only the version numbers:
+
+- **The first build fails its tests.** No tag is pushed, the new pod cannot
+  pull its image, and the 0.4.0 pod keeps serving. Leave it in place and
+  land a fix as a new change. Reverting `VERSION` and the tag without the
+  code is not a rollback: a `VERSION` change on `main` starts the workflow,
+  which builds the current source and, if its tests pass, pushes it as
+  `0.4.0` over the image that is serving.
+- **After 0.5.0 is published.** The CVE scan runs after the push: a red
+  scan fails the run but cannot hold the tag back, so the cluster may
+  already run 0.5.0. Pointing the Deployment's tag back at `0.4.0` alone
+  is not a rollback either: the manifest tests require the tag to equal
+  `VERSION`, so that change fails them. Recovery is a separately approved
+  change that publishes known-good code under a new matching release: the
+  known-good source with `VERSION` and the Deployment's tag set together to
+  a new number (for example `0.5.1`), tested and pushed by the workflow
+  like any release.
+
+The workflow pushes over an existing tag, so never publish changed code
+under a number already released, and 0.5.0 must not be published before
+this merge.
 
 ## 0.4.0
 
@@ -483,9 +507,9 @@ UNKNOWN. The `tests/test_read_*.py` files cover the 0.5.0 read changes
 ([`reading.md`](reading.md)) against loopback stand-ins, through both
 clients in `tests/test_read_mcp_wire.py`. `tests/test_private_logs.py`
 serves the real app and checks, through both clients, that note selectors,
-written note text, package provenance and rejected arguments stay out of
-lab-mcp's log lines and the SDK's log records, while the document id and
-the error message stay.
+written note text, package provenance, a refused `warehouse_freshness`
+source and rejected arguments stay out of lab-mcp's log lines and the SDK's
+log records, while the document id and the error message stay.
 
 `manifest-tests/` reads the geometry worker's manifests, lab-mcp's
 Deployment and NetworkPolicy, the runbook, the decision record and the

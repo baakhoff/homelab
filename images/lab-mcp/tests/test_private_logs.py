@@ -2,13 +2,15 @@
 
 app.build_app() runs on loopback and both MCP clients call it: the SDK's own
 client and plain JSON-RPC. A note's section and passage selectors, the text a
-note write sends, a package's provenance and arguments the server rejects are
-logged by size or field name only, on success and on failure, in lab-mcp's
-JSON lines (stdout) and in the Python log records (the SDK's and httpx's).
-The diagnostics stay: the document id, the error kind and lab-mcp's own error
-message, and the SDK's line naming the failed tool. All data is made up.
+note write sends, a package's provenance, warehouse_freshness's source and
+arguments the server rejects are logged by size or field name only, on
+success and on failure, in lab-mcp's JSON lines (stdout) and in the Python
+log records (the SDK's and httpx's). The diagnostics stay: the document id,
+the error kind and lab-mcp's own error message, and the SDK's line naming the
+failed tool. All data is made up.
 """
 
+import asyncio
 import functools
 import json
 import logging
@@ -16,18 +18,24 @@ import re
 
 import pytest
 
+from lab_mcp import app
+from test_freshness import healthy_rows, reply
 from test_read_mcp_wire import mcp  # noqa: F401  (fixture)
 from test_read_notes import outline  # noqa: F401  (fixture)
-from test_read_warehouse import json_reply, wire  # noqa: F401  (fixture)
+from test_read_warehouse import json_reply, warehouse, wire  # noqa: F401  (fixture)
 from test_release_tools import Rpc, lab_lines, sdk_call
+from test_warehouse_freshness import clickhouse  # noqa: F401  (fixture)
 
 HEADING = "Synthetic heading qz7"
 PASSAGE = "synthetic passage qz8"
 REPLACEMENT = "synthetic replacement qz9"
 AUTHOR = "Synthetic maker qz5"
 ORIGIN = "https://qz6.example/bracket.stl"
-MARKERS = ["qz5", "qz6", "qz7", "qz8", "qz9"]
+LABEL = "Synthetic private label qz4"
+MARKERS = ["qz4", "qz5", "qz6", "qz7", "qz8", "qz9"]
 SIZE = re.compile(r"<\d+ (?:chars|items)>")
+REFUSED_SOURCE = ("source must be one of telegram, garmin, homeassistant, warehouse, "
+                  "or empty for all")
 
 
 @pytest.fixture
@@ -128,3 +136,52 @@ def test_provenance_is_logged_by_size_when_saving_is_off_refused_or_rejected(cli
     control, = [line for line in lines if line["tool"] == "notes_read"]
     assert control["args"]["id"] == "d1" and control["ok"] is True
     assert "HTTP Request: POST http://127.0.0.1:" in caplog.text
+
+
+@pytest.mark.parametrize("client", ["sdk", "rpc"])
+def test_a_rejected_freshness_source_is_logged_by_size(client, clients, clickhouse, capfd, caplog):  # noqa: F811
+    caplog.set_level(logging.INFO)
+    call = clients[client]
+    seen = clickhouse(reply(*healthy_rows()))
+    capfd.readouterr()
+
+    rejected = [LABEL, "telegram qz4", "SELECT 'qz4' FROM ods.source_freshness"]
+    for source in rejected:
+        bad, text = call("warehouse_freshness", source=source)
+        assert bad and REFUSED_SOURCE in text and "qz4" not in text.lower(), text
+    assert seen == []  # refused before any query: none of it reached the warehouse
+    # Rejected by the SDK's own argument check: not a string at all.
+    bad, text = call("warehouse_freshness", source=[LABEL])
+    assert bad and seen == [], text
+    bad, text = call("warehouse_freshness", source="garmin")
+    assert not bad and "garmin" in text, text
+    bad, text = call("warehouse_freshness")
+    assert not bad and "telegram" in text, text
+    assert len(seen) == 4  # the two fixed queries, twice
+
+    lines = assert_markers_absent(capfd, caplog)
+    fresh = [line for line in lines if line["tool"] == "warehouse_freshness"]
+    assert [(line["ok"], line["args"]) for line in fresh] == [
+        *[(False, {"source": f"<{len(source)} chars>"}) for source in rejected],
+        (True, {"source": "<6 chars>"}),
+        (True, {}),
+    ]
+    assert [line["error"] for line in fresh[:3]] == [f"ToolError: {REFUSED_SOURCE}"] * 3
+    # The SDK still says which tool failed and which argument it rejected.
+    assert "Tool 'warehouse_freshness' failed" in caplog.text
+    assert "Tool 'warehouse_freshness' rejected arguments: ['source']" in caplog.text
+
+
+def test_only_warehouse_freshness_logs_its_source_by_size(capfd):
+    async def other_tool(source: str = "", id: str = "") -> str:
+        return "done"
+
+    async def warehouse_freshness(source: str = "", id: str = "") -> str:
+        return "done"
+
+    capfd.readouterr()
+    for fn in (other_tool, warehouse_freshness):
+        assert asyncio.run(app._logged(fn)(source="telegram", id="d1")) == "done"
+    other, fresh = lab_lines(capfd.readouterr().out)
+    assert (other["tool"], other["args"]) == ("other_tool", {"source": "telegram", "id": "d1"})
+    assert (fresh["tool"], fresh["args"]) == ("warehouse_freshness", {"source": "<8 chars>", "id": "d1"})
