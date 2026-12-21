@@ -645,14 +645,21 @@ async def notes_read(
         raise ToolError("use find or section, not both")
     if type(context) is not int or not 0 <= context <= 4000:
         raise ToolError("context must be an integer from 0 to 4000")
-    doc = (await ask("notes", "POST", "/documents.info", json_body={"id": id}))["data"]
+    svc = services.get("notes")
+    try:
+        reply = await _notes_request(svc, "/documents.info", {"id": id})
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError("could not read the Outline document") from None
+    if not reply.ok:
+        raise ToolError(f"could not read the Outline document (HTTP {reply.status})")
+    doc = _notes_reply_doc(reply)
+    if not doc:
+        raise ToolError("Outline did not return a complete document")
     link = _notes_link(doc)
     banner = f"Link: {link}\n" if link else ""
     prefix, body = f"# {doc.get('title')}\n\n", doc.get("text", "")
     full = prefix + str(body)
-    if find is None and section is None:
-        return banner + clip(full, max_chars, start)
-    if not isinstance(body, str):
+    if (find is not None or section is not None) and not isinstance(body, str):
         raise ToolError("Outline did not return Markdown text for this document")
     if find is not None:
         position = body.find(find)
@@ -699,28 +706,130 @@ def _notes_text_file(name: str) -> str:
     return text
 
 
-async def _replace_note_passage(id: str, find: str, text: str) -> str:
+async def _notes_request(svc: services.Service, path: str, body: dict[str, Any]) -> core.Reply:
+    # Fixed Outline paths only. An unexpected binary reply must not write a file.
+    headers = {**svc.headers(), "Accept": "application/json"}
+    return await core.send("POST", svc.url + path, headers=headers, json_body=body, save_binary=False)
+
+
+def _notes_json(reply: core.Reply) -> dict[str, Any]:
+    raw = reply.text or ""
+    if "\ufffd" not in raw and len(raw.encode()) <= core.MAX_TEXT_BYTES:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
+def _notes_reply_doc(reply: core.Reply) -> dict[str, Any]:
+    doc = _notes_json(reply).get("data")
+    return doc if isinstance(doc, dict) else {}
+
+
+def _notes_revision(doc: dict[str, Any]) -> int | None:
+    value = doc.get("revision")
+    return value if type(value) is int and value >= 0 else None
+
+
+def _notes_target(doc: dict[str, Any], requested: str) -> bool:
+    actual, slug = doc.get("id"), doc.get("urlId")
+    if actual == requested:
+        return True
+    if re.fullmatch(_UUID, requested):
+        return isinstance(actual, str) and actual.lower() == requested.lower()
+    # A title change can change the slug prefix but not the URL id.
+    return isinstance(slug, str) and bool(slug) and requested.rsplit("-", 1)[-1] == slug
+
+
+async def _notes_before(svc: services.Service, id: str) -> tuple[str, int]:
     incomplete = "could not read a complete, valid page from Outline; nothing was written"
     try:
-        svc = services.get("notes")
-        reply = await services.call(svc, "POST", "/documents.info", json_body={"id": id})
+        reply = await _notes_request(svc, "/documents.info", {"id": id})
     except (ToolError, ValueError, RecursionError):
         raise ToolError(incomplete) from None
     if not reply.ok:
         raise ToolError(f"could not read the page from Outline (HTTP {reply.status}); nothing was written")
-    try:
-        raw = reply.text or ""
-        # The HTTP reader can stop at its size limit or replace undecodable bytes.
-        if "\ufffd" in raw or len(raw.encode()) > core.MAX_TEXT_BYTES:
-            raise ToolError(incomplete)
-        snapshot = reply.json()
-    except (ToolError, ValueError, RecursionError):
-        raise ToolError(incomplete) from None
-    doc = snapshot.get("data") if isinstance(snapshot, dict) else None
-    before = doc.get("text") if isinstance(doc, dict) else None
-    revision = doc.get("revision") if isinstance(doc, dict) else None
-    if not isinstance(before, str) or type(revision) is not int or revision < 0:
+    doc = _notes_reply_doc(reply)
+    before, revision = doc.get("text"), _notes_revision(doc)
+    if not isinstance(before, str) or revision is None or ("id" in doc and not _notes_target(doc, id)):
         raise ToolError("could not read the page text and revision from Outline; nothing was written")
+    return before, revision
+
+
+async def _notes_save(
+    svc: services.Service, path: str, body: dict[str, Any], *, expected: str | None,
+    operation: str, passage_lengths: tuple[int, int] | None = None, collection_name: str = "",
+) -> str:
+    uncertain = "the write may have taken effect; check the document or collection and do not repeat the write automatically"
+    try:
+        reply = await _notes_request(svc, path, body)
+    except UnicodeEncodeError:
+        raise ToolError("could not encode the edited page as UTF-8; nothing was written") from None
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError(f"Outline did not confirm the {operation}; {uncertain}") from None
+    if reply.status == 409 and _notes_json(reply).get("error") == "document_conflict":
+        raise ToolError("the page was changed by someone while it was being edited; nothing was written. "
+                        "Please read the page again and repeat the edit.")
+    if not reply.ok:
+        if reply.status in {400, 401, 403, 404, 409, 422, 429}:
+            message = f"Outline refused the {operation} (HTTP {reply.status}); nothing was written"
+            if reply.status == 400 and passage_lengths is not None:
+                message += (f". The edited page would be {passage_lengths[1]} characters long; "
+                            "Outline limits the length of a page.")
+            raise ToolError(message)
+        raise ToolError(f"Outline answered HTTP {reply.status} and did not confirm the {operation}; {uncertain}")
+
+    receipt = _notes_reply_doc(reply)
+    title, doc_id = receipt.get("title"), receipt.get("id")
+    if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id or (
+        "id" in body and not _notes_target(receipt, body["id"])
+    ):
+        raise ToolError(f"Outline did not confirm the exact document for the {operation}; {uncertain}")
+
+    if "id" not in body:
+        summary = f"Created {title!r} [id {doc_id}] in {collection_name!r}"
+    else:
+        summary = f"Updated {title!r} [id {doc_id}]"
+    if passage_lengths is not None:
+        summary += f": passage edit ({passage_lengths[0]} -> {passage_lengths[1]} characters requested)"
+
+    try:
+        readback = await _notes_request(svc, "/documents.info", {"id": doc_id})
+        saved = _notes_reply_doc(readback) if readback.ok else {}
+    except (ToolError, ValueError, RecursionError):
+        saved = {}
+    revision = _notes_revision(receipt)
+    saved_revision, saved_text = _notes_revision(saved), saved.get("text")
+    receipt_text = receipt.get("text")
+    if saved.get("id") != doc_id or saved_revision is None or not isinstance(saved_text, str) or not isinstance(saved.get("title"), str):
+        reason = "exact document read-back unavailable"
+        observed = ""
+        if revision is not None and isinstance(receipt_text, str):
+            observed = f" (write response: revision {revision}, length {len(receipt_text)} characters)"
+    else:
+        observed = f" (read-back: revision {saved_revision}, length {len(saved_text)} characters)"
+        if revision is None or not isinstance(receipt_text, str):
+            reason = "write response lacked revision or text"
+        elif (saved_revision != revision or saved_text != receipt_text or saved["title"] != title
+              or ("updatedAt" in receipt and "updatedAt" in saved and saved["updatedAt"] != receipt["updatedAt"])
+              or ("collectionId" in receipt and saved.get("collectionId") != receipt["collectionId"])):
+            reason = "document changed after the write response or no longer matches it"
+        elif ((expected is not None and saved_text != expected)
+              or ("title" in body and saved["title"] != body["title"])
+              or ("collectionId" in body and saved.get("collectionId") != body["collectionId"])):
+            reason = "stored document differed from the requested edit"
+        else:
+            return f"{summary}\n[verified at revision {saved_revision}; saved length {len(saved_text)} characters]"
+    return (f"{summary}\n[verification unavailable: {reason}{observed}; "
+            "check the exact document and do not repeat the write automatically]")
+
+
+async def _replace_note_passage(id: str, find: str, text: str) -> str:
+    svc = services.get("notes")
+    before, revision = await _notes_before(svc, id)
 
     start = before.find(find)
     if start == -1:
@@ -733,39 +842,9 @@ async def _replace_note_passage(id: str, find: str, text: str) -> str:
     if count > 1:
         raise ToolError(f"the passage occurs {count} times; nothing changed. Include more surrounding text until it occurs once.")
     after = before[:start] + text + before[start + len(find):]
-    try:
-        reply = await services.call(svc, "POST", "/documents.update", json_body={
-            "id": id, "text": after, "lastRevision": revision, "editMode": "replace",
-        })
-    except UnicodeEncodeError:
-        raise ToolError("could not encode the edited page as UTF-8; nothing was written") from None
-    except ToolError:
-        raise ToolError("Outline did not confirm the passage edit; read the page again before repeating it") from None
-    if reply.status == 409:
-        try:
-            error = reply.json()
-        except (ToolError, ValueError, RecursionError):
-            error = None
-        if isinstance(error, dict) and error.get("error") == "document_conflict":
-            raise ToolError("the page was changed by someone while it was being edited; nothing was written. "
-                            "Please read the page again and repeat the edit.")
-    if reply.ok:
-        try:
-            answer = reply.json()
-            doc = answer["data"]
-            title, doc_id = doc["title"], doc["id"]
-            if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id:
-                raise ValueError("missing title or id")
-        except (ToolError, ValueError, KeyError, TypeError, RecursionError):
-            raise ToolError("Outline did not confirm the edited document; read the page again before repeating the edit") from None
-        return f"Updated {title!r} [id {doc_id}]: replaced one passage ({len(before)} -> {len(after)} characters)"
-    if reply.status in {400, 401, 403, 404, 409, 422, 429}:
-        message = f"Outline refused the passage edit (HTTP {reply.status}); nothing was written"
-        if reply.status == 400:
-            message += f". The edited page would be {len(after)} characters long; Outline limits the length of a page."
-        raise ToolError(message)
-    raise ToolError(f"Outline answered HTTP {reply.status} and did not confirm the passage edit; "
-                    "read the page again before repeating it")
+    return await _notes_save(svc, "/documents.update", {
+        "id": id, "text": after, "lastRevision": revision, "editMode": "replace",
+    }, expected=after, operation="passage edit", passage_lengths=(len(before), len(after)))
 
 
 @tool
@@ -785,6 +864,8 @@ async def notes_write(
     Replacing text, with or without `find`, makes Outline rebuild the whole page from Markdown:
     comment anchors, highlight colours, merged table cells and column widths anywhere on the page are lost.
     Use `text_file` instead of `text` to read UTF-8 text from a workspace file.
+    The result marks an edit verified only after exact ID, revision and text read-back.
+    If Outline normalized the edit or the outcome is unclear, inspect it without repeating the write.
     """
     if find == "":
         raise ToolError("find is empty; nothing changed. Leave find out to replace the whole page.")
@@ -800,15 +881,29 @@ async def notes_write(
         if not text.strip():
             raise ToolError("find needs replacement text; to delete a passage, put a neighbouring line into find and repeat it in text")
         return await _replace_note_passage(id, find, text)
+    svc = services.get("notes")
     if id:
         body: dict[str, Any] = {"id": id}
         if title:
             body["title"] = title
+        expected = text or None
         if text:
             body.update(text=text, append=bool(append))
-        doc = (await ask("notes", "POST", "/documents.update", json_body=body))["data"]
-        return f"Updated {doc.get('title')!r} [id {doc.get('id')}]"
-    collections = (await ask("notes", "POST", "/collections.list", json_body={"limit": 100}))["data"]
+            if append:
+                before, revision = await _notes_before(svc, id)
+                body["lastRevision"] = revision
+                expected = before + text
+        return await _notes_save(svc, "/documents.update", body, expected=expected, operation="update")
+    try:
+        catalog = await _notes_request(svc, "/collections.list", {"limit": 100})
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError("could not read Outline collections; nothing was written") from None
+    collections = _notes_json(catalog).get("data") if catalog.ok else None
+    if not isinstance(collections, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not isinstance(entry.get("name"), str)
+        for entry in collections
+    ):
+        raise ToolError("could not read Outline collections; nothing was written")
     wanted = collection.strip().lower()
     match = [c for c in collections if wanted and wanted in (c["id"].lower(), c["name"].lower())]
     if not match:
@@ -816,10 +911,9 @@ async def notes_write(
         raise ToolError(f"say which collection the new document goes in. Collections: {names}")
     if not title:
         raise ToolError("a new document needs a title")
-    doc = (await ask("notes", "POST", "/documents.create", json_body={
+    return await _notes_save(svc, "/documents.create", {
         "title": title, "text": text, "collectionId": match[0]["id"], "publish": True,
-    }))["data"]
-    return f"Created {doc.get('title')!r} [id {doc.get('id')}] in {match[0]['name']!r}"
+    }, expected=text, operation="create", collection_name=match[0]["name"])
 
 
 # --- tasks (Vikunja) --------------------------------------------------------------

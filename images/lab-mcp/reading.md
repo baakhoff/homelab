@@ -27,6 +27,24 @@ offset refers to the normal title-plus-body view, not to the link or the excerpt
 Reuse the same selector and a displayed `start` to continue paging the selection,
 or use that offset without a selector to read the normal view at that position.
 
+## Checking a saved Outline note
+
+`notes_write` creates, renames, replaces, appends to, or edits one literal
+passage in a note. After the write acknowledges an ID, the tool reads back
+that exact document. A verified result reports its revision and saved Markdown
+length in Unicode characters. Verification requires the returned revision,
+title and text to agree with read-back, and the requested fields to match
+literally. Append verifies the old Markdown followed by the supplied text;
+if Outline inserts a separator or otherwise normalizes the result, the tool
+reports the observed revision and length without claiming an exact match.
+
+Append and passage replacement read the previous revision and send it with the
+update. This refuses concurrent saved changes before writing; it cannot detect
+unsaved browser edits. Passage replacement still refuses missing or repeated
+matches and rebuilds the affected note from Markdown. No mutation is retried.
+If the write may have taken effect, inspect the exact document or collection
+before making another change rather than replaying the request.
+
 ## Reading an internet page or PDF
 
 `web_read` retries HTTP 429 or 503 at most once across the call, including the
