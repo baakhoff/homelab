@@ -1200,33 +1200,105 @@ async def photos_people(search: str = "", include_unnamed: bool = False, limit: 
     return "\n".join(lines) if lines else "No people match."
 
 
+def _person_face_box(faces: Any, person_id: str) -> tuple[float, str] | None:
+    """The requested person's largest visible face, measured relative to its frame."""
+    if not isinstance(faces, list):
+        return None
+    largest = None
+    for face in faces:
+        person = face.get("person") if isinstance(face, dict) else None
+        if not isinstance(person, dict) or person.get("id") != person_id:
+            continue
+        values = tuple(face.get(field) for field in (
+            "imageWidth", "imageHeight", "boundingBoxX1", "boundingBoxY1", "boundingBoxX2", "boundingBoxY2",
+        ))
+        if any(type(value) is not int for value in values):
+            continue
+        w, h, x1, y1, x2, y2 = values
+        if w <= 0 or h <= 0:
+            continue
+        visible_w = min(w, x2) - max(0, x1)
+        visible_h = min(h, y2) - max(0, y1)
+        if visible_w > 0 and visible_h > 0:
+            fraction = (visible_w * visible_h) / (w * h)
+            if largest is None or fraction > largest[0]:
+                largest = (fraction, f"face {x1},{y1},{x2},{y2} of {w}x{h}")
+    return largest
+
+
 @tool
-async def photos_by_person(person: str, limit: int = 40, page: int = 1) -> str:
-    """The photos one person is in, newest first: each photo's id and where that person's face is, as `face x1,y1,x2,y2 of WIDTHxHEIGHT` in pixels. `person` is a name or an id from photos_people. For the pictures themselves pass the ids to photos_export; `page` gives the next batch."""
+async def photos_by_person(
+    person: str, limit: int = 40, page: int = 1, *,
+    favorite: bool | None = None, media_type: str = "IMAGE", min_face_size: float | None = None,
+    group_duplicates: bool = False,
+) -> str:
+    """List one person's assets newest first, with ids and face boxes. `person` is a name or an id from photos_people. `media_type` defaults to IMAGE; VIDEO, AUDIO and OTHER are accepted. Set `favorite` to true or false for a server-side filter. `min_face_size` is the visible area of that person's box divided by its frame area (0–1); unknown sizes are omitted only when this filter is set. `group_duplicates` keeps the first eligible asset per Immich duplicate group on this page only. Follow `page` even if no assets are shown."""
+    kind = media_type.upper() if isinstance(media_type, str) else ""
+    if kind not in {"IMAGE", "VIDEO", "AUDIO", "OTHER"}:
+        raise ToolError("media_type must be IMAGE, VIDEO, AUDIO or OTHER")
+    if favorite is not None and type(favorite) is not bool:
+        raise ToolError("favorite must be true or false")
+    if min_face_size is not None and (type(min_face_size) not in (int, float) or not 0 <= min_face_size <= 1):
+        raise ToolError("min_face_size must be a number from 0 to 1")
     person_id, name = await _person(person)
-    data = await ask("photos", "POST", "/search/metadata", json_body={
-        "personIds": [person_id], "type": "IMAGE", "size": max(1, min(int(limit), 200)), "page": max(1, int(page)),
-    })
+    query = {"personIds": [person_id], "type": kind, "size": max(1, min(int(limit), 200)), "page": max(1, int(page))}
+    if favorite is not None:
+        query["isFavorite"] = favorite
+    data = await ask("photos", "POST", "/search/metadata", json_body=query)
     found = data.get("assets") or {}
     items = found.get("items") or []
 
-    async def line(asset: dict[str, Any]) -> str:
-        text = f"{asset.get('originalFileName')}  [id {asset.get('id')}]  {str(asset.get('localDateTime'))[:16].replace('T', ' ')}"
+    async def sized(asset: dict[str, Any]) -> tuple[float, str] | None:
+        asset_id = asset.get("id")
+        if not isinstance(asset_id, str) or not asset_id:
+            return None
         try:
-            face = _face(await _faces(asset["id"]), person_id)
+            return _person_face_box(await _faces(asset_id), person_id)
         except ToolError:
-            face = None
-        if face:
-            text += (f"  face {face['boundingBoxX1']},{face['boundingBoxY1']},{face['boundingBoxX2']},{face['boundingBoxY2']}"
-                     f" of {face['imageWidth']}x{face['imageHeight']}")
-        return text
+            return None
 
-    lines = await _each(items, line, 8)
-    if not lines:
-        return f"No photos of {name or person}."
-    if found.get("nextPage"):
-        lines.append(f"[more: call again with page={found['nextPage']}]")
-    return f"{len(items)} photos of {name or person_id}:\n" + "\n".join(lines)
+    lines = []
+    small = missing = grouped = 0
+    seen_groups = set()
+    for asset, face in zip(items, await _each(items, sized, 8)):
+        if min_face_size is not None:
+            if face is None:
+                missing += 1
+                continue
+            if face[0] < min_face_size:
+                small += 1
+                continue
+        group = asset.get("duplicateId")
+        group = group if isinstance(group, str) and group else None
+        if group_duplicates and group is not None:
+            if group in seen_groups:
+                grouped += 1
+                continue
+            seen_groups.add(group)
+        text = f"{asset.get('originalFileName')}  [id {asset.get('id')}]  {str(asset.get('localDateTime'))[:16].replace('T', ' ')}"
+        if face:
+            text += f"  {face[1]} ({face[0]:.2%} of frame)"
+        else:
+            text += "  [face data unavailable]"
+        if group is not None:
+            text += f"  [duplicate group {group}]"
+        lines.append(text)
+    next_page = found.get("nextPage")
+    noun = "photos" if kind == "IMAGE" else f"{kind} assets"
+    if not items and not next_page:
+        return f"No {noun} of {name or person}."
+    if min_face_size is not None or group_duplicates or not items:
+        heading = f"{len(lines)} of {len(items)} {noun} of {name or person_id} on this page:"
+    else:
+        heading = f"{len(items)} {noun} of {name or person_id}:"
+    omissions = [f"{count} {reason}" for count, reason in (
+        (small, "below minimum face size"), (missing, "without usable face data"), (grouped, "grouped on this page"),
+    ) if count]
+    if omissions:
+        lines.append("[omitted: " + "; ".join(omissions) + "]")
+    if next_page:
+        lines.append(f"[more: call again with page={next_page}]")
+    return "\n".join([heading, *lines])
 
 
 def _crop_face(source: Any, face: dict[str, Any], margin: float) -> bytes:
