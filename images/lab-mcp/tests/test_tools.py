@@ -21,6 +21,8 @@ os.environ.update(
 from lab_mcp import core, services, tools  # noqa: E402
 
 SEEN: list[httpx.Request] = []
+# Outline documents as last written, by id: documents.info reads them back from here.
+PAGES: dict[str, dict] = {}
 PHOTO = "11111111-2222-3333-4444-555555555555"
 PHOTO2 = "22222222-2222-3333-4444-555555555555"
 ANNA, BORIS, NOBODY = (f"{n}aaaaaaa-0000-0000-0000-000000000000" for n in "abc")
@@ -55,16 +57,20 @@ def lab(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"data": hits})
         if path == "/api/documents.info" and request.method == "POST":
             assert body is not None
+            if body["id"] in PAGES:
+                return httpx.Response(200, json={"data": PAGES[body["id"]]})
             found = next(item for item in [doc, *other_docs] if item["id"] == body["id"])
-            return httpx.Response(200, json={"data": {**found, "text": "Pressure 1.5 bar."}})
+            return httpx.Response(200, json={"data": {**found, "text": "Pressure 1.5 bar.", "revision": 3}})
         if path == "/api/collections.list":
             return httpx.Response(200, json={"data": [{"id": "c1", "name": "House"}]})
         if path == "/api/documents.create":
             assert body["collectionId"] == "c1" and body["publish"] is True
-            return httpx.Response(200, json={"data": {"id": "d2", "title": body["title"]}})
+            PAGES["d2"] = {"id": "d2", "title": body["title"], "text": body["text"], "revision": 1, "collectionId": "c1"}
+            return httpx.Response(200, json={"data": PAGES["d2"]})
         if path == "/api/documents.update":
-            assert body == {"id": "d1", "text": "more", "append": True}
-            return httpx.Response(200, json={"data": {"id": "d1", "title": "Boiler"}})
+            assert body == {"id": "d1", "text": "more", "append": True, "lastRevision": 3}
+            PAGES["d1"] = {**doc, "text": "Pressure 1.5 bar." + body["text"], "revision": 4}
+            return httpx.Response(200, json={"data": PAGES["d1"]})
     if host == "vikunja":
         if path == "/api/v1/tasks" and request.method == "GET":
             assert request.url.params["filter"] == "done = false"
@@ -262,6 +268,7 @@ def lab(request: httpx.Request) -> httpx.Response:
 @pytest.fixture(autouse=True)
 def pretend_lab(tmp_path, monkeypatch):
     SEEN.clear()
+    PAGES.clear()
     monkeypatch.setattr(core, "WORK", tmp_path)
 
     async def everything_is_public(url):
@@ -295,8 +302,18 @@ def upstream():
 def test_notes():
     assert "Boiler  [id d1]" in run(tools.notes_search("boiler")) and "the boiler manual" in run(tools.notes_search("boiler"))
     assert "Pressure 1.5 bar." in run(tools.notes_read("d1"))
-    assert "Created 'Pump' [id d2] in 'House'" == run(tools.notes_write(title="Pump", text="x", collection="house"))
-    assert "Updated" in run(tools.notes_write(id="d1", text="more", append=True))
+    assert run(tools.notes_write(title="Pump", text="x", collection="house")).splitlines() == [
+        "Created 'Pump' [id d2] in 'House'", "[verified at revision 1; saved length 1 characters]",
+    ]
+    assert (SEEN[-1].url.path, json.loads(SEEN[-1].content)) == ("/api/documents.info", {"id": "d2"})
+    assert run(tools.notes_write(id="d1", text="more", append=True)).splitlines() == [
+        "Updated 'Boiler' [id d1]", "[verified at revision 4; saved length 21 characters]",
+    ]
+    assert [(r.url.path, json.loads(r.content)) for r in SEEN[-3:]] == [
+        ("/api/documents.info", {"id": "d1"}),
+        ("/api/documents.update", {"id": "d1", "text": "more", "append": True, "lastRevision": 3}),
+        ("/api/documents.info", {"id": "d1"}),
+    ]
     with pytest.raises(core.ToolError, match="Collections: 'House'"):
         run(tools.notes_write(title="Pump"))
 
@@ -339,20 +356,36 @@ def test_notes_write_text_file(pretend_lab, upstream, action):
     text = "  Café\r\n茶\n"
     (pretend_lab / "draft.md").write_bytes(b"\xef\xbb\xbf" + text.encode())
     if action == "create":
-        assert run(tools.notes_write(title="Pump", collection="House", text_file="draft.md")) == "Created 'Pump' [id d2] in 'House'"
+        assert run(tools.notes_write(title="Pump", collection="House", text_file="draft.md")) == (
+            f"Created 'Pump' [id d2] in 'House'\n[verified at revision 1; saved length {len(text)} characters]"
+        )
         expected = [
             ("/api/collections.list", {"limit": 100}),
             ("/api/documents.create", {"title": "Pump", "collectionId": "c1", "publish": True, "text": text}),
+            ("/api/documents.info", {"id": "d2"}),
         ]
     else:
+        page = {"id": "d1", "title": "Boiler", "text": "Before.", "revision": 3}
+
         def reply(request):
-            assert (request.method, request.url.path) == ("POST", "/api/documents.update")
-            return httpx.Response(200, json={"data": {"id": "d1", "title": "Boiler"}})
+            assert request.method == "POST"
+            if request.url.path == "/api/documents.info":
+                return httpx.Response(200, json={"data": page})
+            assert request.url.path == "/api/documents.update"
+            sent = json.loads(request.content)
+            page.update(text=page["text"] + sent["text"] if sent["append"] else sent["text"], revision=page["revision"] + 1)
+            return httpx.Response(200, json={"data": page})
 
         upstream(reply)
         append = action == "append"
-        assert run(tools.notes_write(id="d1", append=append, text_file="draft.md")) == "Updated 'Boiler' [id d1]"
-        expected = [("/api/documents.update", {"id": "d1", "text": text, "append": append})]
+        saved = "Before." + text if append else text
+        assert run(tools.notes_write(id="d1", append=append, text_file="draft.md")) == (
+            f"Updated 'Boiler' [id d1]\n[verified at revision 4; saved length {len(saved)} characters]"
+        )
+        update = {"id": "d1", "text": text, "append": append, **({"lastRevision": 3} if append else {})}
+        expected = [("/api/documents.update", update), ("/api/documents.info", {"id": "d1"})]
+        if append:
+            expected.insert(0, ("/api/documents.info", {"id": "d1"}))
     assert [(r.url.path, json.loads(r.content)) for r in SEEN] == expected
 
 
@@ -392,10 +425,17 @@ def test_notes_write_find_through_mcp(upstream):
 
     from lab_mcp.app import _logged
 
+    page = {"id": "d1", "title": "Boiler", "text": "Before.", "revision": 3}
+
     def reply(request):
-        assert request.method == "POST" and request.url.path == "/api/documents.update"
+        assert request.method == "POST"
+        if request.url.path == "/api/documents.info":
+            assert json.loads(request.content) == {"id": "d1"}
+            return httpx.Response(200, json={"data": page})
+        assert request.url.path == "/api/documents.update"
         assert json.loads(request.content) == {"id": "d1", "text": "short", "append": False}
-        return httpx.Response(200, json={"data": {"id": "d1", "title": "Boiler"}})
+        page.update(text="short", revision=page["revision"] + 1)
+        return httpx.Response(200, json={"data": page})
 
     upstream(reply)
     server = MCPServer("lab")
@@ -412,31 +452,41 @@ def test_notes_write_find_through_mcp(upstream):
         assert {variant["type"] for variant in find["anyOf"]} == {"string", "null"}
 
         args = {"id": "d1", "text": "short"}
-        for optional in ({}, {"find": None}):
+        for revision, optional in ((4, {}), (5, {"find": None})):
             result = await server.call_tool("notes_write", {**args, **optional})
             assert isinstance(result, CallToolResult)
             assert not result.is_error
             item, = result.content
-            assert isinstance(item, TextContent) and item.text == "Updated 'Boiler' [id d1]"
-        assert len(SEEN) == 2
+            assert isinstance(item, TextContent) and item.text == (
+                f"Updated 'Boiler' [id d1]\n[verified at revision {revision}; saved length 5 characters]"
+            )
+        assert [r.url.path for r in SEEN] == ["/api/documents.update", "/api/documents.info"] * 2
 
         with pytest.raises(ToolError, match="find is empty; nothing changed"):
             await server.call_tool("notes_write", {**args, "find": ""})
-        assert len(SEEN) == 2
+        assert len(SEEN) == 4
 
     run(check())
 
 
 def _passage_routes(upstream, snapshot, *, status=200, answer=None):
+    saved = {}  # the page as a successful update left it, read back by id
+
     def reply(request):
         assert request.method == "POST"
         if request.url.path == "/api/documents.info":
             assert json.loads(request.content) == {"id": "d1"}
+            if saved:
+                return httpx.Response(200, json={"data": saved})
             if isinstance(snapshot, bytes):
                 return httpx.Response(200, content=snapshot, headers={"content-type": "application/json"})
             return httpx.Response(200, json=snapshot)
         assert request.url.path == "/api/documents.update"
-        return httpx.Response(status, json={"data": {"id": "d1", "title": "Boiler"}} if answer is None else answer)
+        if status != 200 or answer is not None:
+            return httpx.Response(status, json={"data": {"id": "d1", "title": "Boiler"}} if answer is None else answer)
+        sent = json.loads(request.content)
+        saved.update(id="d1", title="Boiler", text=sent["text"], revision=sent["lastRevision"] + 1)
+        return httpx.Response(200, json={"data": saved})
 
     upstream(reply)
 
@@ -456,11 +506,13 @@ def test_notes_write_passage_preserves_other_markdown(pretend_lab, upstream, pre
         (pretend_lab / "draft.md").write_bytes(replacement.encode())
         kwargs = {"text_file": "draft.md"}
     assert run(tools.notes_write(id="d1", find="Old café", **kwargs)) == (
-        f"Updated 'Boiler' [id d1]: replaced one passage ({len(before)} -> {len(after)} characters)"
+        f"Updated 'Boiler' [id d1]: passage edit ({len(before)} -> {len(after)} characters requested)\n"
+        f"[verified at revision 18; saved length {len(after)} characters]"
     )
     assert [(r.url.path, json.loads(r.content)) for r in SEEN] == [
         ("/api/documents.info", {"id": "d1"}),
         ("/api/documents.update", {"id": "d1", "text": after, "lastRevision": 17, "editMode": "replace"}),
+        ("/api/documents.info", {"id": "d1"}),
     ]
 
 
@@ -522,8 +574,9 @@ def test_notes_write_passage_does_not_retry_refusal(upstream, status, answer, me
     (400, "Outline refused the passage edit (HTTP 400); nothing was written. "
           f"The edited page would be {len('Old passage (checked twice).')} characters long; Outline limits the length of a page."),
     (429, "Outline refused the passage edit (HTTP 429); nothing was written"),
-    *[(status, f"Outline answered HTTP {status} and did not confirm the passage edit; "
-               "read the page again before repeating it") for status in (500, 502, 504)],
+    *[(status, f"Outline answered HTTP {status} and did not confirm the passage edit; the write may have "
+               "taken effect; check the document or collection and do not repeat the write automatically")
+      for status in (500, 502, 504)],
 ])
 def test_notes_write_passage_reports_update_status(upstream, status, message):
     _passage_routes(upstream, {"data": {"text": "Old passage.", "revision": 7}}, status=status,
@@ -547,7 +600,8 @@ def test_notes_write_passage_does_not_retry_update_timeout(upstream):
     upstream(reply)
     with pytest.raises(core.ToolError) as error:
         run(tools.notes_write(id="d1", find="Old passage", text="Old passage (checked)"))
-    assert str(error.value) == "Outline did not confirm the passage edit; read the page again before repeating it"
+    assert str(error.value) == ("Outline did not confirm the passage edit; the write may have taken effect; "
+                                "check the document or collection and do not repeat the write automatically")
     assert [r.url.path for r in SEEN] == ["/api/documents.info", "/api/documents.update"]
 
 
@@ -979,9 +1033,12 @@ def test_warehouse_column_names_cut_at_tab_boundary():
     names = [f"{i:03d}" + "x" * 97 for i in range(400)]
     result = {"meta": [{"name": name} for name in names], "data": [["hidden"] * 400]}
     core.set_client(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))))
-    assert run(tools.warehouse_query("SELECT test_columns")).splitlines() == [
-        "\t".join(names[:297]), "[column names cut at 30000 characters; select fewer columns]",
-    ]
+    output = run(tools.warehouse_query("SELECT test_columns"))
+    notice = "[column names cut at 30000 characters; select fewer columns]"
+    omitted = "[0 of 1 rows shown because the header exceeded the response budget]"
+    # The whole answer, both notices included, stays within the cap, with as many whole names as fit.
+    assert output.splitlines() == ["\t".join(names[:295]), notice, omitted]
+    assert len(output) <= 30000 < len("\t".join(names[:296])) + 2 + len(notice) + len(omitted)
 
 
 def test_web(pretend_lab):
