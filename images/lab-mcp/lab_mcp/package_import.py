@@ -10,17 +10,29 @@ What is checked, and what is not:
 - original_sha256 must equal the sha256 of the very bytes that are uploaded.
   That ties the record to the file; it does not show where the file came from.
 - The address must be a plain http(s) address without user info, query,
-  fragment or ';' parameters, since those can carry tokens. It is never fetched.
+  fragment or ';' parameters, since those can carry tokens. A plain path can
+  still hold something private, and nothing here can tell whether an address
+  is public: callers must give the already-public address of the published
+  original, without credentials. It is never fetched.
 - The author and the license are kept as given, one line each. They are not
   checked against anything, and the record says so (checked lists only
-  original_sha256).
+  original_sha256). Nothing here asserts who made the file, under which
+  license it may be used, or that the preview shows it.
 - An STL must be complete: a binary STL whose size matches its triangle count,
   or an ASCII STL that parses facet by facet to its endsolid line.
 - A 3MF must be a complete zip that starts at its first byte and ends with its
-  end record, whose every part unpacks to its listed size and CRC, with OPC
-  content types, one 3D model relationship to a part that is present, and a
-  well-formed 3D model part rooted in <model> of the 3MF core namespace. XML
-  with a DTD is refused, so no entity is ever expanded.
+  end record. Its central directory is walked record by record, within
+  MAX_3MF_DIRECTORY bytes and MAX_3MF_PARTS entries, before the zip is opened.
+  Every part must unpack to its listed size and CRC; there must be OPC
+  content types and one 3D model relationship to a part that is present,
+  declared with the 3D model content type (by Override, else by Default for
+  its extension); and that part must be well-formed XML rooted in <model> of
+  the 3MF core namespace, with one <resources> and then one <build> directly
+  inside (3MF Core 4.1). XML with a DTD is refused, so no entity is ever
+  expanded. Geometry and the rest of the OPC and 3MF rules are not checked.
+- The file's bytes are never changed, so neither are its units: an STL has
+  none, a 3MF declares its own (millimeter unless it says otherwise). An
+  import's manifest therefore gives its units as "as-file", never mm.
 - A preview must be at least 64 px a side and neither one flat colour nor fully
   transparent. Whether it shows this model is not checked.
 """
@@ -43,6 +55,7 @@ from PIL import Image
 from .core import ToolError
 
 FORMAT = "lab-mcp.package-import/1"  # the manifest format of an import
+UNITS = "as-file"  # an import's manifest units: the file's own, never converted or relabeled (a design says mm)
 RECORD_FORMAT = "lab-mcp.provenance/1"
 EXTENSIONS = ("stl", "3mf")
 MAX_RECORD_BYTES = 16 << 10
@@ -50,6 +63,7 @@ MAX_URL = 2000
 MAX_TEXT = 200
 MIN_PREVIEW_SIDE = 64
 MAX_3MF_PARTS = 1024
+MAX_3MF_DIRECTORY = 1 << 20  # the zip's central directory, walked before the zip is opened
 MAX_3MF_UNPACKED = 512 << 20  # all parts of one 3MF together, unpacked
 MAX_OPC_XML = 1 << 20  # [Content_Types].xml and _rels/.rels
 MAX_XML_HEAD = 64 << 10  # the 3D model's root element must start within this
@@ -172,11 +186,17 @@ def _check_stl(data: bytes) -> str:
     return f"ASCII STL, {facets} facet{'s' if facets > 1 else ''}"
 
 
-_CONTENT_TYPES = "http://schemas.openxmlformats.org/package/2006/content-types Types"
+_OPC_TYPES = "http://schemas.openxmlformats.org/package/2006/content-types"
+_CONTENT_TYPES = f"{_OPC_TYPES} Types"
+_DEFAULT = f"{_OPC_TYPES} Default"
+_OVERRIDE = f"{_OPC_TYPES} Override"
 _RELATIONSHIPS = "http://schemas.openxmlformats.org/package/2006/relationships Relationships"
 _RELATIONSHIP = "http://schemas.openxmlformats.org/package/2006/relationships Relationship"
 _MODEL_RELATION = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
-_MODEL_ROOT = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02 model"
+_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+_MODEL_ROOT = f"{_CORE} model"
+_MODEL_CHILDREN = (f"{_CORE} resources", f"{_CORE} build")  # required, in this order (3MF Core 4.1)
+MODEL_CONTENT_TYPE = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"  # 3MF Core appendix C.1
 _PART_NAME = re.compile(r"(?:[A-Za-z0-9\-._~]+/)*[A-Za-z0-9\-._~]+")
 
 
@@ -185,9 +205,10 @@ class _Stop(Exception):
 
 
 class _Xml:
-    """A streaming, namespace-aware expat parse that refuses any DTD and notes the root and relationships."""
+    """A streaming, namespace-aware expat parse that refuses any DTD and notes the root, relationships and,
+    when asked, the root's direct children with one of the `children` names (at most `keep` of them)."""
 
-    def __init__(self, head_limit: int | None = None) -> None:
+    def __init__(self, head_limit: int | None = None, children: tuple[str, ...] = (), keep: int | None = None) -> None:
         self.parser = pyexpat.ParserCreate(namespace_separator=" ")
         self.parser.SetParamEntityParsing(pyexpat.XML_PARAM_ENTITY_PARSING_NEVER)
         self.parser.StartDoctypeDeclHandler = self._doctype
@@ -195,6 +216,10 @@ class _Xml:
         self.parser.StartElementHandler = self._element
         self.root = ""
         self.relations: list[tuple[str, str]] = []  # (type, target) of each Relationship element
+        self.wanted = children
+        self.keep = keep
+        self.children: list[tuple[str, dict[str, str]]] = []  # (name, attributes), in document order
+        self.depth = 0
         self.head_limit = head_limit
         self.seen = 0
         self.problem = ""
@@ -205,10 +230,22 @@ class _Xml:
     def _element(self, name: str, attrs: dict[str, str]) -> None:
         if not self.root:
             self.root = name
-            if name != _RELATIONSHIPS:
+            if self.wanted:
+                self.depth = 1  # every element is counted from here on, to tell the root's direct children
+                self.parser.StartElementHandler = self._child
+                self.parser.EndElementHandler = self._end
+            elif name != _RELATIONSHIPS:
                 self.parser.StartElementHandler = None  # the rest is only checked to be well-formed, at C speed
         elif name == _RELATIONSHIP:
             self.relations.append((attrs.get("Type", ""), attrs.get("Target", "")))
+
+    def _child(self, name: str, attrs: dict[str, str]) -> None:
+        if self.depth == 1 and name in self.wanted and (self.keep is None or len(self.children) < self.keep):
+            self.children.append((name, attrs))
+        self.depth += 1
+
+    def _end(self, name: str) -> None:
+        self.depth -= 1
 
     def feed(self, chunk: bytes, final: bool = False) -> None:
         if self.problem:
@@ -239,12 +276,54 @@ _ZIP_ERRORS = (
 )
 
 
-def _end_record_ok(data: bytes) -> bool:
-    """The zip's end-of-central-directory record, with its comment, ends exactly at the last byte."""
+def _end_record(data: bytes) -> int:
+    """Where the zip's end-of-central-directory record is, when it ends, with its comment, exactly at the last byte."""
     at = data.rfind(b"PK\x05\x06", max(0, len(data) - 22 - 0xFFFF))
     if at < 0 or at + 22 > len(data):
-        return False
-    return at + 22 + struct.unpack_from("<H", data, at + 20)[0] == len(data)
+        return -1
+    return at if at + 22 + struct.unpack_from("<H", data, at + 20)[0] == len(data) else -1
+
+
+_ZIP_END = struct.Struct("<4sHHHHIIH")  # disk, directory's disk, entries here, entries, size, offset, comment length
+_ZIP64_LOCATOR = struct.Struct("<4sIQI")  # disk of the zip64 end record, its offset, number of disks
+_ZIP64_END = struct.Struct("<4sQHHIIQQQQ")  # then any extensible data, up to the locator
+
+
+def _directory_problem(data: bytes, end: int) -> str:
+    """Why the central directory is not exactly where the end records put it, or exceeds its limits; "" when fine.
+
+    It is walked record by record over the archive's own bytes before zipfile builds anything from it, so the
+    count and size the end records declare are not trusted, and at most MAX_3MF_PARTS records are looked at.
+    The zip64 end records are found where zipfile looks for them."""
+    damaged = "its zip directory is damaged"
+    _, disk, start_disk, here, total, size, offset, _ = _ZIP_END.unpack_from(data, end)
+    locator = end - _ZIP64_LOCATOR.size
+    if locator >= 0 and data.startswith(b"PK\x06\x07", locator):
+        _, z_disk, z_at, disks = _ZIP64_LOCATOR.unpack_from(data, locator)
+        if z_disk or disks > 1 or z_at + _ZIP64_END.size > locator or not data.startswith(b"PK\x06\x06", z_at):
+            return damaged
+        _, z_size, _, _, disk, start_disk, here, total, size, offset = _ZIP64_END.unpack_from(data, z_at)
+        if z_at + 12 + z_size != locator:
+            return damaged
+        end = z_at
+    if disk or start_disk or here != total or offset + size != end:
+        return damaged
+    if size > MAX_3MF_DIRECTORY:
+        return f"its central directory is larger than {MAX_3MF_DIRECTORY} bytes"
+    count = 0
+    while offset < end:
+        if count == MAX_3MF_PARTS:
+            return f"it has more than {MAX_3MF_PARTS} parts"
+        if offset + 46 > end or not data.startswith(b"PK\x01\x02", offset):
+            return damaged
+        name, extra, comment = struct.unpack_from("<HHH", data, offset + 28)
+        offset, count = offset + 46 + name + extra + comment, count + 1
+    return damaged if offset != end or count != total else ""
+
+
+def _ascii_fold(text: str) -> str | None:
+    """OPC compares part names, extensions and content types ignoring ASCII case only: None for anything not ASCII."""
+    return text.lower() if isinstance(text, str) and text.isascii() else None
 
 
 def _check_3mf(data: bytes) -> str:
@@ -253,8 +332,11 @@ def _check_3mf(data: bytes) -> str:
 
     if not data.startswith(b"PK\x03\x04"):
         raise refuse("not a zip archive starting at its first byte")
-    if not _end_record_ok(data):
+    end = _end_record(data)
+    if end < 0:
         raise refuse("the archive does not end with its end record (it is cut off, or there are bytes after it)")
+    if problem := _directory_problem(data, end):
+        raise refuse(problem)
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except _ZIP_ERRORS:
@@ -305,7 +387,10 @@ def _check_3mf(data: bytes) -> str:
         parsed = {}
         for info in infos:
             key = info.filename.casefold()
-            xml = _Xml() if key in ("[content_types].xml", "_rels/.rels") else None
+            xml = (
+                _Xml(children=(_DEFAULT, _OVERRIDE)) if key == "[content_types].xml"
+                else _Xml() if key == "_rels/.rels" else None
+            )
             read(info, xml)
             if xml:
                 parsed[key] = xml
@@ -326,12 +411,35 @@ def _check_3mf(data: bytes) -> str:
         model = by_name.get(target.casefold())
         if model is None:
             raise refuse(f"the 3D model part its relationships name ({target}) is not in the archive")
-        xml = _Xml(head_limit=MAX_XML_HEAD)
+        # Its content type: an Override for the part, or else the Default for its extension (OPC).
+        part = _ascii_fold("/" + model.filename)
+        segment = model.filename.rsplit("/", 1)[-1]
+        extension = _ascii_fold(segment.rpartition(".")[2]) if "." in segment else None
+        declared = parsed["[content_types].xml"].children
+        overrides = [
+            attrs.get("ContentType", "") for kind, attrs in declared
+            if kind == _OVERRIDE and part and _ascii_fold(attrs.get("PartName", "")) == part
+        ]
+        defaults = [
+            attrs.get("ContentType", "") for kind, attrs in declared
+            if kind == _DEFAULT and extension and _ascii_fold(attrs.get("Extension", "")) == extension
+        ]
+        if len(overrides) > 1 or len(defaults) > 1:
+            raise refuse("its content types declare the type of its 3D model part more than once")
+        given = overrides or defaults
+        if not given or _ascii_fold(given[0]) != MODEL_CONTENT_TYPE:
+            raise refuse(f"its 3D model part is not declared with the 3D model content type ({MODEL_CONTENT_TYPE})")
+        xml = _Xml(head_limit=MAX_XML_HEAD, children=_MODEL_CHILDREN, keep=len(_MODEL_CHILDREN) + 1)
         read(model, xml)
         if xml.problem:
             raise refuse(f"its 3D model part {xml.problem}")
         if xml.root != _MODEL_ROOT:
             raise refuse("its 3D model part is not a 3MF model (the root element is not <model> of the 3MF core namespace)")
+        if [name for name, _ in xml.children] != list(_MODEL_CHILDREN):
+            raise refuse(
+                "its 3D model part does not have one <resources> and then one <build> directly inside <model> "
+                "(3MF core namespace), as 3MF Core 4.1 requires"
+            )
         return f"3MF, {len(infos)} parts, 3D model part {model.filename}"
 
 

@@ -85,7 +85,14 @@ empty object or none at all makes a design package as before. With provenance, `
 be `""` and `exports` must name exactly one `.stl` or `.3mf` in the workspace. The import
 uses the same switches, API app, name checks, two-step write and read-back as a design
 package; it adds no write authority. It never downloads anything: the original address is
-text only.
+text only. Give the already-public address of the published original, without credentials:
+the check below is about form only, so a plain path can still hold something private, and
+nothing tells whether an address is public. Nothing in an import asserts who made the file,
+under which license it may be used, or that the preview shows it.
+
+The imported file is uploaded byte for byte, so its units stay its own: an STL has none, and
+a 3MF declares its own (`millimeter` unless its `<model unit=…>` says otherwise). An import's
+manifest therefore gives `"units":"as-file"`, never `mm`; nothing is converted or relabeled.
 
 Checked before anything is sent (each refusal says `nothing was saved`):
 
@@ -96,7 +103,7 @@ Checked before anything is sent (each refusal says `nothing was saved`):
 | `author`, `license` | one line each, 1 to 200 characters, no control or hidden (format) characters. Kept as given, **not checked** |
 | `original_sha256` | 64 hex digits, equal to the sha256 of the workspace file. The file is read once; those bytes are checked, pinned and uploaded |
 | STL | a binary STL whose size is exactly 84 + 50 × its triangle count (at least one), or an ASCII STL that parses facet by facet (normal, three vertices) from `solid` to a final `endsolid` |
-| 3MF | a zip that starts at byte 0 and ends with its end record; at most 1024 parts and 512 MiB unpacked (by the sizes the zip lists); no encryption, only deflate or stored; no part name twice; every part read to its listed size and CRC; `[Content_Types].xml` and `_rels/.rels` in their OPC namespaces; exactly one 3D model relationship to a plain part name that is present; that part well-formed XML whose root, within its first 64 KiB, is `<model>` of the 3MF core namespace. Any DTD is refused, so no entity is expanded |
+| 3MF | a zip that starts at byte 0 and ends with its end record. Before the zip is opened, its central directory (at most 1 MiB) is walked record by record where the end records (zip64 ones too) put it, ending exactly there with the count they give; at most 1024 parts. Then at most 512 MiB unpacked (by the sizes the zip lists); no encryption, only deflate or stored; no part name twice; every part read to its listed size and CRC; `[Content_Types].xml` and `_rels/.rels` in their OPC namespaces; exactly one 3D model relationship to a plain part name that is present; that part declared once with the 3D model content type `application/vnd.ms-package.3dmanufacturing-3dmodel+xml` (by its `Override`, else the `Default` for its extension; ASCII case ignored); that part well-formed XML whose root, within its first 64 KiB, is `<model>` of the 3MF core namespace, with one `<resources>` and then one `<build>` of that namespace directly inside (3MF Core 4.1). Any DTD is refused, so no entity is expanded. Geometry and the rest of the OPC and 3MF rules are **not checked** |
 | preview | as for a design, then at least 64 px a side and neither one flat colour nor fully transparent. Whether it shows this model is **not checked** |
 
 An import holds:
@@ -106,7 +113,7 @@ An import holds:
 | provenance | `…provenance.txt`, the record below, at most 16 KiB |
 | params, qa, preview | as in a design package (`{}` when not given) |
 | export | `…<label>.stl` or `…<label>.3mf`, the imported file; a file named `provenance.*` gets the label `export-provenance` |
-| manifest | `…manifest.txt`, format `lab-mcp.package-import/1`, otherwise as above |
+| manifest | `…manifest.txt`, format `lab-mcp.package-import/1`, units `as-file`, otherwise as above |
 
 The provenance record is canonical JSON like the manifest:
 
@@ -116,12 +123,13 @@ The provenance record is canonical JSON like the manifest:
 
 `checked` is always exactly `["original_sha256"]`: the record claims only that the export has
 these bytes. Verifying an import also reads the record (by exact name, within its listed
-size) and requires its fields in the accepted form, its `export`, `original_sha256` and
-`original_bytes` equal to the manifest's one export entry, and `checked` unchanged. A design
-manifest never lists a provenance record, and an import manifest never lists a source. The
-save and verify replies end with what the record states, that the address was never fetched,
-and what was not checked: author, license, the address and what it shows, and whether the
-preview shows the model.
+size), requires exactly its listed size and sha256 before using it, and requires its fields
+in the accepted form, its `export`, `original_sha256` and `original_bytes` equal to the
+manifest's one export entry, and `checked` unchanged. A design manifest never lists a
+provenance record, and an import manifest never lists a source. A design manifest must say
+`mm` and an import manifest `as-file`. The save and verify replies end with what the record
+states, that the address was never fetched, and what was not checked: author, license, the
+address and what it shows, and whether the preview shows the model.
 
 To turn imports off, turn package saving off (`MANYFOLD_PACKAGE_SAVE_ENABLED` not `true`):
 it stops design packages and imports alike, and verifying keeps working.

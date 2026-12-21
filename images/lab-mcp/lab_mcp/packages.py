@@ -31,8 +31,13 @@ package of its own format (lab-mcp.package-import/1): a provenance record
 takes the place of the source, and the package holds exactly that one file
 as its export. The record states the original address, author and license as
 given and pins the file by sha256; only that sha256 is checked, the address is
-never fetched. The checks are in package_import.py. Everything else, from the
-name checks to the manifest written last, is the same path as for a design.
+never fetched. Callers must give the already-public address of the published
+original, without credentials: a plain address is checked for form only, and
+nothing asserts authorship, license or that the preview shows the model. The
+file's bytes are kept as they are, so the manifest gives units "as-file" (an
+STL has none, a 3MF declares its own), never mm. The checks are in
+package_import.py. Everything else, from the name checks to the manifest
+written last, is the same path as for a design.
 
 Limit: no check made before writing can exclude another writer adding such
 a name between the check and the attach. The 32 random bits in each revision
@@ -405,8 +410,9 @@ async def _create(token: str, name: str, files: list[dict[str, str]], tags: list
 
 def _manifest(model_id: str, rev: str, name: str, stem: str, parts: list[models._Part], fmt: str = FORMAT) -> bytes:
     files = [{"role": part.role, "name": part.filename, "bytes": len(part.data), "sha256": part.sha} for part in parts]
+    units = package_import.UNITS if fmt == package_import.FORMAT else UNITS  # an import keeps the file's own units
     return _canonical({
-        "format": fmt, "model": model_id, "revision": rev, "name": name, "stem": stem, "units": UNITS, "files": files,
+        "format": fmt, "model": model_id, "revision": rev, "name": name, "stem": stem, "units": units, "files": files,
     })
 
 
@@ -421,7 +427,7 @@ async def models_package_save(
     tags: list[str] | str | None = None,
     provenance: dict[str, Any] | None = None,
 ) -> str:
-    """Save a design into the 3D model library (Manyfold) as one package under new unique names: the editable source (text: Sculta code, a geometry recipe as JSON, ...), params and qa (JSON objects, e.g. the parameters used and inspection results), preview (a workspace PNG) and exports (1 to 8 workspace files: .3mf .stl .step .stp .obj .glb .ply), plus a manifest that pins every file by sha256. Without model_id it makes a new model called `name`; with model_id it adds the package to that model, after checking that none of its files would be replaced. Every file is read back before the manifest is written, and the package counts only once the manifest and every file it lists read back exactly. No check before writing can exclude another writer adding the same names at the same moment. A write whose outcome is unclear is never repeated. To import an existing .stl or .3mf that has no editable source, give source="" and provenance={"original_url", "author", "license", "original_sha256"} with exactly one file in exports: the file must be a complete STL or 3MF whose sha256 is original_sha256, and the preview a real picture of at least 64 px a side. The package then keeps a provenance record instead of the source; it says that only the sha256 was checked, the address is never fetched, and author and license are recorded as given. Off unless the server has MANYFOLD_PACKAGE_SAVE_ENABLED=true and MANYFOLD_SAVE_ENABLED=true."""
+    """Save a design into the 3D model library (Manyfold) as one package under new unique names: the editable source (text: Sculta code, a geometry recipe as JSON, ...), params and qa (JSON objects, e.g. the parameters used and inspection results), preview (a workspace PNG) and exports (1 to 8 workspace files: .3mf .stl .step .stp .obj .glb .ply), plus a manifest that pins every file by sha256. Without model_id it makes a new model called `name`; with model_id it adds the package to that model, after checking that none of its files would be replaced. Every file is read back before the manifest is written, and the package counts only once the manifest and every file it lists read back exactly. No check before writing can exclude another writer adding the same names at the same moment. A write whose outcome is unclear is never repeated. To import an existing .stl or .3mf that has no editable source, give source="" and provenance={"original_url", "author", "license", "original_sha256"} with exactly one file in exports: the file must be a complete STL or 3MF whose sha256 is original_sha256, and the preview a real picture of at least 64 px a side. The package then keeps a provenance record instead of the source; it says that only the sha256 was checked, the address is never fetched, and author and license are recorded as given. original_url must be the already-public address of the published original, without credentials; nothing asserts authorship, license or that the preview shows the model. The file is kept byte for byte, so the manifest gives units "as-file", never mm. Off unless the server has MANYFOLD_PACKAGE_SAVE_ENABLED=true and MANYFOLD_SAVE_ENABLED=true."""
     if not _enabled():
         _note(failure_kind="disabled")
         raise ToolError(
@@ -537,7 +543,10 @@ async def _save_import(
     ]
     if sum(len(part.data) for part in parts) > MAX_PACKAGE_BYTES:
         raise ToolError(f"the package is larger than {models._size(MAX_PACKAGE_BYTES)}; nothing was saved")
-    imported = f"It holds an existing .{ext} file imported with provenance instead of editable source ({described})."
+    imported = (
+        f"It holds an existing .{ext} file imported with provenance instead of editable source ({described}). "
+        f'Its manifest gives units "{package_import.UNITS}": the file\'s own, never converted or relabeled.'
+    )
     return await _write(name, model_id, tag_list, rev, stem, parts, package_import.FORMAT, imported)
 
 
@@ -694,8 +703,10 @@ def _parse_manifest(data: bytes, model_id: str, rev: str, stem: str) -> tuple[li
         return [], "it does not have exactly the manifest's fields"
     if canonical != data:
         return [], "it is not in the manifest's canonical form"
-    if found["format"] not in (FORMAT, package_import.FORMAT) or found["units"] != UNITS:
-        return [], f"its format is not {FORMAT} or {package_import.FORMAT} in {UNITS}"
+    if (found["format"], found["units"]) not in ((FORMAT, UNITS), (package_import.FORMAT, package_import.UNITS)):
+        return [], (
+            f"its format is not {FORMAT} in {UNITS} or {package_import.FORMAT} in units {package_import.UNITS!r}"
+        )
     imported = found["format"] == package_import.FORMAT
     fixed = _IMPORT_FIXED if imported else _FIXED
     known_roles = _IMPORT_ROLES if imported else _ROLES
@@ -861,6 +872,8 @@ async def _check_record(
     data = await _read_exact(
         model_id, check, counts, size, f"Manyfold has more bytes than the {size} the manifest lists, so it was not read",
     )
+    if check.state == "match" and check.size != size:
+        check.state = "MISMATCH"  # the listed size counts as much as the sha256, as for every other listed file
     if check.state != "match":
         return None
     export = next(e for e in entries if e["role"] == "export")

@@ -100,6 +100,60 @@ def flipped(data: bytes, marker: bytes) -> bytes:
     return bytes(out)
 
 
+def end_patched(data: bytes, offset: int, fmt: str, value: int) -> bytes:
+    """The archive with one field of its end-of-central-directory record changed."""
+    out = bytearray(data)
+    struct.pack_into(fmt, out, data.rindex(b"PK\x05\x06") + offset, value)
+    return bytes(out)
+
+
+def zip64(data: bytes, extensible: bytes = b"", change=None) -> bytes:
+    """The same archive closed with ZIP64 end records (as some 3MF writers do) and a saturated classic end record."""
+    at = data.rindex(b"PK\x05\x06")
+    entries, size, offset = struct.unpack_from("<HII", data, at + 10)
+    fields = {"entries": entries, "size": size, "offset": offset}
+    fields.update(change or {})
+    record = struct.pack(
+        "<4sQHHIIQQQQ", b"PK\x06\x06", 44 + len(extensible), 45, 45, 0, 0,
+        fields["entries"], fields["entries"], fields["size"], fields["offset"],
+    ) + extensible
+    locator = struct.pack("<4sIQI", b"PK\x06\x07", 0, at, 1)
+    end = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    return data[:at] + record + locator + end
+
+
+# The 3D model part's content type and its required <resources> and <build> (3MF Core, appendix C and 4.1).
+MODEL_TYPE = b"application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+MODEL_DEFAULT = b'<Default Extension="model" ContentType="' + MODEL_TYPE + b'"/>'
+OVERRIDE = b'<Override PartName="/3D/3dmodel.model" ContentType="' + MODEL_TYPE + b'"/>'
+OTHER_NS = b'xmlns:x="urn:example:synthetic"'
+MODEL_HEAD = MODEL_XML[: MODEL_XML.index(b"<resources>")]
+RESOURCES = MODEL_XML[MODEL_XML.index(b"<resources>") : MODEL_XML.index(b"<build>")]
+BUILD = MODEL_XML[MODEL_XML.index(b"<build>") : MODEL_XML.index(b"</model>")]
+
+
+def model_of(*children: bytes) -> bytes:
+    return MODEL_HEAD + b"".join(children) + b"</model>"
+
+
+def with_model(model: bytes) -> bytes:
+    return three_mf(PARTS[:2] + [("3D/3dmodel.model", model)])
+
+
+def with_types(types: bytes) -> bytes:
+    return three_mf([("[Content_Types].xml", types)] + PARTS[1:])
+
+
+def more_types(*declarations: bytes) -> bytes:
+    return with_types(TYPES_XML.replace(b"</Types>", b"".join(declarations) + b"</Types>"))
+
+
+ROOT_ONLY_3MF = with_model(MODEL_HEAD[:-1] + b"/>")
+UNTYPED_3MF = with_types(TYPES_XML.replace(MODEL_DEFAULT, b""))
+INCH_3MF = with_model(MODEL_XML.replace(b'unit="millimeter"', b'unit="inch"'))
+assert MODEL_DEFAULT in TYPES_XML and model_of(RESOURCES, BUILD) == MODEL_XML and INCH_3MF != THREE_MF
+
+
 # --- the provenance a caller gives ---------------------------------------------------------
 
 
@@ -252,6 +306,31 @@ THREE_MF_CASES = {
     "other-compression": (three_mf(method=zipfile.ZIP_BZIP2), "compression"),
     "size-claimed-larger": (patched(THREE_MF, "3D/3dmodel.model", 24, "<I", len(MODEL_XML) + 1000), "damaged"),
     "size-claimed-smaller": (patched(THREE_MF, "3D/3dmodel.model", 24, "<I", 10), "damaged"),
+    # The 3D model part needs <resources> and then <build> directly inside <model> (3MF Core 4.1).
+    "model-root-only": (ROOT_ONLY_3MF, "one <resources> and then one <build>"),
+    "no-build": (with_model(model_of(RESOURCES)), "one <resources> and then one <build>"),
+    "no-resources": (with_model(model_of(BUILD)), "one <resources> and then one <build>"),
+    "build-first": (with_model(model_of(BUILD, RESOURCES)), "one <resources> and then one <build>"),
+    "two-builds": (with_model(model_of(RESOURCES, BUILD, BUILD)), "one <resources> and then one <build>"),
+    "two-resources": (with_model(model_of(RESOURCES, RESOURCES, BUILD)), "one <resources> and then one <build>"),
+    "children-nested": (with_model(model_of(b"<x:group " + OTHER_NS + b">" + RESOURCES + BUILD + b"</x:group>")), "one <resources> and then one <build>"),
+    "build-of-other-namespace": (with_model(model_of(RESOURCES, b"<x:build " + OTHER_NS + b"/>")), "one <resources> and then one <build>"),
+    # Its content type, by Override for the part or else by Default for its extension (OPC; 3MF Core appendix C).
+    "no-model-type": (UNTYPED_3MF, "3D model content type"),
+    "other-model-type": (with_types(TYPES_XML.replace(MODEL_TYPE, b"application/xml")), "3D model content type"),
+    "override-of-other-type": (more_types(OVERRIDE.replace(MODEL_TYPE, b"application/xml")), "3D model content type"),
+    "type-with-lookalike-letter": (with_types(TYPES_XML.replace(b"package.3dm", "pac\u212aage.3dm".encode())), "3D model content type"),
+    "two-model-overrides": (more_types(OVERRIDE, OVERRIDE.replace(b"/3D/", b"/3d/")), "more than once"),
+    "two-model-defaults": (more_types(MODEL_DEFAULT.replace(b'"model"', b'"MODEL"')), "more than once"),
+    # The central directory is walked as it is, within its limits, before the zip is opened.
+    "directory-offset-moved": (end_patched(THREE_MF, 16, "<I", THREE_MF.index(b"PK\x01\x02") - 1), "damaged"),
+    "directory-size-short": (end_patched(THREE_MF, 12, "<I", THREE_MF.rindex(b"PK\x05\x06") - THREE_MF.index(b"PK\x01\x02") - 1), "damaged"),
+    "entries-overstated": (end_patched(end_patched(THREE_MF, 8, "<H", 4), 10, "<H", 4), "damaged"),
+    "entries-understated": (end_patched(end_patched(THREE_MF, 8, "<H", 2), 10, "<H", 2), "damaged"),
+    "record-overruns-directory": (patched(THREE_MF, "3D/3dmodel.model", 30, "<H", 64), "damaged"),
+    "second-disk": (end_patched(THREE_MF, 4, "<H", 1), "damaged"),
+    "zip64-offset-wrong": (zip64(THREE_MF, change={"offset": THREE_MF.index(b"PK\x01\x02") + 1}), "damaged"),
+    "zip64-entries-wrong": (zip64(THREE_MF, change={"entries": 4}), "damaged"),
 }
 
 
@@ -267,6 +346,58 @@ def test_a_3mf_with_too_many_parts_is_refused_before_reading_them(monkeypatch):
     monkeypatch.setattr(package_import, "MAX_3MF_PARTS", 2)
     with pytest.raises(core.ToolError, match="more than 2 parts"):
         package_import.check_model("3mf", THREE_MF)
+
+
+VALID_3MF = {
+    "override-only": with_types(TYPES_XML.replace(MODEL_DEFAULT, OVERRIDE.replace(b"/3D/3dmodel", b"/3d/3DModel"))),
+    "override-and-default": more_types(OVERRIDE.replace(b"/3D/", b"/3d/")),
+    "override-beats-default": with_types(TYPES_XML.replace(MODEL_TYPE, b"application/xml").replace(b"</Types>", OVERRIDE + b"</Types>")),
+    "type-in-capitals": with_types(TYPES_XML.replace(MODEL_TYPE, MODEL_TYPE.upper())),
+    "extension-in-capitals": with_types(TYPES_XML.replace(b'Extension="model"', b'Extension="MODEL"')),
+    "metadata-empty-build-and-extension": with_model(model_of(
+        b'<metadata name="Title">Synthetic bracket</metadata>', RESOURCES, b"<build/>",
+        b"<x:note " + OTHER_NS + b"><x:build/></x:note>",
+    )),
+    "deeper-build-ignored": with_model(model_of(
+        RESOURCES.replace(b"</resources>", b"<x:group " + OTHER_NS + b"><build/></x:group></resources>"), BUILD,
+    )),
+    "inch": INCH_3MF,
+    "no-declaration": with_model(MODEL_XML.split(b"\n", 1)[1]),
+    "zip64-end-records": zip64(THREE_MF),
+    "zip64-with-extensible-data": zip64(THREE_MF, extensible=b"\x01\x00\x04\x00synt"),
+    "archive-comment": end_patched(THREE_MF + b"synthetic comment", 20, "<H", len(b"synthetic comment")),
+}
+
+
+@pytest.mark.parametrize("case", VALID_3MF, ids=list(VALID_3MF))
+def test_complete_3mf_variants_pass(case):
+    data = VALID_3MF[case]
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:  # the standard library reads it too
+        assert archive.testzip() is None
+    assert package_import.check_model("3mf", data).startswith("3MF, 3 parts, 3D model part ")
+
+
+def test_the_central_directory_is_walked_within_its_limits_before_the_zip_is_opened(monkeypatch):
+    many = three_mf(PARTS + [(f"parts/part-{i}.txt", b"synthetic") for i in range(12)])
+    understated = end_patched(end_patched(many, 8, "<H", 3), 10, "<H", 3)  # the end record lies about the count
+    opened, made = [], []
+    real_info = zipfile.ZipInfo.__init__
+
+    def counted_info(self, *args, **kwargs):
+        made.append(1)
+        real_info(self, *args, **kwargs)
+
+    monkeypatch.setattr(package_import, "MAX_3MF_PARTS", 8)
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", lambda self, *a, **k: opened.append(1) or pytest.fail("opened"))
+    monkeypatch.setattr(zipfile.ZipInfo, "__init__", counted_info)
+    for data in (many, understated, zip64(many), zip64(many, change={"entries": 3})):
+        with pytest.raises(core.ToolError, match="more than 8 parts"):
+            package_import.check_model("3mf", data)
+    monkeypatch.setattr(package_import, "MAX_3MF_PARTS", 1024)
+    monkeypatch.setattr(package_import, "MAX_3MF_DIRECTORY", 100)
+    with pytest.raises(core.ToolError, match="central directory is larger than 100 bytes"):
+        package_import.check_model("3mf", THREE_MF)
+    assert opened == [] and made == []
 
 
 def test_a_3mf_that_unpacks_beyond_the_limit_is_refused_before_reading_it(monkeypatch):

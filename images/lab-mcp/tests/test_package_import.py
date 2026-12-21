@@ -19,7 +19,9 @@ import zipfile
 
 import pytest
 from mcp.server.mcpserver import MCPServer
-from test_package_import_checks import ASCII_STL, THREE_MF, URL, flipped, picture, three_mf
+from test_package_import_checks import (
+    ASCII_STL, INCH_3MF, ROOT_ONLY_3MF, THREE_MF, UNTYPED_3MF, URL, flipped, picture, three_mf,
+)
 from test_packages import (  # noqa: F401  (manyfold and packaging are fixtures)
     PACKAGE_REV, PARAMS, QA, SHOT, SRC, STEM, STEP, STL, call_in, canonical, forge, manyfold, packaging, sha, verify,
 )
@@ -32,6 +34,7 @@ AUTHOR = "A. Maker (synthetic)"
 LICENSE = "CC-BY-4.0"
 REV = "p20261216T090000Z-0a1b2c3d"
 IMPORT = "lab-mcp.package-import/1"
+AS_FILE = "as-file"  # an import keeps the file's own units; only a design package says mm
 
 
 @pytest.fixture
@@ -42,6 +45,7 @@ def workspace(tmp_path):
         "damaged.3mf": flipped(three_mf(method=zipfile.ZIP_STORED), b"<resources>"),
         "archive.3mf": three_mf([("readme.txt", b"synthetic\n")]), "cut.stl": STL[:-1],
         "provenance.stl": STL, "other.stl": STL[:80] + (2).to_bytes(4, "little") + bytes(100),
+        "rootonly.3mf": ROOT_ONLY_3MF, "untyped.3mf": UNTYPED_3MF, "inch.3mf": INCH_3MF,
     }
     for name, data in files.items():
         (tmp_path / name).write_bytes(data)
@@ -97,7 +101,7 @@ def forge_import(fake, mid: str, rev: str = REV, change=None, change_record=None
     for name, (role, data) in files.items():
         fake.store(mid, name, data)
         entries.append({"role": role, "name": name, "bytes": len(data), "sha256": sha(data)})
-    manifest = {"format": IMPORT, "model": mid, "revision": rev, "name": "Wall bracket", "stem": STEM, "units": "mm", "files": entries}
+    manifest = {"format": IMPORT, "model": mid, "revision": rev, "name": "Wall bracket", "stem": STEM, "units": AS_FILE, "files": entries}
     if change:
         change(manifest)
     body = canonical(manifest)
@@ -182,13 +186,14 @@ def test_a_new_model_gets_an_import_with_provenance_instead_of_source(manyfold, 
     manifest = json.loads(stored[manifest_name])
     assert stored[manifest_name] == canonical(manifest)
     assert {k: manifest[k] for k in ("format", "model", "revision", "name", "stem", "units")} == {
-        "format": IMPORT, "model": mid, "revision": rev, "name": "Wall bracket", "stem": STEM, "units": "mm",
+        "format": IMPORT, "model": mid, "revision": rev, "name": "Wall bracket", "stem": STEM, "units": AS_FILE,
     }
     assert sorted((e["role"], e["name"], e["bytes"], e["sha256"]) for e in manifest["files"]) == sorted(
         (role, name, len(data), sha(data)) for name, (role, data) in expected.items()
     )
     assert out.startswith(f"Saved package {rev} as a new model 'Wall bracket' [id {mid}]")
     assert "an existing .stl file imported with provenance instead of editable source" in out
+    assert 'units "as-file"' in out and "never converted" in out
     assert "recorded as given" in out and repr(URL) in out and "never fetched" in out
     assert "Not checked: the author, the license, the address" in out and "whether the preview shows this model" in out
     assert f"original_sha256 {sha(STL)}" in out
@@ -280,6 +285,8 @@ INPUT_CASES = {
     "missing": ({"exports": ["missing.stl"]}, "no file named", ""),
     "cut-stl": ({"exports": ["cut.stl"], "provenance": given(STL[:-1])}, "not a complete STL", ""),
     "plain-zip": ({"exports": ["archive.3mf"], "provenance": given(three_mf([("readme.txt", b"synthetic\n")]))}, "not a complete 3MF", ""),
+    "3mf-model-root-only": ({"exports": ["rootonly.3mf"], "provenance": given(ROOT_ONLY_3MF)}, "one <resources> and then one <build>", ""),
+    "3mf-model-untyped": ({"exports": ["untyped.3mf"], "provenance": given(UNTYPED_3MF)}, "3D model content type", ""),
     "flat-preview": ({"preview": "flat.png"}, "one flat colour", ""),
     "tiny-preview": ({"preview": "tiny.png"}, "at least 64 px", ""),
     "no-preview": ({"preview": "missing.png"}, "preview", ""),
@@ -302,6 +309,15 @@ def test_a_damaged_3mf_with_its_own_digest_is_refused_before_anything_is_sent(ma
     message = refused_import(exports=["damaged.3mf"], provenance=given(data))
     assert "not a complete 3MF" in message and "damaged" in message and "othing was saved" in message
     assert manyfold.log == [] and manyfold.token_requests == []
+
+
+def test_an_inch_3mf_is_kept_byte_for_byte_and_not_labelled_mm(manyfold, workspace, packaging):
+    out = save_import(exports=["inch.3mf"], provenance=given(INCH_3MF))
+    mid, rev, digest = call_in(out)
+    stored = manyfold.stored(mid)
+    assert stored[f"{STEM}.{rev}.inch.3mf"] == INCH_3MF
+    assert json.loads(stored[f"{STEM}.{rev}.manifest.txt"])["units"] == AS_FILE
+    assert verify(mid, rev, digest).startswith(f"VERIFIED: package {rev}")
 
 
 def test_a_linked_file_is_refused(manyfold, workspace, packaging):
@@ -418,6 +434,8 @@ MANIFEST_FORGERIES = {
     "no-provenance": lambda m: m.update(files=[e for e in m["files"] if e["role"] != "provenance"]),
     "design-format": lambda m: m.update(format="lab-mcp.package/1"),
     "large-record": lambda m: next(e for e in m["files"] if e["role"] == "provenance").update(bytes=package_import.MAX_RECORD_BYTES + 1),
+    "units-mm": lambda m: m.update(units="mm"),
+    "units-blank": lambda m: m.update(units=""),
 }
 
 
@@ -434,6 +452,12 @@ def test_a_design_manifest_listing_provenance_is_still_not_verified(manyfold):
 
     mid = manyfold.add_model("Wall bracket")
     report = verify(mid, REV, forge(manyfold, mid, REV, provenance_for_source))
+    assert report.startswith("NOT VERIFIED:") and "not a valid package manifest" in report
+
+
+def test_a_design_manifest_in_file_units_is_not_verified(manyfold):
+    mid = manyfold.add_model("Wall bracket")
+    report = verify(mid, REV, forge(manyfold, mid, REV, lambda m: m.update(units=AS_FILE)))
     assert report.startswith("NOT VERIFIED:") and "not a valid package manifest" in report
 
 
@@ -465,3 +489,24 @@ def test_a_record_with_more_bytes_than_listed_is_not_read_in_full(manyfold):
     manyfold.store(mid, f"{STEM}.{REV}.provenance.txt", canonical(record(REV)) + b" " * 100)
     report = verify(mid, REV, digest)
     assert report.startswith("NOT VERIFIED:") and "more bytes than" in report
+
+
+def listed_record_bytes(change: int):
+    def listed(m):
+        next(e for e in m["files"] if e["role"] == "provenance")["bytes"] += change
+    return listed
+
+
+def test_a_record_listed_longer_than_it_is_is_a_mismatch_and_not_used(manyfold):
+    mid = manyfold.add_model("Wall bracket")
+    assert verify(mid, REV, forge_import(manyfold, mid)).startswith("VERIFIED: ")
+    report = verify(mid, REV, forge_import(manyfold, mid, change=listed_record_bytes(+1)))
+    assert report.startswith("NOT VERIFIED:") and f"- provenance {STEM}.{REV}.provenance.txt: MISMATCH" in report
+    assert "recorded as given" not in report and manyfold.writes() == []
+
+
+def test_a_record_listed_shorter_than_it_is_is_not_read_in_full_or_used(manyfold):
+    mid = manyfold.add_model("Wall bracket")
+    report = verify(mid, REV, forge_import(manyfold, mid, change=listed_record_bytes(-1)))
+    assert report.startswith("NOT VERIFIED:") and "more bytes than" in report
+    assert "recorded as given" not in report and manyfold.writes() == []
