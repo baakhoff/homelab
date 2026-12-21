@@ -5,6 +5,9 @@ editable source, its parameters and QA facts, a preview, the exported files, and
 that pins all of them by sha256. A package counts only after reading it back confirms it.
 The tool sends no delete, rename or replace request. Use one writer per model.
 
+The same tool also **imports** an existing STL or 3MF that has no editable source: a
+provenance record takes the place of the source (see [Importing](#importing-an-existing-stl-or-3mf)).
+
 It exports `PACKAGE_TOOLS = [models_package_save, models_package_verify]`, and the image's
 `tools.py` registers them right after the model tools. Both are always listed; `app.py`
 logs them as private tools (sizes, the error's class, and `run` only for a save refused
@@ -69,6 +72,60 @@ It lists exactly one source, params, qa and preview, and 1 to 8 exports. Every l
 belongs to the same stem and revision. The manifest names the model it was written into, so
 a copy in another model never verifies.
 
+## Importing an existing STL or 3MF
+
+```
+models_package_save(name="Wall bracket", source="", preview="view.png", exports=["bracket.stl"],
+                    provenance={"original_url": "https://…", "author": "…", "license": "…",
+                                "original_sha256": "<64 hex>"})
+```
+
+`provenance` is the last, optional argument; the others keep their order and defaults. An
+empty object or none at all makes a design package as before. With provenance, `source` must
+be `""` and `exports` must name exactly one `.stl` or `.3mf` in the workspace. The import
+uses the same switches, API app, name checks, two-step write and read-back as a design
+package; it adds no write authority. It never downloads anything: the original address is
+text only.
+
+Checked before anything is sent (each refusal says `nothing was saved`):
+
+| What | Check |
+|---|---|
+| `provenance` | exactly the four fields; unknown field names are counted, never echoed |
+| `original_url` | a plain `http`/`https` address: host name with a dot, optional port, path. No user name or password, query (`?`), fragment (`#`), `;` parameters, IP address or non-ASCII; at most 2000 characters. A refusal never repeats the value |
+| `author`, `license` | one line each, 1 to 200 characters, no control or hidden (format) characters. Kept as given, **not checked** |
+| `original_sha256` | 64 hex digits, equal to the sha256 of the workspace file. The file is read once; those bytes are checked, pinned and uploaded |
+| STL | a binary STL whose size is exactly 84 + 50 × its triangle count (at least one), or an ASCII STL that parses facet by facet (normal, three vertices) from `solid` to a final `endsolid` |
+| 3MF | a zip that starts at byte 0 and ends with its end record; at most 1024 parts and 512 MiB unpacked (by the sizes the zip lists); no encryption, only deflate or stored; no part name twice; every part read to its listed size and CRC; `[Content_Types].xml` and `_rels/.rels` in their OPC namespaces; exactly one 3D model relationship to a plain part name that is present; that part well-formed XML whose root, within its first 64 KiB, is `<model>` of the 3MF core namespace. Any DTD is refused, so no entity is expanded |
+| preview | as for a design, then at least 64 px a side and neither one flat colour nor fully transparent. Whether it shows this model is **not checked** |
+
+An import holds:
+
+| Role | File |
+|---|---|
+| provenance | `…provenance.txt`, the record below, at most 16 KiB |
+| params, qa, preview | as in a design package (`{}` when not given) |
+| export | `…<label>.stl` or `…<label>.3mf`, the imported file; a file named `provenance.*` gets the label `export-provenance` |
+| manifest | `…manifest.txt`, format `lab-mcp.package-import/1`, otherwise as above |
+
+The provenance record is canonical JSON like the manifest:
+
+```json
+{"author":"…","checked":["original_sha256"],"export":"wall-bracket.p20261216T120000Z-1a2b3c4d.bracket.stl","format":"lab-mcp.provenance/1","license":"…","original_bytes":134,"original_sha256":"…","original_url":"https://…"}
+```
+
+`checked` is always exactly `["original_sha256"]`: the record claims only that the export has
+these bytes. Verifying an import also reads the record (by exact name, within its listed
+size) and requires its fields in the accepted form, its `export`, `original_sha256` and
+`original_bytes` equal to the manifest's one export entry, and `checked` unchanged. A design
+manifest never lists a provenance record, and an import manifest never lists a source. The
+save and verify replies end with what the record states, that the address was never fetched,
+and what was not checked: author, license, the address and what it shows, and whether the
+preview shows the model.
+
+To turn imports off, turn package saving off (`MANYFOLD_PACKAGE_SAVE_ENABLED` not `true`):
+it stops design packages and imports alike, and verifying keeps working.
+
 ## Saving
 
 1. Every input is checked before anything is sent: names, types, signatures, sizes, the
@@ -113,7 +170,10 @@ read.
 ## Tests
 
 `tests/test_packages.py` runs against the loopback fake Manyfold of `tests/test_models.py`,
-with made-up data only. That fake also drops types Manyfold does not index, can hold back an
+with made-up data only. `tests/test_package_import.py` runs imports and their verification
+against the same fake, side by side with design packages, and
+`tests/test_package_import_checks.py` checks the provenance, STL, 3MF, preview and record
+rules offline, on synthetic files built in memory. That fake also drops types Manyfold does not index, can hold back an
 attachment, can answer an attach with a chosen status, and can break one raw path.
 `tests/test_package_wiring.py` checks the wiring: each tool listed once after the model
 tools, `lab_services` and the models guide, the log lines, and, in a fresh interpreter per
@@ -121,7 +181,8 @@ case, the switch values the Deployment ships and each step of
 `docs/runbooks/geometry-worker.md` sets. From `images/lab-mcp`:
 
 ```
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --no-project --python 3.13 \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. uv run --offline --no-project --python 3.13 \
   --with-requirements requirements.txt --with pytest --with reportlab \
-  pytest -q -p no:cacheprovider tests/test_packages.py tests/test_package_wiring.py
+  python -B -m pytest -q -p no:cacheprovider -rs tests/test_packages.py tests/test_package_wiring.py \
+  tests/test_package_import.py tests/test_package_import_checks.py
 ```
