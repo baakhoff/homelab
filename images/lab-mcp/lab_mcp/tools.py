@@ -211,19 +211,26 @@ async def _clickhouse(sql: str) -> dict[str, Any]:
         return {"meta": [{"name": "result"}], "data": [[response.text.strip()]], "rows": 1}
 
 
-def _table(result: dict[str, Any], max_rows: int) -> str:
+def _table(result: dict[str, Any], max_rows: int, cell_width: int = 300) -> str:
     names = [column["name"] for column in result.get("meta", [])]
     rows = result.get("data", [])
-    cell_width, table_width = 300, 30000
+    table_width = 30000
     header = "\t".join(names)
-    if len(header) > table_width:
-        boundary = header.rfind("\t", 0, table_width + 1)
+
+    def cut_header(row_notice: str = "") -> str:
         notice = f"[column names cut at {table_width} characters; select fewer columns]"
+        if row_notice:
+            notice += f"\n{row_notice}"
+        boundary = header.rfind("\t", 0, table_width - len(notice))
         return f"{header[:boundary]}\n{notice}" if boundary > 0 else notice
+
+    if len(header) > table_width:
+        return cut_header()
     lines = [header]
     size, cells_cut = len(header), 0
-    row_notice = ""
-    for shown, row in enumerate(rows[:max_rows]):
+    row_cuts = []
+    budget_cut = False
+    for row in rows[:max_rows]:
         cells = [
             json.dumps(v, ensure_ascii=False) if isinstance(v, (bool, dict, list))
             else "" if v is None else " ".join(str(v).split())
@@ -231,21 +238,33 @@ def _table(result: dict[str, Any], max_rows: int) -> str:
         ]
         line = "\t".join(v if len(v) <= cell_width else v[:cell_width - 1] + "…" for v in cells)
         if size + 1 + len(line) > table_width:
-            row_notice = (f"[output cut after {shown} of {len(rows)} rows at {table_width} characters; "
-                          "add LIMIT/OFFSET, fewer columns or aggregate]")
+            budget_cut = True
             break
         lines.append(line)
         size += 1 + len(line)
-        cells_cut += sum(len(v) > cell_width for v in cells)
-    if cells_cut:
-        label = "cell" if cells_cut == 1 else "cells"
-        lines.append(f"[{cells_cut} {label} cut at {cell_width} characters, marked …; "
-                     "select a substring or a narrower column to read one whole]")
-    if row_notice:
-        lines.append(row_notice)
-    elif len(rows) > max_rows:
-        lines.append(f"[{len(rows) - max_rows} more rows not shown; add LIMIT/OFFSET or aggregate]")
-    return "\n".join(lines)
+        row_cuts.append(sum(len(v) > cell_width for v in cells))
+        cells_cut += row_cuts[-1]
+
+    # Reserve space for the actual notices, counting only cells in rows we keep.
+    while True:
+        shown = len(row_cuts)
+        notices = []
+        if cells_cut:
+            label = "cell" if cells_cut == 1 else "cells"
+            notices.append(f"[{cells_cut} {label} cut at {cell_width} characters, marked …; "
+                           "select a substring or a narrower column to read one whole]")
+        if budget_cut:
+            notices.append(f"[output cut after {shown} of {len(rows)} rows at {table_width} characters; "
+                           "add LIMIT/OFFSET, fewer columns or aggregate]")
+        elif shown < len(rows):
+            notices.append(f"[{len(rows) - shown} more rows not shown; add LIMIT/OFFSET or aggregate]")
+        if size + sum(len(notice) + 1 for notice in notices) <= table_width:
+            return "\n".join(lines + notices)
+        if not shown:
+            return cut_header(notices[-1])
+        size -= len(lines.pop()) + 1
+        cells_cut -= row_cuts.pop()
+        budget_cut = True
 
 
 @tool
@@ -277,10 +296,12 @@ async def warehouse_columns(table: str) -> str:
 
 
 @tool
-async def warehouse_query(sql: str, max_rows: int = 100) -> str:
-    """Run one read-only SQL query (ClickHouse dialect) on the data warehouse and get the rows as tab-separated text. Check warehouse_tables and warehouse_columns first; always use LIMIT or aggregate. Long cells are cut at 300 characters."""
+async def warehouse_query(sql: str, max_rows: int = 100, max_cell: int = 300) -> str:
+    """Run one read-only SQL query (ClickHouse dialect) and get tab-separated rows. Check warehouse_tables and warehouse_columns first; use LIMIT or aggregate. `max_cell` (1–8192, default 300) caps each cell; the entire response is capped at 30,000 characters."""
+    if type(max_cell) is not int or not 1 <= max_cell <= 8192:
+        raise ToolError("max_cell must be an integer from 1 to 8192")
     result = await _clickhouse(sql.strip().rstrip(";"))
-    return _table(result, max(1, min(int(max_rows), 1000)))
+    return _table(result, max(1, min(int(max_rows), 1000)), max_cell)
 
 
 # --- the internet ---------------------------------------------------------------
