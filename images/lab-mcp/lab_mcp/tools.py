@@ -395,15 +395,88 @@ class _PageFallback(HTMLParser):
         return "\n".join(dict.fromkeys(values))
 
 
+def _web_read_now():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
+async def _web_read_wait(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _web_read_retry_delay(headers: core.httpx.Headers) -> float | None:
+    from datetime import datetime, timedelta, timezone
+
+    ceiling = 5
+    values = headers.get_list("retry-after")
+    if not values:
+        return 1
+    if len(values) != 1:
+        return None
+    value = values[0].strip(" \t")
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0") or "0"
+        return int(digits) if len(digits) == 1 and int(digits) <= ceiling else None
+
+    # HTTP-date (RFC 9110 §5.6.7) includes both obsolete date forms. Match
+    # the entire field so a second value or free text cannot shorten a delay.
+    clock = r"([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    standard = re.fullmatch(r"([A-Za-z]{3}), ([0-9]{2}) ([A-Za-z]{3}) ([0-9]{4}) " + clock + r" GMT", value)
+    old = re.fullmatch(r"([A-Za-z]+), ([0-9]{2})-([A-Za-z]{3})-([0-9]{2}) " + clock + r" GMT", value)
+    asc = re.fullmatch(r"([A-Za-z]{3}) ([A-Za-z]{3}) ([0-9]{2}| [0-9]) " + clock + r" ([0-9]{4})", value)
+    date = standard or old
+    if date:
+        weekday, day, month, year, hour, minute, second = date.groups()
+    elif asc:
+        weekday, month, day, hour, minute, second, year = asc.groups()
+    else:
+        return None
+    now = _web_read_now()
+    try:
+        m = next(i for i, name in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1) if name == month)
+        y, d, hh, mm, ss = map(int, (year, day, hour, minute, second))
+        if old:
+            limit = now.year + 50
+            y += (limit - y) // 100 * 100
+            if y == limit and (m, d, hh, mm, ss) > (now.month, now.day, now.hour, now.minute, now.second):
+                y -= 100
+        when = datetime(y, m, d, hh, mm, min(ss, 59), tzinfo=timezone.utc)
+        expected = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()[when.weekday()]
+        if ss > 60 or weekday != (expected if old else expected[:3]):
+            return None
+        when += timedelta(seconds=(ss == 60))
+    except (ValueError, OverflowError, StopIteration):
+        return None
+    delay = max(0, (when - now).total_seconds())
+    return delay if delay <= ceiling else None
+
+
 @tool
 async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged. Recovers HTML tables as Markdown when possible."""
-    reply = await core.fetch_public(url, save_binary=False)
+    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged. Recovers HTML tables as Markdown when possible. HTTP 429/503 may be retried once, respecting a valid Retry-After of up to five seconds."""
+    retried = False
+
+    async def fetch(**kwargs: Any) -> core.Reply:
+        nonlocal retried
+        reply = await core.fetch_public(url, **kwargs)
+        if not retried and reply.status in (429, 503):
+            delay = _web_read_retry_delay(reply.headers)
+            if delay is not None:
+                retried = True
+                if delay:
+                    await _web_read_wait(delay)
+                reply = await core.fetch_public(url, **kwargs)
+        return reply
+
+    reply = await fetch(save_binary=False)
     if not reply.ok:
         raise ToolError(f"the site answered HTTP {reply.status}")
     kind = reply.headers.get("content-type", "").lower()
     if "pdf" in kind or url.lower().split("?")[0].endswith(".pdf"):
-        saved = await core.fetch_public(url, save_as=core.safe_name(url.split("?")[0].rsplit("/", 1)[-1] or "page.pdf"))
+        saved = await fetch(save_as=core.safe_name(url.split("?")[0].rsplit("/", 1)[-1] or "page.pdf"))
+        if not saved.ok or saved.saved is None:
+            raise ToolError(f"the PDF download failed: HTTP {saved.status}")
         return clip(_pdf_text(saved.saved), max_chars, start)
     text = reply.text or ""
     if "html" in kind or "<html" in text[:2000].lower():

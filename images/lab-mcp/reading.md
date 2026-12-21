@@ -26,3 +26,12 @@ Both selectors report misses and refuse ambiguous matches. The match or heading
 offset refers to the normal title-plus-body view, not to the link or the excerpt.
 Reuse the same selector and a displayed `start` to continue paging the selection,
 or use that offset without a selector to read the normal view at that position.
+
+## Reading an internet page or PDF
+
+`web_read` retries HTTP 429 or 503 at most once across the call, including the
+PDF detection and download requests. A missing `Retry-After` gets a one-second
+delay. A valid delay in seconds or HTTP-date (RFC 9110 §10.2.3) is honored up to
+five seconds; a longer or malformed value returns the HTTP error without retrying.
+Each attempt and redirect goes through the normal public-target check. The retry
+does not apply to `web_download` or other tools and adds no proxy fallback.
