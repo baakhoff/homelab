@@ -209,22 +209,21 @@ def test_the_helper_never_names_the_scheduler():
 # --- Telegram ----------------------------------------------------------------
 
 class TelegramRaw:
-    def __init__(self, log, flush_error_after=None):
+    def __init__(self, log, sequence=1):
         self.log = log
         self.counts = {}
         self.producer = Producer(log)
         self.extracted_at = EXTRACTED
-        self.flushes = 0
-        self.flush_error_after = flush_error_after
+        self.sequence = sequence
+        self.flush_error = False
 
     def add(self, endpoint, n):
         self.counts[endpoint] = self.counts.get(endpoint, 0) + n
 
     def flush(self):
-        self.flushes += 1
-        if self.flush_error_after is not None and self.flushes > self.flush_error_after:
-            raise RuntimeError("1 undelivered, errors: []")
-        self.log.append(("flush-data", self.flushes))
+        if self.flush_error:
+            raise telegram._DeliveryUnconfirmed("Kafka delivery not confirmed")
+        self.log.append(("flush-data", self.sequence))
 
 
 class Variables:
@@ -240,7 +239,7 @@ class Variables:
 
 @pytest.fixture
 def telegram_run(monkeypatch):
-    log = []
+    log, raws = [], []
     outcomes = {
         "main": ("ok", 3),
         "work": ("raise", telegram.SessionEnded(f"Telegram no longer accepts {SECRET_TEXT}")),
@@ -256,45 +255,55 @@ def telegram_run(monkeypatch):
         save({"1": value})
         return kind == "ok"
 
+    def make_raw(_run_id, _extracted_at):
+        raw = TelegramRaw(log, sequence=len(raws) + 1)
+        raws.append(raw)
+        return raw
+
+    monkeypatch.setattr(telegram, "_Raw", make_raw)
     monkeypatch.setattr(telegram, "_sync", fake_sync)
     monkeypatch.setattr(telegram, "Variable", Variables())
     found = {"main": "TELEGRAM_SESSION", "work": "TELEGRAM_SESSION_WORK", "spare": "TELEGRAM_SESSION_SPARE"}
-    return log, found
+    return log, found, raws
 
 
 def test_one_receipt_per_account_once_its_records_are_delivered(telegram_run, capsys):
-    log, found = telegram_run
-    raw = TelegramRaw(log)
-    receipts = sr.Receipts(raw.producer, telegram.TOPIC, "telegram", RUN, EXTRACTED, 1)
-    failed = telegram._read_accounts(raw, found, receipts, time.monotonic())
+    log, found, raws = telegram_run
+    failed = telegram._read_accounts(RUN, found, 1, time.monotonic())
     assert failed == ["work"]
-    bodies = receipts_of(raw.producer)
+    bodies = [body for raw in raws for body in receipts_of(raw.producer)]
     assert [(b["record"]["account"], b["record"]["status"], b["record"]["records"],
              b["record"]["error_kind"]) for b in bodies] == [
         ("main", "ok", 3, None), ("work", "failed", 1, "auth"), ("spare", "partial", 2, None)]
     # Each receipt follows its account's delivered records.
-    assert log == [("flush-data", 1), ("produce", f"sync:{RUN}/main/1"),
-                   ("flush-data", 2), ("produce", f"sync:{RUN}/work/1"),
-                   ("flush-data", 3), ("produce", f"sync:{RUN}/spare/1")]
+    assert log == [("flush-data", 1), ("produce", f"sync:{RUN}/main/1"), ("flush", None),
+                   ("flush-data", 2), ("produce", f"sync:{RUN}/work/1"), ("flush", None),
+                   ("flush-data", 3), ("produce", f"sync:{RUN}/spare/1"), ("flush", None)]
     assert all(SECRET_TEXT not in json.dumps(b) for b in bodies)
-    assert "work: Telegram no longer accepts" in capsys.readouterr().out  # the log line stays as it was
+    captured = capsys.readouterr()
+    assert "work: sync failed (auth)" in captured.out
+    assert SECRET_TEXT not in captured.out + captured.err
 
 
-def test_undelivered_records_mean_no_receipt_and_the_run_stops_as_before(telegram_run):
-    log, found = telegram_run
-    raw = TelegramRaw(log, flush_error_after=1)
-    receipts = sr.Receipts(raw.producer, telegram.TOPIC, "telegram", RUN, EXTRACTED, 1)
-    with pytest.raises(RuntimeError, match="undelivered"):
-        telegram._read_accounts(raw, found, receipts, time.monotonic())
-    assert [b["record"]["account"] for b in receipts_of(raw.producer)] == ["main"]
+def test_undelivered_records_mean_no_receipt_for_that_account(telegram_run, monkeypatch):
+    _, found, raws = telegram_run
+    make_raw = telegram._Raw
+
+    def one_undelivered(*args):
+        raw = make_raw(*args)
+        raw.flush_error = raw.sequence == 2
+        return raw
+
+    monkeypatch.setattr(telegram, "_Raw", one_undelivered)
+    assert telegram._read_accounts(RUN, found, 1, time.monotonic()) == ["work"]
+    assert [b["record"]["account"] for raw in raws for b in receipts_of(raw.producer)] == ["main", "spare"]
 
 
-def test_broken_receipts_never_change_the_run(telegram_run):
-    log, found = telegram_run
-    raw = TelegramRaw(log)
-    broken = sr.Receipts(Producer(produce_error=RuntimeError("gone")), telegram.TOPIC, "telegram",
-                         RUN, EXTRACTED, 1)
-    assert telegram._read_accounts(raw, found, broken, time.monotonic()) == ["work"]
+def test_broken_receipts_never_change_the_run(telegram_run, monkeypatch):
+    _, found, _ = telegram_run
+    monkeypatch.setattr(telegram, "Receipts", lambda _producer, *args: sr.Receipts(
+        Producer(produce_error=RuntimeError("gone")), *args))
+    assert telegram._read_accounts(RUN, found, 1, time.monotonic()) == ["work"]
     assert telegram.Variable.values == {"telegram_sync": '{"1": 3}', "telegram_sync_spare": '{"1": 2}'}
 
 
@@ -384,8 +393,9 @@ def test_telegram_task_sends_and_flushes_receipts_before_it_fails(monkeypatch):
     context = {"run_id": RUN, "ti": SimpleNamespace(try_number=2)}
     module, tasks = load_wired(monkeypatch, "telegram", context)
     log = []
-    raw = TelegramRaw(log)
-    monkeypatch.setattr(module, "_Raw", lambda run_id: raw)
+    raws = [TelegramRaw(log), TelegramRaw(log)]
+    pending = iter(raws)
+    monkeypatch.setattr(module, "_Raw", lambda _run_id, _extracted_at: next(pending))
     monkeypatch.setattr(module, "accounts", lambda: {"main": "TELEGRAM_SESSION", "work": "TELEGRAM_SESSION_WORK"})
 
     async def fake_sync(raw, account, *_):
@@ -396,7 +406,7 @@ def test_telegram_task_sends_and_flushes_receipts_before_it_fails(monkeypatch):
     monkeypatch.setattr(module, "_sync", fake_sync)
     with pytest.raises(RuntimeError, match="accounts not read: work"):
         tasks["sync"]()
-    bodies = receipts_of(raw.producer)
+    bodies = [body for raw in raws for body in receipts_of(raw.producer)]
     assert [(b["record"]["account"], b["record"]["try"], b["record"]["status"], b["record"]["error_kind"])
             for b in bodies] == [("main", 2, "ok", None), ("work", 2, "failed", "timeout")]
     assert log[-1] == ("flush", None)  # the receipts' own flush, before the failure is raised

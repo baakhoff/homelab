@@ -75,7 +75,7 @@ import sys  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sensitive import mask_record  # noqa: E402
-from sync_receipts import Receipts, try_number  # noqa: E402
+from sync_receipts import Receipts, error_kind, try_number  # noqa: E402
 
 KAFKA_BOOTSTRAP = "kafka.data.svc.cluster.local:9092"
 TOPIC = "raw.telegram"
@@ -273,15 +273,19 @@ def is_private(d) -> bool:
     return d.is_user and not getattr(d.entity, "bot", False)
 
 
-class _Raw:
-    """The Kafka producer, in the envelope every source uses."""
+class _DeliveryUnconfirmed(RuntimeError):
+    """A producer did not confirm all the account's records."""
 
-    def __init__(self, run_id: str):
+
+class _Raw:
+    """One account's Kafka producer, in the envelope every source uses."""
+
+    def __init__(self, run_id: str, extracted_at: str):
         from confluent_kafka import Producer
 
         self.run_id = run_id
-        self.extracted_at = datetime.now(timezone.utc).isoformat()
-        self.errors: list[str] = []
+        self.extracted_at = extracted_at
+        self.delivery_failed = False
         self.counts: dict[str, int] = {}
         self.producer = Producer({
             "bootstrap.servers": KAFKA_BOOTSTRAP,
@@ -313,12 +317,15 @@ class _Raw:
 
     def _delivered(self, err, _msg):
         if err is not None:
-            self.errors.append(str(err))
+            self.delivery_failed = True
 
     def flush(self) -> None:
-        left = self.producer.flush(60)
-        if left or self.errors:
-            raise RuntimeError(f"{left} undelivered, errors: {self.errors[:3]}")
+        try:
+            left = self.producer.flush(60)
+        except Exception:
+            raise _DeliveryUnconfirmed("Kafka delivery not confirmed") from None
+        if left or self.delivery_failed:
+            raise _DeliveryUnconfirmed("Kafka delivery not confirmed")
         print(f"to {TOPIC}: {self.counts or 'nothing new'}")
 
 
@@ -474,30 +481,42 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
             save(state)
 
 
-def _read_accounts(raw: _Raw, found: dict[str, str], receipts: Receipts, started: float) -> list[str]:
-    """Reads each account in turn and returns the ones that failed. Each
-    account's sync receipt (sync_receipts.py) goes out once its records are
-    delivered; if they are not, the flush fails the run as it always did and
-    there is no receipt - unknown, never ok."""
+def _read_accounts(run_id: str, found: dict[str, str], attempt: int | None, started: float) -> list[str]:
+    """Read each account in turn, returning all failures. An unconfirmed
+    batch leaves no receipt, and only acknowledged checkpoints stay saved."""
     failed = []
+    extracted_at = datetime.now(timezone.utc).isoformat()
     for account, session_key in found.items():
         var = STATE if account == "main" else f"{STATE}_{account}"
-        state = json.loads(Variable.get(var, default="{}"))
 
         def save(s, var=var):
             Variable.set(var, json.dumps(s, sort_keys=True))
 
-        began, before = datetime.now(timezone.utc), sum(raw.counts.values())
+        began = datetime.now(timezone.utc)
         status, error = "failed", None
         try:
-            complete = asyncio.run(_sync(raw, account, session_key, state, save, started))
-            status = "ok" if complete else "partial"
-        except Exception as e:  # the other accounts are still read
-            print(f"{account}: {e}")
+            raw = _Raw(run_id, extracted_at)
+            try:
+                state = json.loads(Variable.get(var, default="{}"))
+                complete = asyncio.run(_sync(raw, account, session_key, state, save, started))
+                status = "ok" if complete else "partial"
+            except _DeliveryUnconfirmed:
+                raise  # never turn a failed checkpoint into a confirmed receipt
+            except Exception as e:
+                error = e
+            raw.flush()
+        except Exception:
+            print(f"{account}: Kafka producer or delivery not confirmed")
             failed.append(account)
-            error = e
-        raw.flush()
-        receipts.send(account, status, began, sum(raw.counts.values()) - before, error)
+            continue
+        if error is not None:
+            print(f"{account}: sync failed ({error_kind(error)})")
+            failed.append(account)
+        # Flush the receipt only after data and before moving off this
+        # producer. A stuck receipt cannot taint another account's flush.
+        receipts = Receipts(raw.producer, TOPIC, "telegram", run_id, extracted_at, attempt)
+        receipts.send(account, status, began, sum(raw.counts.values()), error)
+        receipts.flush()
     return failed
 
 
@@ -519,13 +538,9 @@ def ingest_telegram():
         if not found:
             raise RuntimeError("no TELEGRAM_SESSION in the Secret - see pipelines/telegram.md")
         context = get_current_context()
-        raw = _Raw(context["run_id"])
-        receipts = Receipts(raw.producer, TOPIC, "telegram", context["run_id"], raw.extracted_at,
-                            try_number(context))
         # One budget for the whole run, `main` first: another account's long
         # first import never holds up main's new messages.
-        failed = _read_accounts(raw, found, receipts, time.monotonic())
-        receipts.flush()
+        failed = _read_accounts(context["run_id"], found, try_number(context), time.monotonic())
         if failed:
             raise RuntimeError(f"accounts not read: {', '.join(failed)} - see the lines above")
 
@@ -537,20 +552,25 @@ def ingest_telegram():
         from airflow.sdk import get_current_context
 
         immich = _Immich(os.environ["IMMICH_TELEGRAM_API_KEY"])
-        raw = _Raw(get_current_context()["run_id"])
+        run_id = get_current_context()["run_id"]
+        extracted_at = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
         failed, counts = [], {}
         for account, session_key in accounts().items():
             var = PHOTO_STATE if account == "main" else f"{PHOTO_STATE}_{account}"
-            state = json.loads(Variable.get(var, default="{}"))
 
             def save(s, var=var):
                 Variable.set(var, json.dumps(s, sort_keys=True))
 
             try:
+                raw = _Raw(run_id, extracted_at)
+                state = json.loads(Variable.get(var, default="{}"))
                 asyncio.run(_photos(immich, raw, account, session_key, state, save, started, counts))
+            except _DeliveryUnconfirmed:
+                print(f"{account}: photo record delivery not confirmed")
+                failed.append(account)
             except Exception as e:  # the other accounts are still done
-                print(f"{account}: {e}")
+                print(f"{account}: photos failed ({error_kind(e)})")
                 failed.append(account)
         print(f"to Immich: {counts or 'nothing new'}")
         if failed:
