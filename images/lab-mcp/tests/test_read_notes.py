@@ -87,11 +87,25 @@ def test_notes_section_ignores_indented_heading_in_loose_list(monkeypatch, outli
     assert result.split('\n', 2)[2] == subtree
 
 
-def test_notes_heading_long_whitespace_preserves_source():
+def test_notes_heading_long_whitespace_preserves_source(monkeypatch):
     # Intentionally contains a long internal run with no closing hash marker.
     title = 'Left' + ' \t' * 16_000 + 'Right#'
     markdown = '# ' + title + ' \t\r\n## End ###\n'
+    regex = tools.re
+    substitution_sizes = []
+
+    class RegexSpy:
+        def __getattr__(self, name):
+            return getattr(regex, name)
+
+        def sub(self, pattern, repl, string, *args, **kwargs):
+            substitution_sizes.append(len(string))
+            return regex.sub(pattern, repl, string, *args, **kwargs)
+
+    monkeypatch.setattr(tools, 're', RegexSpy())
     assert list(tools._notes_headings(markdown)) == [(1, title, 0), (2, 'End', markdown.index('## End'))]
+    # Guard the old full-title substitution, not all regex use or runtime complexity.
+    assert max(substitution_sizes, default=0) < len(title), 'regex substitution scanned the full long heading'
 
 
 @pytest.mark.parametrize('kwargs', [{'find': ''}, {'find': '  '}, {'section': ''}, {'section': '\n'},
