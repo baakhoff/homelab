@@ -7,22 +7,23 @@ passages, each checked against the live source first. The code is
 `images/knowledge` (`ghcr.io/baakhoff/knowledge`); why it is built this way is
 [ADR 0012](../../../docs/decisions/0012-knowledge-base-is-a-gated-derived-index.md).
 
-**Step 5: the API is started.** The first manual Outline sync completed on
+**Step 6: the sync is scheduled.** The first manual Outline sync completed on
 2026-12-20 and the index is populated. Both workloads set `KNOWLEDGE_SOURCES`
 to `"outline"` and `KNOWLEDGE_ZDR_VERIFIED` to `"true"`. The encrypted runtime
 Secret holds the dedicated provider key and a scoped, read-only Outline key.
-The API runs at `replicas: 1`. Scheduled sync is still suspended, so the
-index is not refreshed until step 6, and lab-mcp discovery is off, so no
-tool reaches the API yet.
+The API runs at `replicas: 1`; its step 5 checks passed on 2026-12-21. The
+sync is no longer suspended: a run starts every fourth hour from 06:40 to
+22:40 (`Europe/Copenhagen`), reads the enabled source in full and embeds what
+changed. lab-mcp discovery is off, so no tool reaches the API yet.
 
 PostgreSQL and Qdrant each request one replica. Only PostgreSQL is enrolled
 in nightly backups; a nonempty snapshot was verified on 2026-12-19 and no
 restore has been tested. The [runbook](../../../docs/runbooks/knowledge.md)
 records two one-time exceptions: provider approval (step 3) and the first
-sync (step 4). The owner authorized indexing and starting the API with the
-step 3 exclusion probes still unverified. `tests/knowledge-manifests` checks
-that each checkout is compatible with the runbook; it cannot prove the order
-of merges or reconciliation.
+sync (step 4). The owner authorized indexing, starting the API and
+scheduling the sync with the step 3 exclusion probes still unverified.
+`tests/knowledge-manifests` checks that each checkout is compatible with the
+runbook; it cannot prove the order of merges or reconciliation.
 
 | File | What it is |
 |---|---|

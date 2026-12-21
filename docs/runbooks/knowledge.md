@@ -349,10 +349,11 @@ key, Service and network policies beforehand. The Job completed, and its
 log held only content-free counters. The standard requirement is unchanged
 for every later source.
 
-The owner authorized this sync, and then starting the API (Step 5), with the
-Step 3 smoke still not passed in full: the approved embedding and rerank
-calls succeeded, and the exclusions remain unverified. Scheduling the sync
-(Step 6) and the lab-mcp tools (Step 7) are separate decisions.
+The owner authorized this sync, then starting the API (Step 5), and on
+2026-12-21, once the Step 5 checks had passed, scheduling the sync (Step 6),
+each with the Step 3 smoke still not passed in full: the approved embedding
+and rerank calls succeeded, and the exclusions remain unverified. The
+lab-mcp tools (Step 7) are a separate decision.
 
 ## Step 5: Start the API
 
