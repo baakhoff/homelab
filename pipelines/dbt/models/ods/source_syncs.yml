@@ -1,0 +1,40 @@
+version: 2
+
+models:
+  - name: source_syncs
+    description: >-
+      One row per try of an ingest job (Telegram per account, Garmin), from the
+      content-free sync receipts the jobs write next to their records
+      (pipelines/dags/sync_receipts.py). Rebuilt every run from the last 35 days
+      of receipts. No error text, no content. See pipelines/freshness.md.
+    columns:
+      - name: source
+        description: The ingest job's source, telegram or garmin.
+        tests: [not_null]
+      - name: account
+        description: Telegram's account (`main` first); empty for Garmin.
+      - name: attempt_key
+        description: "`<run_id>/<account or ->/<try or ->`; a receipt delivered twice is one row."
+        tests: [not_null]
+      - name: run_id
+        description: The scheduler's run id the try belongs to.
+      - name: try_number
+        description: Which try of the task this was, when the job could tell.
+      - name: status
+        description: "`ok` (finished), `partial` (stopped on purpose, work left for the next run) or `failed`."
+        tests: [not_null]
+      - name: error_kind
+        description: For a failed try, one of auth, rate_limited, timeout, network, delivery, other; never the error's text.
+      - name: started_at
+        description: When the try started, by the job's clock.
+      - name: finished_at
+        description: When the try ended, by the job's clock.
+      - name: records
+        description: Records the try handed to Kafka; for ok and partial tries, delivered before the receipt was sent.
+      - name: arrived_at
+        description: When the receipt reached raw, by the warehouse's clock.
+      - name: ended_at
+        description: The earlier of finished_at and arrived_at, so a job clock running ahead never makes a try look newer.
+        tests: [not_null]
+      - name: clock_ahead_s
+        description: Seconds the job's clock was ahead of the warehouse's; negative is the normal delivery delay.
