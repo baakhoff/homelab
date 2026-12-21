@@ -110,6 +110,16 @@ def test_header_over_budget_cuts_at_whole_columns_and_counts_notice(monkeypatch,
     assert output == '[column names cut at 30000 characters; select fewer columns]'
 
 
+def test_header_over_budget_explicitly_accounts_for_omitted_rows(monkeypatch, warehouse):
+    warehouse(['A' * 100, 'B' * 30100], [['one', 'two'], ['three', 'four']])
+    output = run_tool(monkeypatch, tools.warehouse_query, 'SELECT 1')
+    assert output.splitlines() == [
+        'A' * 100,
+        '[column names cut at 30000 characters; select fewer columns]',
+        '[0 of 2 rows shown because the header exceeded the response budget]',
+    ]
+
+
 def test_max_cell_one_keeps_existing_ellipsis_distinct(monkeypatch, warehouse):
     warehouse(['s'], [['…'], ['two']])
     output = run_tool(monkeypatch, tools.warehouse_query, 'SELECT 1', max_cell=1)

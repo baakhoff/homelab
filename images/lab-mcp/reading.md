@@ -6,8 +6,8 @@
 rows. `max_cell` accepts integers from 1 to 8192 Unicode characters; an ellipsis
 marks each cut cell. Zero and false are values, not empty cells. The 30,000-character
 response cap includes the header and notices. Row truncation leaves whole rows, and
-the cell notice counts only cells actually shown. An over-budget header omits the
-rows and keeps only complete column names that fit. For more data, narrow the
+the cell notice counts only cells actually shown. An over-budget header keeps
+only complete column names that fit and reports any rows omitted. For more data, narrow the
 query, aggregate, or use an explicit `ORDER BY` and `LIMIT`/`OFFSET` in SQL.
 
 ## Reading an Outline note

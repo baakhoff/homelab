@@ -225,7 +225,7 @@ def _table(result: dict[str, Any], max_rows: int, cell_width: int = 300) -> str:
         return f"{header[:boundary]}\n{notice}" if boundary > 0 else notice
 
     if len(header) > table_width:
-        return cut_header()
+        return cut_header(f"[0 of {len(rows)} rows shown because the header exceeded the response budget]" if rows else "")
     lines = [header]
     size, cells_cut = len(header), 0
     row_cuts = []
