@@ -9,3 +9,20 @@ response cap includes the header and notices. Row truncation leaves whole rows, 
 the cell notice counts only cells actually shown. An over-budget header omits the
 rows and keeps only complete column names that fit. For more data, narrow the
 query, aggregate, or use an explicit `ORDER BY` and `LIMIT`/`OFFSET` in SQL.
+
+## Reading an Outline note
+
+`notes_read(id)` still returns the title and Markdown; `max_chars` and `start`
+page through that view, with the link outside the window. Use at most one selector:
+
+- `find` matches one exact, case-sensitive passage in the stored Markdown. `context`
+  controls how many characters to include on either side (default 200, range 0–4000).
+- `section` matches the exact source text of one top-level ATX or single-line
+  Setext heading, without its Markdown heading marker. It returns that heading
+  and its descendants, stopping before the next heading of equal or higher level.
+  Backtick and tilde fences are not section boundaries.
+
+Both selectors report misses and refuse ambiguous matches. The match or heading
+offset refers to the normal title-plus-body view, not to the link or the excerpt.
+Reuse the same selector and a displayed `start` to continue paging the selection,
+or use that offset without a selector to read the normal view at that position.

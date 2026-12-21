@@ -512,13 +512,98 @@ async def notes_search(query: str, limit: int = 8) -> str:
     return "\n".join(lines) if lines else "No documents match."
 
 
+def _notes_headings(markdown: str):
+    """Yield top-level Markdown heading source (level, text, offset)."""
+    fence = ""
+    previous = None
+    for line_match in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", markdown):
+        offset = line_match.start()
+        line = line_match[0].rstrip("\r\n")
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + rf"{{{len(fence)},}}[ \t]*", line):
+                fence = ""
+            continue
+        opening = re.match(r" {0,3}(`{3,}(?!`)(?=[^`]*$)|~{3,})", line)
+        if opening:
+            fence = opening[1]
+            previous = None
+            continue
+        atx = re.match(r" {0,3}(#{1,6})(?:[ \t]+|$)(.*)", line)
+        underline = re.fullmatch(r" {0,3}(=+|-+)[ \t]*", line)
+        if atx:
+            title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", atx[2]).strip()
+            yield len(atx[1]), title, offset
+            previous = None
+        elif underline:
+            if previous:
+                title, first_offset = previous
+                yield (1 if underline[1][0] == "=" else 2), title, first_offset
+            previous = None
+        elif line.strip() and not re.match(r" {4}|\t| {0,3}(?:[><]|[-+*][ \t]|\d+[.)][ \t])", line):
+            previous = (line.strip(), offset)
+        else:
+            previous = None
+
+
+def _notes_section(markdown: str, title: str) -> tuple[int, int] | None:
+    selected = None
+    end = len(markdown)
+    for level, heading, offset in _notes_headings(markdown):
+        if selected is not None and level <= selected[0] and end == len(markdown):
+            end = offset
+        if heading == title:
+            if selected is not None:
+                raise ToolError("section is ambiguous; more than one heading has that text")
+            selected = (level, offset)
+    return (selected[1], end) if selected is not None else None
+
+
 @tool
-async def notes_read(id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read one wiki document as Markdown, by the id from notes_search."""
+async def notes_read(
+    id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0, *,
+    find: str | None = None, section: str | None = None, context: int = 200,
+) -> str:
+    """Read a wiki document as Markdown. `find` selects one case-sensitive literal match with up to `context` characters on each side (0–4000); `section` selects one exact heading and its subtree, excluding headings inside code fences. Use either selector, not both. Offsets are absolute Unicode character positions in the normal title-plus-body view. Keep the selector when paging within a selection."""
+    if find is not None and (not isinstance(find, str) or not find.strip()):
+        raise ToolError("find must be a non-empty literal passage")
+    if section is not None and (not isinstance(section, str) or not section.strip() or re.search(r"[\r\n]", section)):
+        raise ToolError("section must be non-empty, single-line heading text")
+    if find is not None and section is not None:
+        raise ToolError("use find or section, not both")
+    if type(context) is not int or not 0 <= context <= 4000:
+        raise ToolError("context must be an integer from 0 to 4000")
     doc = (await ask("notes", "POST", "/documents.info", json_body={"id": id}))["data"]
     link = _notes_link(doc)
-    text = clip(f"# {doc.get('title')}\n\n{doc.get('text', '')}", max_chars, start)
-    return f"Link: {link}\n{text}" if link else text
+    banner = f"Link: {link}\n" if link else ""
+    prefix, body = f"# {doc.get('title')}\n\n", doc.get("text", "")
+    full = prefix + str(body)
+    if find is None and section is None:
+        return banner + clip(full, max_chars, start)
+    if not isinstance(body, str):
+        raise ToolError("Outline did not return Markdown text for this document")
+    if find is not None:
+        position = body.find(find)
+        if position < 0:
+            return banner + "[literal passage not found]"
+        if body.find(find, position + 1) >= 0:
+            raise ToolError("find is ambiguous; use a longer literal passage")
+        offset = len(prefix) + position
+        lo = offset - min(context, position)
+        hi = offset + len(find) + context
+        label = "match"
+        # Let the match start on the first page even if context is wider than it.
+        width = max(200, min(int(max_chars), 100_000))
+        if start == 0:
+            lo = max(lo, offset - max(0, width - len(find)) // 2)
+    elif section is not None:
+        bounds = _notes_section(body, section.strip())
+        if bounds is None:
+            return banner + "[section heading not found]"
+        lo, hi = (len(prefix) + index for index in bounds)
+        offset, label = lo, "section"
+    else:
+        return banner + clip(full, max_chars, start)
+    return banner + f"[{label} at start={offset}]\n" + clip(full[:hi], max_chars, max(lo, int(start)))
 
 
 def _notes_text_file(name: str) -> str:
