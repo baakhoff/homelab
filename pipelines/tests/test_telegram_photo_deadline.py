@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import PathFinder
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -86,7 +87,9 @@ def test_download_reaching_deadline_keeps_cursor_retryable(photo_run, seconds_ov
 
 
 def test_expired_download_sends_no_immich_request_on_the_wire(photo_run, monkeypatch):
-    pytest.importorskip("requests")
+    # Other test modules may have put a stub in sys.modules at collection time.
+    if PathFinder.find_spec("requests") is None:
+        pytest.skip("loopback Immich test needs requests; run with --with requests")
     calls = []
 
     class ImmichHandler(BaseHTTPRequestHandler):
