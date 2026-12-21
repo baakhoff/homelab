@@ -442,9 +442,9 @@ roleRef:
   name: backup-driver
 ---
 # Music Assistant: the library database, accounts and tokens, and play
-# history, on one volume. Staged ahead of its BACKUP_TARGETS entry, which
-# follows once the owner has checked this binding, the Secret and the volume
-# live (clusters/lab/music-assistant/README.md, "Stages").
+# history, on one volume. Enrolled: the volume is in BACKUP_TARGETS
+# (cronjob-backup.yaml). This binding and the Secret were staged first
+# (clusters/lab/music-assistant/README.md, "Stages").
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:

@@ -1419,7 +1419,9 @@ def test_docs_do_not_claim_full_baseline_parity():
 
 def test_backup_section_points_to_the_enrolment_steps():
     backup = section(README.read_text(), "Backup")
-    assert "staged" in backup.lower()
+    state = backup_state(ROOT)
+    other = {"staged": "enrolled", "enrolled": "staged"}[state]
+    assert state in backup.lower() and other not in backup.lower()
     assert "activation/music-assistant/README.md" in backup
 
 

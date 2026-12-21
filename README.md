@@ -27,6 +27,7 @@ replaced as the build changes, and the one it replaces moves to
 | NAS `nas` | Pentium Gold G5400 · 16 GB RAM · 256 GB NVMe boot · WD Red Plus 2 TB · 1 GbE — [details](docs/hardware.md#nas--nas) | installed: TrueNAS Community Edition, wired, alerting to Telegram; pool `tank` with an encrypted SMB share and NFS shares for Immich and Plex, snapshotted, single disk, no off-site copy — [bring-up](docs/runbooks/nas-bring-up.md) |
 | Switch | TP-Link TL-SG108E, 8 × 1 GbE, web-managed — [details](docs/hardware.md) | in service: the wired backbone — [the network](docs/network.md) |
 | Rack | 10″ 3D-printed, 12U — [KWS Rack V2 and the printed mounts](docs/hardware.md#rack) | in service: switch, patch panel, the three mini PCs and their power adapters are mounted; cables still to be dressed |
+| 3× Yandex stations | Station Mini 2 ×1, Station Lite ×2 — [details](docs/hardware.md#speakers--three-yandex-stations) | in service: Home Assistant voice satellites and Music Assistant players, one per room and together as a group — [how](docs/runbooks/voice-satellites.md) |
 
 Hardware that has left service is in [the lab over time](docs/history.md).
 
@@ -75,7 +76,7 @@ API that a browser gate would block.
 | Geometry worker | Mesh checks, parametric CAD with STEP out and Blender renders for the agents' tools, one job at a time in a worker with no outbound network access. |
 | Knowledge base | One search by meaning across Outline, Paperless, Karakeep and Vikunja for the agents' tools, each hit checked against its source; switched off until its runbook turns it on. |
 | [Plex](https://www.plex.tv) | Films and series from the NAS to the TVs, phones and browsers, converting on the cluster's Intel graphics what a device cannot play. |
-| [Music Assistant](https://music-assistant.io) | Music from the streaming sources added to it, YouTube Music among them, to the speakers of the house; the Pulsar station is one of its players. Being set up in stages ([how](clusters/lab/music-assistant/README.md)). |
+| [Music Assistant](https://music-assistant.io) | Music from the streaming sources added to it, YouTube Music among them, to the speakers of the house; the three Pulsar stations are among its players ([how](clusters/lab/music-assistant/README.md)). |
 | [Grafana](https://grafana.com/oss/grafana/) | Dashboards for the cluster's metrics and logs. |
 | [Prometheus](https://prometheus.io) | The metrics store and its alert rules. |
 | [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) | Firing alerts and silences; notifications go to Telegram. |
@@ -151,7 +152,7 @@ API that a browser gate would block.
   database in the lab from the browser ([how](clusters/lab/cloudbeaver/README.md)), and Termix
   opening a terminal on every server ([how](clusters/lab/termix/README.md)), and Forgejo
   keeping a copy of every git repository ([how](clusters/lab/forgejo/README.md)), and
-  Music Assistant, set up in stages before it sends music to the speakers
+  Music Assistant playing music on the speakers
   ([how](clusters/lab/music-assistant/README.md)). Nightly restic backup of its volumes
   to object storage, taken from CSI snapshots so each one is atomic rather than
   crash-consistent ([how](clusters/lab/backup/README.md)).
@@ -167,10 +168,15 @@ API that a browser gate would block.
   daily, shares an encrypted `personal` dataset to Windows over SMB, and
   Immich's photo library and Plex's films to the cluster's nodes over NFS. No
   redundancy and no off-site copy, so it is not the only copy of anything.
+- **Speakers** — three Yandex stations on the Wi-Fi, running Pulsar instead of
+  the stock firmware: Home Assistant Assist voice satellites (ESPHome API) and
+  Music Assistant players, one per room and grouped for the whole house
+  ([how](docs/runbooks/voice-satellites.md)).
 - **Workstation** — a client: `kubectl`, `flux`, git. Hosts nothing.
 
-Every machine is wired to one managed switch; addressing, the port map and how
-it is all reached from outside are in [the network](docs/network.md).
+Every machine except the speakers, which are on Wi-Fi, is wired to one managed
+switch; addressing, the port map and how it is all reached from outside are in
+[the network](docs/network.md).
 
 ## Repo layout
 
@@ -195,7 +201,7 @@ docs/
   network.md        # addressing, the switch, how the lab is reached from outside
   history.md        # what the lab looked like before it looked like this
   decisions/        # architecture decision records (ADRs)
-  runbooks/         # disaster recovery, the Pi, the cluster nodes, the NAS, the agent pods, the geometry worker, the knowledge base
+  runbooks/         # disaster recovery, the Pi, the cluster nodes, the NAS, the agent pods, the geometry worker, the knowledge base, the voice satellites
 ```
 
 ## Principles

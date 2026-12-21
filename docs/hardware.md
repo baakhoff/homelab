@@ -72,6 +72,20 @@ Measured during bring-in, worth keeping as a baseline:
 |---|---|
 | WD Red Plus health | about 22,300 power-on hours; 0 reallocated, 0 pending and 0 offline-uncorrectable sectors, 0 interface CRC errors, empty SMART error log |
 
+## Speakers — three Yandex stations
+
+Household smart speakers converted from the stock Yandex firmware to
+[Pulsar](https://github.com/Morvex885/pulsar). Serials, device ids and
+addresses are deliberately not recorded. How they are set up: [the voice
+satellites runbook](runbooks/voice-satellites.md).
+
+| Field | Value |
+|---|---|
+| Models | Yandex Station Mini 2 ×1 (the one with the clock display); Yandex Station Lite ×2 |
+| Runs | Pulsar, on a rooted board — the stock Yandex stack is disabled |
+| Role | Home Assistant Assist satellites (ESPHome API, 6053; wake word «Алиса») and Music Assistant Sendspin players (8928), one per room and together in the «Везде» group |
+| Network | Wi-Fi, DHCP; no reservation on the Deco yet |
+
 ## Switch
 
 | Field | Value |

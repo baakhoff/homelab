@@ -7,10 +7,11 @@ everything here describes what exists.
 
 A TP-Link Deco mesh does routing, DHCP and NAT for the house. One of its LAN
 ports feeds an eight-port managed switch, and the lab hangs off that switch —
-every machine in it. The workstation and phones stay on Wi-Fi.
+every machine in it. The workstation, the phones and the three speakers stay
+on Wi-Fi.
 
 ```
-internet ── Deco mesh ──┬── Wi-Fi ── workstation, phones
+internet ── Deco mesh ──┬── Wi-Fi ── workstation, phones, speakers
                         │
                         └── TL-SG108E ──┬── node02
                                         ├── node03
@@ -58,6 +59,7 @@ on the Deco as well, so the pool can never hand it out ([why](runbooks/nas-bring
 | `node03` | `192.168.68.103` | reservation |
 | `node04` | `192.168.68.104` | reservation |
 | `nas` | `192.168.68.105` | static on the device, inside a reservation — [why](runbooks/nas-bring-up.md#static-in-truenas-the-reservation-kept) |
+| Yandex stations ×3 | DHCP | Wi-Fi, no reservation yet. Home Assistant and Music Assistant point at each station's address, so a changed lease breaks both until one is made — [the voice satellites](runbooks/voice-satellites.md) |
 | `node01` (laptop) | DHCP | retired, wiped. Wi-Fi only, never had a reservation |
 
 ### Reservations and Ubuntu
@@ -161,16 +163,16 @@ One namespace may reach the NAS on purpose: Termix (`clusters/lab/termix/`),
 which opens SSH sessions to every server. Its policy keeps the same cut and
 lets port 22 through to the NAS, and nothing else - not NFS, not SMB.
 
-One pod is to be on the host network and is then the exception to all of the
-above: Music Assistant (`clusters/lab/music-assistant/`, ADR 0013), there
-because it finds players over multicast mDNS. It starts on the pod network
-with all ingress refused, and moves to the host network in a later step
-(`activation/music-assistant/`). Then no NetworkPolicy applies to it, it
-reaches the NAS the way its node does, and it takes ports 8095, 8097 and
-8927 on its node. The `no-nas` policy in its namespace selects every other pod
-there: the PO token server (port 4416, ingress only from the `.0`/`.1` of
-each node's pod-network block - the addresses the server's requests arrive
-under) and the backup's restic Job pods.
+One pod is on the host network and is the exception to all of the above:
+Music Assistant (`clusters/lab/music-assistant/`, ADR 0013), there because it
+finds players over multicast mDNS. It started on the pod network with all
+ingress refused and moved to the host network in a later step
+(`activation/music-assistant/`). No NetworkPolicy applies to it, it reaches the
+NAS the way its node does, and it takes ports 8095, 8097 and 8927 on its node.
+The `no-nas` policy in its namespace selects every other pod there: the PO token
+server (port 4416, ingress only from the `.0`/`.1` of each node's pod-network
+block - the addresses the server's requests arrive under) and the backup's
+restic Job pods.
 
 ## Names instead of addresses
 
