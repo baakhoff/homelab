@@ -70,13 +70,17 @@ ACLs. There is no default config or database path. Example with synthetic values
   allowlist filtering. Counting to one beyond the cap rejects the entire request;
   it does not sample. A 50 ms SQLite busy timeout, a two-second monotonic SQLite
   query deadline, and a progress check every 1,000 VM instructions (at most
-  10,000 checks) also bound the work, including scans outside the hour. The
-  deadline is cooperative, not a guarantee against stalled operating-system I/O.
+  10,000 checks) also bound the work, including scans outside the hour. The query
+  budget can be exhausted below 20,000 rows, for example when matches are spread
+  across many allowed clients and domains. The deadline is cooperative, not a
+  guarantee against stalled operating-system I/O.
   An existing WAL over 64 MiB is rejected at preflight. No retry is automatic.
 
 ## Data and compatibility
 
-The reader owns no data. It uses Python 3.11+ with SQLite 3.37+ and the
+The reader owns no data. It uses Python 3.11+ with SQLite 3.37+. When explicitly
+enabled, the Python version is checked before reading the mapping or database;
+a failed check exits 3 with `dns-history: unsupported runtime`. The reader uses the
 [FTL v6.6 database view][view] and [reply enum][enum] as its schema reference:
 `queries` must be a view exposing `timestamp`, `client`, `domain`, `reply_type`,
 backed by the ordinary `query_storage`, `domain_by_id`, and `client_by_id` tables.

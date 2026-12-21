@@ -234,6 +234,8 @@ def main(argv=None, *, now=None):
     args = parser.parse_args(argv)
     if not args.enable:
         return fail("disabled")
+    if sys.version_info < (3, 11):
+        return fail("unsupported runtime", 3)
     if args.config is None:
         return fail("invalid arguments")
     try:

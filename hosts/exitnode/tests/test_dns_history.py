@@ -9,6 +9,7 @@ import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +37,25 @@ def test_disabled_does_not_open_config(tmp_path):
 
 def test_enable_flag_cannot_be_abbreviated(tmp_path):
     assert_failure(cli("--en", "--config", tmp_path / "private-input"), "invalid arguments")
+
+
+@pytest.mark.parametrize(("args", "status", "reason"), [
+    ([], 2, "disabled"),
+    (["--enable"], 3, "unsupported runtime"),
+])
+def test_older_python_does_not_open_configuration(tmp_path, capsys, monkeypatch, args, status, reason):
+    main = runpy.run_path(str(SCRIPT))["main"]
+    monkeypatch.setitem(main.__globals__, "sys", SimpleNamespace(version_info=(3, 10, 0), stderr=sys.stderr))
+    reads = []
+
+    def read_config(*args):
+        reads.append(args)
+        raise ValueError
+
+    monkeypatch.setitem(main.__globals__, "read_config", read_config)
+    assert main([*args, "--config", str(tmp_path / "synthetic-config.json")]) == status
+    assert capsys.readouterr() == ("", f"dns-history: {reason}\n")
+    assert reads == []
 
 
 CLIENT = "192.0.2.7"
