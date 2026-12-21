@@ -74,7 +74,7 @@ API that a browser gate would block.
 | [Manyfold](https://manyfold.app) | The 3D models in one library on the NAS, by creator, collection and tag, each in a 3D viewer, and sent on to the slicer. |
 | [Sculta](https://github.com/wrong-nebula/sculta) | 3D parts from a few lines of text, as measurements, pictures and files to print, for the agents' tools; evaluated in a worker with no network. |
 | Geometry worker | Mesh checks, parametric CAD with STEP out and Blender renders for the agents' tools, one job at a time in a worker with no outbound network access. |
-| Knowledge base | One search by meaning across Outline, Paperless, Karakeep and Vikunja for the agents' tools, each hit checked against its source; switched off until its runbook turns it on. |
+| Knowledge base | One search by meaning across Outline, Paperless, Karakeep and Vikunja for the agents' tools, each hit checked against its source; turned on step by step by its runbook, with Outline indexed so far. |
 | [Plex](https://www.plex.tv) | Films and series from the NAS to the TVs, phones and browsers, converting on the cluster's Intel graphics what a device cannot play. |
 | [Music Assistant](https://music-assistant.io) | Music from the streaming sources added to it, YouTube Music among them, to the speakers of the house; the three Pulsar stations are among its players ([how](clusters/lab/music-assistant/README.md)). |
 | [Grafana](https://grafana.com/oss/grafana/) | Dashboards for the cluster's metrics and logs. |
@@ -141,7 +141,7 @@ API that a browser gate would block.
   worker for their mesh checks, CAD and renders, with no outbound network
   access ([how](clusters/lab/geometry/README.md)), and a knowledge base
   searching Outline, Paperless, Karakeep and Vikunja by meaning for the
-  agents, switched off until it is turned on step by step
+  agents, turned on step by step with Outline indexed so far
   ([how](clusters/lab/knowledge/README.md)), and
   BMM for social media ([how](clusters/lab/bmm/README.md)), and n8n for
   automations between all of it ([how](clusters/lab/n8n/README.md)), and Kafka

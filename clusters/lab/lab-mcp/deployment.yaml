@@ -18,7 +18,7 @@ spec:
         app.kubernetes.io/name: lab-mcp
       annotations:
         # Bump after changing the Secret, so the pod restarts and reads it.
-        lab-mcp/secret: "4"
+        lab-mcp/secret: "5"
     spec:
       enableServiceLinks: false
       automountServiceAccountToken: false
@@ -58,10 +58,12 @@ spec:
             # Secret: it is no secret, and `env` wins over `envFrom`.
             - name: GEOMETRY_WORKER_URL
               value: http://geometry.geometry.svc.cluster.local
-            # Keep knowledge off until its API and dedicated bearer are ready.
-            # Explicit env takes precedence over any value from the Secret.
+            # The knowledge tools are on since docs/runbooks/knowledge.md
+            # step 7: this exact origin plus KNOWLEDGE_TOKEN in the Secret.
+            # "" turns them off. Explicit env takes precedence over any value
+            # from the Secret.
             - name: KNOWLEDGE_URL
-              value: ""
+              value: http://knowledge.knowledge.svc.cluster.local
             # "true" lets models_package_save add revisions to Manyfold;
             # "false" keeps it off. Separate from MANYFOLD_SAVE_ENABLED.
             - name: MANYFOLD_PACKAGE_SAVE_ENABLED
