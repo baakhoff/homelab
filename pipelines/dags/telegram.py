@@ -75,6 +75,7 @@ import sys  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sensitive import mask_record  # noqa: E402
+from sync_receipts import Receipts, try_number  # noqa: E402
 
 KAFKA_BOOTSTRAP = "kafka.data.svc.cluster.local:9092"
 TOPIC = "raw.telegram"
@@ -321,6 +322,10 @@ class _Raw:
         print(f"to {TOPIC}: {self.counts or 'nothing new'}")
 
 
+class SessionEnded(RuntimeError):
+    """Telegram no longer accepts an account's session."""
+
+
 def accounts() -> dict[str, str]:
     """Account name -> the Secret key holding its session, `main` first."""
     found = {}
@@ -351,7 +356,9 @@ def _client(session_key: str):
     )
 
 
-async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, started: float) -> None:
+async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, started: float) -> bool:
+    """Reads one account; False when the budget ran out with chats left for
+    the next run."""
     from telethon.errors import AuthKeyUnregisteredError, SessionRevokedError
 
     now = datetime.now(timezone.utc)
@@ -366,7 +373,7 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
         except (AuthKeyUnregisteredError, SessionRevokedError):
             authorized = False
         if not authorized:
-            raise RuntimeError(f"Telegram no longer accepts {session_key} - the session was ended "
+            raise SessionEnded(f"Telegram no longer accepts {session_key} - the session was ended "
                                "under Settings -> Devices, or expired. pipelines/telegram.md, \"Renewing\"")
 
         dialogs = [d async for d in client.iter_dialogs() if is_private(d)]
@@ -379,9 +386,11 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
             return d.message is not None and d.message.id > state.get(str(d.id), 0)
 
         dialogs.sort(key=lambda d: (str(d.id) not in state, not pending(d)))
+        complete = True
         for d in dialogs:
             if time.monotonic() - started > BUDGET.total_seconds():
                 print(f"{account}: budget spent; the next run carries on")
+                complete = False
                 break
             key = str(d.id)
             last = state.get(key, 0)
@@ -395,6 +404,7 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
                         raw.flush()
                         save(state)
                         if time.monotonic() - started > BUDGET.total_seconds():
+                            complete = False
                             break
                 raw.flush()
                 save(state)
@@ -405,6 +415,7 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
                                                     offset_date=now - timedelta(days=EDIT_DAYS)):
                     if m.edit_date:
                         send("messages", f"{d.id}/{m.id}", message_record(d.id, m))
+    return complete
 
 
 async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, state: dict, save,
@@ -463,6 +474,33 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
             save(state)
 
 
+def _read_accounts(raw: _Raw, found: dict[str, str], receipts: Receipts, started: float) -> list[str]:
+    """Reads each account in turn and returns the ones that failed. Each
+    account's sync receipt (sync_receipts.py) goes out once its records are
+    delivered; if they are not, the flush fails the run as it always did and
+    there is no receipt - unknown, never ok."""
+    failed = []
+    for account, session_key in found.items():
+        var = STATE if account == "main" else f"{STATE}_{account}"
+        state = json.loads(Variable.get(var, default="{}"))
+
+        def save(s, var=var):
+            Variable.set(var, json.dumps(s, sort_keys=True))
+
+        began, before = datetime.now(timezone.utc), sum(raw.counts.values())
+        status, error = "failed", None
+        try:
+            complete = asyncio.run(_sync(raw, account, session_key, state, save, started))
+            status = "ok" if complete else "partial"
+        except Exception as e:  # the other accounts are still read
+            print(f"{account}: {e}")
+            failed.append(account)
+            error = e
+        raw.flush()
+        receipts.send(account, status, began, sum(raw.counts.values()) - before, error)
+    return failed
+
+
 @dag(
     dag_id="ingest_telegram",
     schedule="20 * * * *",
@@ -480,24 +518,14 @@ def ingest_telegram():
         found = accounts()
         if not found:
             raise RuntimeError("no TELEGRAM_SESSION in the Secret - see pipelines/telegram.md")
-        raw = _Raw(get_current_context()["run_id"])
+        context = get_current_context()
+        raw = _Raw(context["run_id"])
+        receipts = Receipts(raw.producer, TOPIC, "telegram", context["run_id"], raw.extracted_at,
+                            try_number(context))
         # One budget for the whole run, `main` first: another account's long
         # first import never holds up main's new messages.
-        started = time.monotonic()
-        failed = []
-        for account, session_key in found.items():
-            var = STATE if account == "main" else f"{STATE}_{account}"
-            state = json.loads(Variable.get(var, default="{}"))
-
-            def save(s, var=var):
-                Variable.set(var, json.dumps(s, sort_keys=True))
-
-            try:
-                asyncio.run(_sync(raw, account, session_key, state, save, started))
-            except Exception as e:  # the other accounts are still read
-                print(f"{account}: {e}")
-                failed.append(account)
-            raw.flush()
+        failed = _read_accounts(raw, found, receipts, time.monotonic())
+        receipts.flush()
         if failed:
             raise RuntimeError(f"accounts not read: {', '.join(failed)} - see the lines above")
 
