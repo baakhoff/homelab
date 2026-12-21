@@ -2,33 +2,36 @@
 
 The house's music server: it searches the streaming sources added to it
 (YouTube Music among them), keeps a library and queues, and plays to the
-speakers on the LAN. The Yandex Station Mini 2 running Pulsar is one of those
-speakers - a Sendspin player, announced through mDNS.
+speakers on the LAN. Three Yandex stations running Pulsar (a Station Mini 2
+and two Station Lite) are among those speakers - Sendspin players, announced
+through mDNS or given by address. How the stations are set up:
+[docs/runbooks/voice-satellites.md](../../../docs/runbooks/voice-satellites.md).
 
-Once activated: at <https://music.lab.baakhoff.com>, and on Homepage under
-Play. The web page and the API share port 8095; players receive audio on 8097
-(the stream server) and Sendspin players connect on 8927.
+At <https://music.lab.baakhoff.com>, and on Homepage under Play. The web
+page and the API share port 8095; players receive audio on 8097 (the stream
+server) and Sendspin players connect on 8927.
 
 ## Stages
 
-Music Assistant arrives in stages, because its first admin account belongs to
+Music Assistant arrived in stages, because its first admin account belongs to
 whoever finishes its setup page first, and because the host network it needs
-is refused by the namespace's Pod Security baseline.
+is refused by the namespace's Pod Security baseline. All of them are done:
+`STAGE` says `host-network` and the volume is on the nightly backup list.
 
-1. **Setup** - this folder as it is (`STAGE` says `setup`). The server runs
-   on the ordinary pod network, its web server is held to 127.0.0.1:8095 from
-   inside its own process, nothing routes to it, and the owner makes the
+1. **Setup** - how this folder began (`STAGE` said `setup`). The server ran
+   on the ordinary pod network, its web server was held to 127.0.0.1:8095
+   from inside its own process, nothing routed to it, and the owner made the
    admin account through a port-forward ("Login"). The backup's RoleBinding
-   and `restic-repo` Secret are in place; the volume is not yet on the
+   and `restic-repo` Secret were in place; the volume was not yet on the
    nightly list.
 2. **Activation** - three later changes, each after the checks of the one
    before: an admission policy for this namespace, the namespace's Pod
    Security label, then the host network with the Service and Ingress. Each
-   copies its files here and moves `STAGE` (`admission`, `pod-security`,
+   copied its files here and moved `STAGE` (`admission`, `pod-security`,
    `host-network`); the tests refuse a step applied in part or mixed. Their
    files and the owner's checks: `activation/music-assistant/README.md`.
-3. **Backup enrolment** - a patch in the same folder, once its prerequisites
-   are live; independent of the activation.
+3. **Backup enrolment** - a patch in the same folder, applied once its
+   prerequisites were live; independent of the activation.
 
 ## How it is put together
 
@@ -50,19 +53,20 @@ is refused by the namespace's Pod Security baseline.
   `/info` must answer there. At activation step 3 the guard instead opens the
   server to every interface, at every start, and only while an enabled admin
   account exists.
-- **Locked in the setup stage**: no Service and no Ingress for the server,
-  and `networkpolicy-setup-no-ingress.yaml` refuses all ingress to its pod.
-- **On the host network once activated** (ADR 0013). Music Assistant finds
-  local players over multicast mDNS and tells them where to fetch audio, so it
-  needs the node's own LAN interface rather than a pod network. Then it binds
-  8095, 8097 and 8927 on the node's address, it can reach anything the node
-  can, the NAS included, and no NetworkPolicy applies to it. DNS stays the
-  cluster's (`dnsPolicy: ClusterFirstWithHostNet`).
-- **Admission once activated**: Pod Security baseline refuses the host
-  network and has no per-pod exception, so a ValidatingAdmissionPolicy scoped
-  to this namespace enforces baseline instead, with the host network allowed
-  for the server's own pod only (ADR 0013). No privileged container, and no
-  change outside this namespace.
+- **Locked during the setup stage**: there was no Service and no Ingress for
+  the server, and a NetworkPolicy refused all ingress to its pod. Activation
+  step 3 removed that policy and added the Service and the Ingress.
+- **On the host network** (ADR 0013). Music Assistant finds local players over
+  multicast mDNS and tells them where to fetch audio, so it needs the node's own
+  LAN interface rather than a pod network. It binds 8095, 8097 and 8927 on the
+  node's address, it can reach anything the node can, the NAS included, and no
+  NetworkPolicy applies to it. DNS stays the cluster's
+  (`dnsPolicy: ClusterFirstWithHostNet`).
+- **Admission**: Pod Security baseline refuses the host network and has no
+  per-pod exception, so a ValidatingAdmissionPolicy scoped to this namespace
+  enforces baseline instead, with the host network allowed for the server's own
+  pod only (ADR 0013). No privileged container, and no change outside this
+  namespace.
 - **The PO token server** (`pot-provider.yaml`), a second Deployment in the
   pod network. The YouTube Music source asks it for Google's proof-of-origin
   tokens; it is stateless and has no Ingress. Its endpoint is
@@ -143,12 +147,20 @@ addresses (`<none>`), and no Ingress.
 2. **Activation** - `activation/music-assistant/README.md`, steps 1 to 3.
    Everything below needs step 3: the host network for discovery, the
    Ingress for the URL.
-3. **The station as a player.** Music Assistant discovers Sendspin players
-   by itself; the Pulsar station announces `_sendspin._tcp` on the LAN. If no
-   "Яндекс Станция Мини 2" player appears, check that both are on the same
-   flat network and reachable: the server must see the multicast on the node
-   it runs on (the station's log prints the announce), and the station must
-   reach the node on 8927 and 8097.
+3. **The stations as players.** Music Assistant discovers Sendspin players
+   by itself; a Pulsar station announces `_sendspin._tcp` on the LAN (8928 on
+   the station). If a station's log says connected to the server but no
+   player appears in MA, set the Sendspin provider's log level to Debug and
+   read its log for `Ignoring disabled sendspin client: <id>`: MA keeps a
+   stored player record per Sendspin client id and drops a client whose
+   record is `enabled: false`. Enable the record under Settings -> Players ->
+   Status filter -> Disabled, restart Pulsar, and put the log level back to
+   Global. Then name the player, put it in the same HA area as its ESPHome
+   device, and turn on exposing the player to HA and to Assist. If
+   discovery finds nothing: both must be on the same flat network, the
+   server's node must see the station's multicast announce, and the node and
+   the station must reach each other: 8928 on the station, 8927 and 8097 on
+   the node.
 4. **YouTube Music source.** The **PO token helper** runs first: its pull
    request (`clusters/lab/music-assistant/pot-provider.yaml`, described in
    `activation/music-assistant/README.md`, "The PO token helper") sets
@@ -185,24 +197,50 @@ addresses (`<none>`), and no Ingress.
    entities; HA 2026.12.2+ plus the Pulsar integration adds the spoken music
    skills.
 
+6. **Voice control and music everywhere.** The spoken music phrases are
+   Pulsar's own local skills: its Settings -> Music wizard takes a playlist
+   (or the «Включи музыку» choice) per phrase - «Включи мою волну», «Включи
+   избранное», «Включи музыку» - and its player check wants the MA player in
+   the same HA area as the station and exposed to Assist; press Check again
+   after changing either. **Music on all stations at once** is a group:
+   Settings -> Players -> + Add group player, tick the stations (Sendspin
+   keeps them in sync), turn on Expose player to Home Assistant for the
+   group, then reload the Music Assistant integration in HA (Settings ->
+   Devices & services -> Music Assistant -> Reload) so the group's
+   `media_player` entity appears. In Pulsar's wizard the «Включи музыку
+   везде» step lists only HA `media_player` entities from the music_assistant
+   platform whose state attribute `mass_player_type` is `group` - Pulsar
+   reads Home Assistant's registry, not MA's API; a group missing there is
+   not exposed or HA was not reloaded. «Алиса, включи музыку везде» applies
+   the «Включи музыку» choice to that ready-made group; it does not create a
+   group or move the queue, and «стоп» stops the group. For requests Pulsar
+   does not know by heart, HA's **Model Context Protocol Client** integration
+   pointed at this server's `/mcp` endpoint and given to the conversation
+   agent lets the AI resolve them.
+
 ## Backup
 
-Staged. `backup-driver` has a RoleBinding in the namespace and the
-`restic-repo` Secret for it is in `clusters/lab/backup/`, encrypted, the
-owner's like every other one. The volume is not on the nightly list yet: a
-target whose Secret, RoleBinding or volume is not live fails, and after the
-retry pass fails the whole night's run. It joins `BACKUP_TARGETS` with the
-patch and checks in `activation/music-assistant/README.md` ("Backup
-enrolment"), after the admin account exists so the first snapshot has files
-in it.
+Enrolled. `backup-driver` has a RoleBinding in the namespace, the `restic-repo`
+Secret for it is in `clusters/lab/backup/`, encrypted, like every other one, and
+the volume is on the nightly list in `BACKUP_TARGETS`
+(`clusters/lab/backup/cronjob-backup.yaml`, with its row in
+`clusters/lab/backup/README.md`) next to the other targets. The enrolment steps
+and rollback are in `activation/music-assistant/README.md` ("Backup enrolment").
+
+The first run after enrolment wrote a snapshot of
+`/data/music-assistant/music-assistant-data` - 411 files, 14 directories,
+85.9 MiB - and a restore into a fresh `ceph-block` claim in the `backup`
+namespace (a `restic/restic` Job of that path and target) brought back the
+same 411 files and 85.9 MiB. So the snapshot is restorable, not merely
+written; a completed Job alone would prove neither.
 
 ## Things to know
 
-- **Once activated, the host-network pod is not contained by the cluster's
-  network rules.** It reaches the LAN as the node does (ADR 0013); that is the
-  price of multicast discovery.
-- **Ports 8095, 8097 and 8927 are taken on whichever node the pod runs on**,
-  once activated. Nothing else in the lab uses them.
+- **The host-network pod is not contained by the cluster's network rules.**
+  It reaches the LAN as the node does (ADR 0013); that is the price of
+  multicast discovery.
+- **Ports 8095, 8097 and 8927 are taken on whichever node the pod runs on.**
+  Nothing else in the lab uses them.
 - **The phone app and a browser outside the lab** reach the server at
   <https://music.lab.baakhoff.com>; there is no gate, so the MA account's
   password is what protects it.
