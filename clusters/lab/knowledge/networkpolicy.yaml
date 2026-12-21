@@ -18,9 +18,9 @@ spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
 ---
-# lab-mcp's egress rule to here ships with its knowledge tools
-# (clusters/lab/lab-mcp/networkpolicy.yaml); until then the API is closed to
-# it from that side too.
+# lab-mcp's egress rule to here shipped with its knowledge tools
+# (clusters/lab/lab-mcp/networkpolicy.yaml), so the lab-mcp pod can reach
+# this port. The bearer token and lab-mcp's KNOWLEDGE_URL are the gates.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

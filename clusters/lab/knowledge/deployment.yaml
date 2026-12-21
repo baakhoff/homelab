@@ -3,15 +3,16 @@
 # checks every hit against the live source before returning it, so it holds
 # the source keys as well as the sync does.
 #
-# replicas: 0 until docs/runbooks/knowledge.md step 5. Recreate: one replica,
-# never two, and never a surge pod the quota did not plan for.
+# replicas: 1 since docs/runbooks/knowledge.md step 5; 0 stops the API.
+# Recreate: one replica, never two, and never a surge pod the quota did not
+# plan for.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: knowledge
   namespace: knowledge
 spec:
-  replicas: 0
+  replicas: 1
   strategy:
     type: Recreate
   selector:

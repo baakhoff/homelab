@@ -292,11 +292,15 @@ and the second did not run. This result does not establish the cause or
 verify the exclusions.
 
 The Step 2 backup target was enrolled, but the owner deferred proof of a
-nonempty snapshot; it remains unverified. This exception allows only staging
-the encrypted key and setting both approval flags. It does not authorize
-indexing or enable traffic: sources stay empty, API replicas stay at zero,
-sync stays suspended, and discovery stays off. The standard requirements
-above are unchanged.
+nonempty snapshot at that point. It was verified later the same day: nonzero
+file count and size for the exact Postgres path. No restore was tested.
+
+At that date this exception allowed only staging the encrypted key and
+setting both approval flags. It did not authorize indexing or enable
+traffic: sources stayed empty, API replicas stayed at zero, sync stayed
+suspended and discovery stayed off. The owner authorized the later steps
+separately; see the Step 4 exception. The exclusion probes were not run
+again and remain unverified. The standard requirements above are unchanged.
 
 ## Step 4: Index the first source
 
@@ -333,6 +337,22 @@ position of the target that was not reached, counted from 1 in its arguments:
 ```bash
 kubectl -n knowledge logs job/knowledge-sync-first -c wait-for-network
 ```
+
+### One-time Step 4 exception (2026-12-20)
+
+**Before you start** asks for a first source principal that can read only
+synthetic documents. The owner ran the first manual sync with the dedicated
+Outline reader as it was, with access to every approved collection, after
+being told that the run reads those documents and sends their passages to
+the embedding provider. One synthetic page had been read through the same
+key, Service and network policies beforehand. The Job completed, and its
+log held only content-free counters. The standard requirement is unchanged
+for every later source.
+
+The owner authorized this sync, and then starting the API (Step 5), with the
+Step 3 smoke still not passed in full: the approved embedding and rerank
+calls succeeded, and the exclusions remain unverified. Scheduling the sync
+(Step 6) and the lab-mcp tools (Step 7) are separate decisions.
 
 ## Step 5: Start the API
 
