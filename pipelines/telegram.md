@@ -61,13 +61,9 @@ Afterwards the virtualenv can go: `rm -rf /tmp/tg`.
 **4. The image, then the restart.** The DAG needs Telethon, which is in
 the Airflow image from this change on. Once it is merged, the *airflow
 image* workflow on GitHub builds the image; wait for it to go green under
-the Actions tab. Then restart the scheduler, which pulls the new image and
-reads the new Secret:
-
-```bash
-kubectl -n airflow rollout restart deployment/airflow-scheduler
-kubectl -n airflow rollout status deployment/airflow-scheduler --timeout=5m
-```
+the Actions tab. Let active tasks finish before replacing the scheduler
+pod. Wait for the replacement to be Ready before running the DAG; the new
+pod picks up the updated image and Secret.
 
 **5. Run it.** In the Airflow UI, trigger `ingest_telegram`. The first
 runs work through the whole history 40 minutes at a time: chats with new
@@ -98,6 +94,18 @@ writes `TELEGRAM_SESSION_<NAME>`. Then steps 3 and the restart from step
 before: `main` goes first in every run, the new account gets what is left
 of the 40 minutes.
 
+Each account has its own Kafka producer. An account that cannot confirm a
+batch keeps its last acknowledged checkpoint; the next account still gets
+its turn within the same task budget. The task reports real account failures
+after the loop. Sync receipts describe only the account and try they belong
+to: an unconfirmed batch has no receipt, not an `ok` receipt. Receipt
+delivery itself is best effort and cannot turn a successful sync into a
+failed one. A receipt is only queued after its account's records are
+confirmed; waiting for receipts happens once, after every account was read,
+bounded by `RECEIPT_WAIT` (10 seconds) and never taken from the reading
+budget. Logs report failure categories, not exception text or session
+contents.
+
 The same person written with from two accounts is two rows in
 `ods.telegram_chats`, one per account; `chat_key` tells them apart, and
 `ods.telegram_messages` carries it too. Starting one account over is
@@ -111,10 +119,36 @@ key from the Secret (`sops unset`); what it already sent stays.
 The session has no end date. It stops working when it is ended in
 Telegram (Settings -> Devices -> *homelab warehouse*), when the account
 logs out of all other sessions, or when Telegram ends it after long
-disuse - which an hourly DAG never is. The DAG then fails with "Telegram
-no longer accepts TELEGRAM_SESSION" (or `TELEGRAM_SESSION_<NAME>`), after
-reading the other accounts. Run step 2 again - with the account's name for
-any but `main` - then 3 and the restart from step 4.
+disuse. If Telegram refuses the saved login, `sync` logs `sync failed
+(auth)` for that account and fails the task after attempting the other
+accounts. Once the refused login is confirmed, run step 2 again for that
+account, then 3 and the scheduler replacement from step 4.
+
+## Checking a stale feed (read-only)
+
+1. In Airflow, open `ingest_telegram` in Grid view. Check the newest run and
+   the last run with a completed `sync`. Read the states and start/end times
+   of **both** `sync` and `photos`. `photos` runs after `sync` even when
+   `sync` fails; without a key it returns without uploading. Neither a green
+   `photos` nor a green DAG proves `sync` succeeded. `photos` still running
+   with `sync` terminal can occupy the only active run slot; it does not
+   prove an upload is in flight. Queued or missing starts call for a check
+   of scheduling or executor state, not a diagnosis of Telegram.
+2. Using an existing authorized warehouse reader, check a recent window of
+   `raw.telegram` **per account**, not just the newest row overall. For
+   `chats` envelopes, compare `extracted_at` with `kafka_ts`; successful
+   reads of nonempty dialog lists publish chat rows even when no one sent a
+   message. If available, match `sync` receipts to the account, run and try:
+   `partial` means work remains; an absent receipt is unknown. Fresh chat
+   rows alone can come from a partial or failed read and do not prove recovery.
+3. In Airflow, check that the `warehouse` DAG's `telegram_chats` model task
+   completed after the raw data arrived. Compare `ods.telegram_chats.extracted_at`
+   by account. New raw rows with older ODS rows point to model lag; older
+   raw rows mean check the `sync` task and its safe failure category before
+   attributing the issue to the source. For each configured account with
+   chats, look for a fresh `ok` sync receipt and advancing raw chat timestamps,
+   then corresponding ODS advancement after the model runs. Without that
+   evidence, recovery is not verified.
 
 ## The photos, into Immich
 
@@ -192,6 +226,13 @@ so a picture deleted in Immich stays deleted. Its progress is the Variable
 `telegram_photos` (`telegram_photos_<name>`); clearing it starts it over
 from that moment, not from the beginning. Run step 2 once more after its
 first run, and the photos sent between the two are caught too.
+
+The photo loop checks its shared 10-minute budget again when a download
+returns. At or past the deadline it discards that temporary file rather
+than starting the Immich upload, and leaves that message for a later run.
+Earlier work is saved after Kafka acknowledges its media records. This is
+a check before starting new work, not an interruption of an in-flight
+request; the separate 15-minute Airflow task timeout still applies.
 
 **6. In the warehouse.** `ads.chat_media` ties each of these pictures to
 its message: the chat and person, when it was sent and which way, the

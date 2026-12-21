@@ -17,7 +17,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from . import core, services
+from . import core, freshness, services
 from .core import ToolError, clip
 from .services import SERVICES, ask, env
 
@@ -64,6 +64,8 @@ async def lab_services() -> str:
     lines += [
         "",
         "Also: warehouse_* tools read the data warehouse (ClickHouse) that collects every service's data; "
+        "warehouse_freshness says whether Telegram, Garmin and Home Assistant synced and whether the warehouse "
+        "rebuilt, from the jobs' receipts and the newest build, and calls anything not proved UNKNOWN; "
         "web_search, web_read and web_download reach the internet; media_download saves video or audio from a link.",
         "",
         "metrics_query asks Prometheus (metrics) one instant or range query and gives compact rows. "
@@ -211,19 +213,26 @@ async def _clickhouse(sql: str) -> dict[str, Any]:
         return {"meta": [{"name": "result"}], "data": [[response.text.strip()]], "rows": 1}
 
 
-def _table(result: dict[str, Any], max_rows: int) -> str:
+def _table(result: dict[str, Any], max_rows: int, cell_width: int = 300) -> str:
     names = [column["name"] for column in result.get("meta", [])]
     rows = result.get("data", [])
-    cell_width, table_width = 300, 30000
+    table_width = 30000
     header = "\t".join(names)
-    if len(header) > table_width:
-        boundary = header.rfind("\t", 0, table_width + 1)
+
+    def cut_header(row_notice: str = "") -> str:
         notice = f"[column names cut at {table_width} characters; select fewer columns]"
+        if row_notice:
+            notice += f"\n{row_notice}"
+        boundary = header.rfind("\t", 0, table_width - len(notice))
         return f"{header[:boundary]}\n{notice}" if boundary > 0 else notice
+
+    if len(header) > table_width:
+        return cut_header(f"[0 of {len(rows)} rows shown because the header exceeded the response budget]" if rows else "")
     lines = [header]
     size, cells_cut = len(header), 0
-    row_notice = ""
-    for shown, row in enumerate(rows[:max_rows]):
+    row_cuts = []
+    budget_cut = False
+    for row in rows[:max_rows]:
         cells = [
             json.dumps(v, ensure_ascii=False) if isinstance(v, (bool, dict, list))
             else "" if v is None else " ".join(str(v).split())
@@ -231,21 +240,33 @@ def _table(result: dict[str, Any], max_rows: int) -> str:
         ]
         line = "\t".join(v if len(v) <= cell_width else v[:cell_width - 1] + "…" for v in cells)
         if size + 1 + len(line) > table_width:
-            row_notice = (f"[output cut after {shown} of {len(rows)} rows at {table_width} characters; "
-                          "add LIMIT/OFFSET, fewer columns or aggregate]")
+            budget_cut = True
             break
         lines.append(line)
         size += 1 + len(line)
-        cells_cut += sum(len(v) > cell_width for v in cells)
-    if cells_cut:
-        label = "cell" if cells_cut == 1 else "cells"
-        lines.append(f"[{cells_cut} {label} cut at {cell_width} characters, marked …; "
-                     "select a substring or a narrower column to read one whole]")
-    if row_notice:
-        lines.append(row_notice)
-    elif len(rows) > max_rows:
-        lines.append(f"[{len(rows) - max_rows} more rows not shown; add LIMIT/OFFSET or aggregate]")
-    return "\n".join(lines)
+        row_cuts.append(sum(len(v) > cell_width for v in cells))
+        cells_cut += row_cuts[-1]
+
+    # Reserve space for the actual notices, counting only cells in rows we keep.
+    while True:
+        shown = len(row_cuts)
+        notices = []
+        if cells_cut:
+            label = "cell" if cells_cut == 1 else "cells"
+            notices.append(f"[{cells_cut} {label} cut at {cell_width} characters, marked …; "
+                           "select a substring or a narrower column to read one whole]")
+        if budget_cut:
+            notices.append(f"[output cut after {shown} of {len(rows)} rows at {table_width} characters; "
+                           "add LIMIT/OFFSET, fewer columns or aggregate]")
+        elif shown < len(rows):
+            notices.append(f"[{len(rows) - shown} more rows not shown; add LIMIT/OFFSET or aggregate]")
+        if size + sum(len(notice) + 1 for notice in notices) <= table_width:
+            return "\n".join(lines + notices)
+        if not shown:
+            return cut_header(notices[-1])
+        size -= len(lines.pop()) + 1
+        cells_cut -= row_cuts.pop()
+        budget_cut = True
 
 
 @tool
@@ -277,10 +298,18 @@ async def warehouse_columns(table: str) -> str:
 
 
 @tool
-async def warehouse_query(sql: str, max_rows: int = 100) -> str:
-    """Run one read-only SQL query (ClickHouse dialect) on the data warehouse and get the rows as tab-separated text. Check warehouse_tables and warehouse_columns first; always use LIMIT or aggregate. Long cells are cut at 300 characters."""
+async def warehouse_query(sql: str, max_rows: int = 100, max_cell: int = 300) -> str:
+    """Run one read-only SQL query (ClickHouse dialect) and get tab-separated rows. Check warehouse_tables and warehouse_columns first; use LIMIT or aggregate. `max_cell` (1–8192, default 300) caps each cell; the entire response is capped at 30,000 characters."""
+    if type(max_cell) is not int or not 1 <= max_cell <= 8192:
+        raise ToolError("max_cell must be an integer from 1 to 8192")
     result = await _clickhouse(sql.strip().rstrip(";"))
-    return _table(result, max(1, min(int(max_rows), 1000)))
+    return _table(result, max(1, min(int(max_rows), 1000)), max_cell)
+
+
+@tool
+async def warehouse_freshness(source: str = "") -> str:
+    """Whether each source synced and whether the warehouse rebuilt, judged against the warehouse's own clock (UTC). `source`: telegram, garmin, homeassistant, warehouse, or empty for all. Each line gives a health (OK, PARTIAL, LATE, STALE, FAILING or UNKNOWN) led by the newest observed try, with the last observed complete success and its age apart, the expected cadence and the newest event and extraction; Home Assistant gives raw and ODS arrival apart. Sync health comes from the jobs' receipts, never from the newest row; anything not proved, including a warehouse that cannot be read, is UNKNOWN, never OK. Two fixed queries; no SQL is taken."""
+    return await freshness.report(_clickhouse, source)
 
 
 # --- the internet ---------------------------------------------------------------
@@ -374,15 +403,88 @@ class _PageFallback(HTMLParser):
         return "\n".join(dict.fromkeys(values))
 
 
+def _web_read_now():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
+async def _web_read_wait(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _web_read_retry_delay(headers: core.httpx.Headers) -> float | None:
+    from datetime import datetime, timedelta, timezone
+
+    ceiling = 5
+    values = headers.get_list("retry-after")
+    if not values:
+        return 1
+    if len(values) != 1:
+        return None
+    value = values[0].strip(" \t")
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0") or "0"
+        return int(digits) if len(digits) == 1 and int(digits) <= ceiling else None
+
+    # HTTP-date (RFC 9110 §5.6.7) includes both obsolete date forms. Match
+    # the entire field so a second value or free text cannot shorten a delay.
+    clock = r"([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    standard = re.fullmatch(r"([A-Za-z]{3}), ([0-9]{2}) ([A-Za-z]{3}) ([0-9]{4}) " + clock + r" GMT", value)
+    old = re.fullmatch(r"([A-Za-z]+), ([0-9]{2})-([A-Za-z]{3})-([0-9]{2}) " + clock + r" GMT", value)
+    asc = re.fullmatch(r"([A-Za-z]{3}) ([A-Za-z]{3}) ([0-9]{2}| [0-9]) " + clock + r" ([0-9]{4})", value)
+    date = standard or old
+    if date:
+        weekday, day, month, year, hour, minute, second = date.groups()
+    elif asc:
+        weekday, month, day, hour, minute, second, year = asc.groups()
+    else:
+        return None
+    now = _web_read_now()
+    try:
+        m = next(i for i, name in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1) if name == month)
+        y, d, hh, mm, ss = map(int, (year, day, hour, minute, second))
+        if old:
+            limit = now.year + 50
+            y += (limit - y) // 100 * 100
+            if y == limit and (m, d, hh, mm, ss) > (now.month, now.day, now.hour, now.minute, now.second):
+                y -= 100
+        when = datetime(y, m, d, hh, mm, min(ss, 59), tzinfo=timezone.utc)
+        expected = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()[when.weekday()]
+        if ss > 60 or weekday != (expected if old else expected[:3]):
+            return None
+        when += timedelta(seconds=(ss == 60))
+    except (ValueError, OverflowError, StopIteration):
+        return None
+    delay = max(0, (when - now).total_seconds())
+    return delay if delay <= ceiling else None
+
+
 @tool
 async def web_read(url: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged. Recovers HTML tables as Markdown when possible."""
-    reply = await core.fetch_public(url, save_binary=False)
+    """Read a web page (or an online PDF) as plain text. Use after web_search to read a result. For long pages call again with `start`. HTML pages with little or no readable text are flagged. Recovers HTML tables as Markdown when possible. HTTP 429/503 may be retried once, respecting a valid Retry-After of up to five seconds."""
+    retried = False
+
+    async def fetch(**kwargs: Any) -> core.Reply:
+        nonlocal retried
+        reply = await core.fetch_public(url, **kwargs)
+        if not retried and reply.status in (429, 503):
+            delay = _web_read_retry_delay(reply.headers)
+            if delay is not None:
+                retried = True
+                if delay:
+                    await _web_read_wait(delay)
+                reply = await core.fetch_public(url, **kwargs)
+        return reply
+
+    reply = await fetch(save_binary=False)
     if not reply.ok:
         raise ToolError(f"the site answered HTTP {reply.status}")
     kind = reply.headers.get("content-type", "").lower()
     if "pdf" in kind or url.lower().split("?")[0].endswith(".pdf"):
-        saved = await core.fetch_public(url, save_as=core.safe_name(url.split("?")[0].rsplit("/", 1)[-1] or "page.pdf"))
+        saved = await fetch(save_as=core.safe_name(url.split("?")[0].rsplit("/", 1)[-1] or "page.pdf"))
+        if not saved.ok or saved.saved is None:
+            raise ToolError(f"the PDF download failed: HTTP {saved.status}")
         return clip(_pdf_text(saved.saved), max_chars, start)
     text = reply.text or ""
     if "html" in kind or "<html" in text[:2000].lower():
@@ -491,13 +593,123 @@ async def notes_search(query: str, limit: int = 8) -> str:
     return "\n".join(lines) if lines else "No documents match."
 
 
+def _notes_headings(markdown: str):
+    """Yield column-zero Outline heading source (level, text, offset)."""
+    fence = ""
+    in_callout = False
+    previous = None
+    for line_match in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", markdown):
+        offset = line_match.start()
+        line = line_match[0].rstrip("\r\n")
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + rf"{{{len(fence)},}}[ \t]*", line):
+                fence = ""
+            continue
+        opening = re.match(r" {0,3}(`{3,}(?!`)(?=[^`]*$)|~{3,})", line)
+        if opening:
+            fence = opening[1]
+            previous = None
+            continue
+        # Fence markers take precedence: `:::` can be code inside a callout.
+        if in_callout:
+            if line.rstrip(" \t") == ":::":
+                in_callout = False
+            continue
+        if re.fullmatch(r":::[A-Za-z]+[ \t]*", line):
+            in_callout, previous = True, None
+            continue
+        # Outline indents list continuations, including nested headings.
+        if not line or line[0] in " \t":
+            previous = None
+            continue
+        atx = re.match(r"(#{1,6})(?:[ \t]+|$)(.*)", line)
+        underline = re.fullmatch(r"(=+|-+)[ \t]*", line)
+        if atx:
+            # Strip a closing run only when separated from the heading text.
+            # Work from the end rather than rescanning runs of whitespace.
+            title = atx[2].rstrip(" \t")
+            bare = title.rstrip("#")
+            if not bare or bare[-1] in " \t":
+                title = bare
+            yield len(atx[1]), title.strip(), offset
+            previous = None
+        elif underline:
+            if previous:
+                title, first_offset = previous
+                yield (1 if underline[1][0] == "=" else 2), title, first_offset
+            previous = None
+        elif (title := line.strip()) and not re.match(r"[><]|[-+*][ \t]|\d+[.)][ \t]", line):
+            previous = (title, offset)
+        else:
+            previous = None
+
+
+def _notes_section(markdown: str, title: str) -> tuple[int, int] | None:
+    selected = None
+    end = len(markdown)
+    for level, heading, offset in _notes_headings(markdown):
+        if selected is not None and level <= selected[0] and end == len(markdown):
+            end = offset
+        if heading == title:
+            if selected is not None:
+                raise ToolError("section is ambiguous; more than one heading has that text")
+            selected = (level, offset)
+    return (selected[1], end) if selected is not None else None
+
+
 @tool
-async def notes_read(id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0) -> str:
-    """Read one wiki document as Markdown, by the id from notes_search."""
-    doc = (await ask("notes", "POST", "/documents.info", json_body={"id": id}))["data"]
+async def notes_read(
+    id: str, max_chars: int = core.DEFAULT_CHARS, start: int = 0, *,
+    find: str | None = None, section: str | None = None, context: int = 200,
+) -> str:
+    """Read a wiki document as Markdown. `find` selects one case-sensitive literal match with up to `context` characters on each side (0–4000); `section` selects one exact column-zero heading and its subtree, ignoring headings in lists, Outline callouts and code fences. Use either selector, not both. Offsets are absolute Unicode character positions in the normal title-plus-body view. Keep the selector when paging within a selection."""
+    if find is not None and (not isinstance(find, str) or not find.strip()):
+        raise ToolError("find must be a non-empty literal passage")
+    if section is not None and (not isinstance(section, str) or not section.strip() or re.search(r"[\r\n]", section)):
+        raise ToolError("section must be non-empty, single-line heading text")
+    if find is not None and section is not None:
+        raise ToolError("use find or section, not both")
+    if type(context) is not int or not 0 <= context <= 4000:
+        raise ToolError("context must be an integer from 0 to 4000")
+    svc = services.get("notes")
+    try:
+        reply = await _notes_request(svc, "/documents.info", {"id": id})
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError("could not read the Outline document") from None
+    if not reply.ok:
+        raise ToolError(f"could not read the Outline document (HTTP {reply.status})")
+    doc = _notes_reply_doc(reply)
+    if not doc:
+        raise ToolError("Outline did not return a complete document")
     link = _notes_link(doc)
-    text = clip(f"# {doc.get('title')}\n\n{doc.get('text', '')}", max_chars, start)
-    return f"Link: {link}\n{text}" if link else text
+    banner = f"Link: {link}\n" if link else ""
+    prefix, body = f"# {doc.get('title')}\n\n", doc.get("text", "")
+    full = prefix + str(body)
+    if (find is not None or section is not None) and not isinstance(body, str):
+        raise ToolError("Outline did not return Markdown text for this document")
+    if find is not None:
+        position = body.find(find)
+        if position < 0:
+            return banner + "[literal passage not found]"
+        if body.find(find, position + 1) >= 0:
+            raise ToolError("find is ambiguous; use a longer literal passage")
+        offset = len(prefix) + position
+        lo = offset - min(context, position)
+        hi = offset + len(find) + context
+        label = "match"
+        # Let the match start on the first page even if context is wider than it.
+        width = max(200, min(int(max_chars), 100_000))
+        if start == 0:
+            lo = max(lo, offset - max(0, width - len(find)) // 2)
+    elif section is not None:
+        bounds = _notes_section(body, section.strip())
+        if bounds is None:
+            return banner + "[section heading not found]"
+        lo, hi = (len(prefix) + index for index in bounds)
+        offset, label = lo, "section"
+    else:
+        return banner + clip(full, max_chars, start)
+    return banner + f"[{label} at start={offset}]\n" + clip(full[:hi], max_chars, max(lo, int(start)))
 
 
 def _notes_text_file(name: str) -> str:
@@ -520,28 +732,130 @@ def _notes_text_file(name: str) -> str:
     return text
 
 
-async def _replace_note_passage(id: str, find: str, text: str) -> str:
+async def _notes_request(svc: services.Service, path: str, body: dict[str, Any]) -> core.Reply:
+    # Fixed Outline paths only. An unexpected binary reply must not write a file.
+    headers = {**svc.headers(), "Accept": "application/json"}
+    return await core.send("POST", svc.url + path, headers=headers, json_body=body, save_binary=False)
+
+
+def _notes_json(reply: core.Reply) -> dict[str, Any]:
+    raw = reply.text or ""
+    if "\ufffd" not in raw and len(raw.encode()) <= core.MAX_TEXT_BYTES:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
+def _notes_reply_doc(reply: core.Reply) -> dict[str, Any]:
+    doc = _notes_json(reply).get("data")
+    return doc if isinstance(doc, dict) else {}
+
+
+def _notes_revision(doc: dict[str, Any]) -> int | None:
+    value = doc.get("revision")
+    return value if type(value) is int and value >= 0 else None
+
+
+def _notes_target(doc: dict[str, Any], requested: str) -> bool:
+    actual, slug = doc.get("id"), doc.get("urlId")
+    if actual == requested:
+        return True
+    if re.fullmatch(_UUID, requested):
+        return isinstance(actual, str) and actual.lower() == requested.lower()
+    # A title change can change the slug prefix but not the URL id.
+    return isinstance(slug, str) and bool(slug) and requested.rsplit("-", 1)[-1] == slug
+
+
+async def _notes_before(svc: services.Service, id: str) -> tuple[str, int]:
     incomplete = "could not read a complete, valid page from Outline; nothing was written"
     try:
-        svc = services.get("notes")
-        reply = await services.call(svc, "POST", "/documents.info", json_body={"id": id})
+        reply = await _notes_request(svc, "/documents.info", {"id": id})
     except (ToolError, ValueError, RecursionError):
         raise ToolError(incomplete) from None
     if not reply.ok:
         raise ToolError(f"could not read the page from Outline (HTTP {reply.status}); nothing was written")
-    try:
-        raw = reply.text or ""
-        # The HTTP reader can stop at its size limit or replace undecodable bytes.
-        if "\ufffd" in raw or len(raw.encode()) > core.MAX_TEXT_BYTES:
-            raise ToolError(incomplete)
-        snapshot = reply.json()
-    except (ToolError, ValueError, RecursionError):
-        raise ToolError(incomplete) from None
-    doc = snapshot.get("data") if isinstance(snapshot, dict) else None
-    before = doc.get("text") if isinstance(doc, dict) else None
-    revision = doc.get("revision") if isinstance(doc, dict) else None
-    if not isinstance(before, str) or type(revision) is not int or revision < 0:
+    doc = _notes_reply_doc(reply)
+    before, revision = doc.get("text"), _notes_revision(doc)
+    if not isinstance(before, str) or revision is None or ("id" in doc and not _notes_target(doc, id)):
         raise ToolError("could not read the page text and revision from Outline; nothing was written")
+    return before, revision
+
+
+async def _notes_save(
+    svc: services.Service, path: str, body: dict[str, Any], *, expected: str | None,
+    operation: str, passage_lengths: tuple[int, int] | None = None, collection_name: str = "",
+) -> str:
+    uncertain = "the write may have taken effect; check the document or collection and do not repeat the write automatically"
+    try:
+        reply = await _notes_request(svc, path, body)
+    except UnicodeEncodeError:
+        raise ToolError("could not encode the edited page as UTF-8; nothing was written") from None
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError(f"Outline did not confirm the {operation}; {uncertain}") from None
+    if reply.status == 409 and _notes_json(reply).get("error") == "document_conflict":
+        raise ToolError("the page was changed by someone while it was being edited; nothing was written. "
+                        "Please read the page again and repeat the edit.")
+    if not reply.ok:
+        if reply.status in {400, 401, 403, 404, 409, 422, 429}:
+            message = f"Outline refused the {operation} (HTTP {reply.status}); nothing was written"
+            if reply.status == 400 and passage_lengths is not None:
+                message += (f". The edited page would be {passage_lengths[1]} characters long; "
+                            "Outline limits the length of a page.")
+            raise ToolError(message)
+        raise ToolError(f"Outline answered HTTP {reply.status} and did not confirm the {operation}; {uncertain}")
+
+    receipt = _notes_reply_doc(reply)
+    title, doc_id = receipt.get("title"), receipt.get("id")
+    if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id or (
+        "id" in body and not _notes_target(receipt, body["id"])
+    ):
+        raise ToolError(f"Outline did not confirm the exact document for the {operation}; {uncertain}")
+
+    if "id" not in body:
+        summary = f"Created {title!r} [id {doc_id}] in {collection_name!r}"
+    else:
+        summary = f"Updated {title!r} [id {doc_id}]"
+    if passage_lengths is not None:
+        summary += f": passage edit ({passage_lengths[0]} -> {passage_lengths[1]} characters requested)"
+
+    try:
+        readback = await _notes_request(svc, "/documents.info", {"id": doc_id})
+        saved = _notes_reply_doc(readback) if readback.ok else {}
+    except (ToolError, ValueError, RecursionError):
+        saved = {}
+    revision = _notes_revision(receipt)
+    saved_revision, saved_text = _notes_revision(saved), saved.get("text")
+    receipt_text = receipt.get("text")
+    if saved.get("id") != doc_id or saved_revision is None or not isinstance(saved_text, str) or not isinstance(saved.get("title"), str):
+        reason = "exact document read-back unavailable"
+        observed = ""
+        if revision is not None and isinstance(receipt_text, str):
+            observed = f" (write response: revision {revision}, length {len(receipt_text)} characters)"
+    else:
+        observed = f" (read-back: revision {saved_revision}, length {len(saved_text)} characters)"
+        if revision is None or not isinstance(receipt_text, str):
+            reason = "write response lacked revision or text"
+        elif (saved_revision != revision or saved_text != receipt_text or saved["title"] != title
+              or ("updatedAt" in receipt and "updatedAt" in saved and saved["updatedAt"] != receipt["updatedAt"])
+              or ("collectionId" in receipt and saved.get("collectionId") != receipt["collectionId"])):
+            reason = "document changed after the write response or no longer matches it"
+        elif ((expected is not None and saved_text != expected)
+              or ("title" in body and saved["title"] != body["title"])
+              or ("collectionId" in body and saved.get("collectionId") != body["collectionId"])):
+            reason = "stored document differed from the requested edit"
+        else:
+            return f"{summary}\n[verified at revision {saved_revision}; saved length {len(saved_text)} characters]"
+    return (f"{summary}\n[verification unavailable: {reason}{observed}; "
+            "check the exact document and do not repeat the write automatically]")
+
+
+async def _replace_note_passage(id: str, find: str, text: str) -> str:
+    svc = services.get("notes")
+    before, revision = await _notes_before(svc, id)
 
     start = before.find(find)
     if start == -1:
@@ -554,39 +868,9 @@ async def _replace_note_passage(id: str, find: str, text: str) -> str:
     if count > 1:
         raise ToolError(f"the passage occurs {count} times; nothing changed. Include more surrounding text until it occurs once.")
     after = before[:start] + text + before[start + len(find):]
-    try:
-        reply = await services.call(svc, "POST", "/documents.update", json_body={
-            "id": id, "text": after, "lastRevision": revision, "editMode": "replace",
-        })
-    except UnicodeEncodeError:
-        raise ToolError("could not encode the edited page as UTF-8; nothing was written") from None
-    except ToolError:
-        raise ToolError("Outline did not confirm the passage edit; read the page again before repeating it") from None
-    if reply.status == 409:
-        try:
-            error = reply.json()
-        except (ToolError, ValueError, RecursionError):
-            error = None
-        if isinstance(error, dict) and error.get("error") == "document_conflict":
-            raise ToolError("the page was changed by someone while it was being edited; nothing was written. "
-                            "Please read the page again and repeat the edit.")
-    if reply.ok:
-        try:
-            answer = reply.json()
-            doc = answer["data"]
-            title, doc_id = doc["title"], doc["id"]
-            if not isinstance(title, str) or not isinstance(doc_id, str) or not doc_id:
-                raise ValueError("missing title or id")
-        except (ToolError, ValueError, KeyError, TypeError, RecursionError):
-            raise ToolError("Outline did not confirm the edited document; read the page again before repeating the edit") from None
-        return f"Updated {title!r} [id {doc_id}]: replaced one passage ({len(before)} -> {len(after)} characters)"
-    if reply.status in {400, 401, 403, 404, 409, 422, 429}:
-        message = f"Outline refused the passage edit (HTTP {reply.status}); nothing was written"
-        if reply.status == 400:
-            message += f". The edited page would be {len(after)} characters long; Outline limits the length of a page."
-        raise ToolError(message)
-    raise ToolError(f"Outline answered HTTP {reply.status} and did not confirm the passage edit; "
-                    "read the page again before repeating it")
+    return await _notes_save(svc, "/documents.update", {
+        "id": id, "text": after, "lastRevision": revision, "editMode": "replace",
+    }, expected=after, operation="passage edit", passage_lengths=(len(before), len(after)))
 
 
 @tool
@@ -606,6 +890,8 @@ async def notes_write(
     Replacing text, with or without `find`, makes Outline rebuild the whole page from Markdown:
     comment anchors, highlight colours, merged table cells and column widths anywhere on the page are lost.
     Use `text_file` instead of `text` to read UTF-8 text from a workspace file.
+    The result marks an edit verified only after exact ID, revision and text read-back.
+    If Outline normalized the edit or the outcome is unclear, inspect it without repeating the write.
     """
     if find == "":
         raise ToolError("find is empty; nothing changed. Leave find out to replace the whole page.")
@@ -621,15 +907,29 @@ async def notes_write(
         if not text.strip():
             raise ToolError("find needs replacement text; to delete a passage, put a neighbouring line into find and repeat it in text")
         return await _replace_note_passage(id, find, text)
+    svc = services.get("notes")
     if id:
         body: dict[str, Any] = {"id": id}
         if title:
             body["title"] = title
+        expected = text or None
         if text:
             body.update(text=text, append=bool(append))
-        doc = (await ask("notes", "POST", "/documents.update", json_body=body))["data"]
-        return f"Updated {doc.get('title')!r} [id {doc.get('id')}]"
-    collections = (await ask("notes", "POST", "/collections.list", json_body={"limit": 100}))["data"]
+            if append:
+                before, revision = await _notes_before(svc, id)
+                body["lastRevision"] = revision
+                expected = before + text
+        return await _notes_save(svc, "/documents.update", body, expected=expected, operation="update")
+    try:
+        catalog = await _notes_request(svc, "/collections.list", {"limit": 100})
+    except (ToolError, ValueError, RecursionError):
+        raise ToolError("could not read Outline collections; nothing was written") from None
+    collections = _notes_json(catalog).get("data") if catalog.ok else None
+    if not isinstance(collections, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not isinstance(entry.get("name"), str)
+        for entry in collections
+    ):
+        raise ToolError("could not read Outline collections; nothing was written")
     wanted = collection.strip().lower()
     match = [c for c in collections if wanted and wanted in (c["id"].lower(), c["name"].lower())]
     if not match:
@@ -637,10 +937,9 @@ async def notes_write(
         raise ToolError(f"say which collection the new document goes in. Collections: {names}")
     if not title:
         raise ToolError("a new document needs a title")
-    doc = (await ask("notes", "POST", "/documents.create", json_body={
+    return await _notes_save(svc, "/documents.create", {
         "title": title, "text": text, "collectionId": match[0]["id"], "publish": True,
-    }))["data"]
-    return f"Created {doc.get('title')!r} [id {doc.get('id')}] in {match[0]['name']!r}"
+    }, expected=text, operation="create", collection_name=match[0]["name"])
 
 
 # --- tasks (Vikunja) --------------------------------------------------------------
@@ -1021,33 +1320,105 @@ async def photos_people(search: str = "", include_unnamed: bool = False, limit: 
     return "\n".join(lines) if lines else "No people match."
 
 
+def _person_face_box(faces: Any, person_id: str) -> tuple[float, str] | None:
+    """The requested person's largest visible face, measured relative to its frame."""
+    if not isinstance(faces, list):
+        return None
+    largest = None
+    for face in faces:
+        person = face.get("person") if isinstance(face, dict) else None
+        if not isinstance(person, dict) or person.get("id") != person_id:
+            continue
+        values = tuple(face.get(field) for field in (
+            "imageWidth", "imageHeight", "boundingBoxX1", "boundingBoxY1", "boundingBoxX2", "boundingBoxY2",
+        ))
+        if any(type(value) is not int for value in values):
+            continue
+        w, h, x1, y1, x2, y2 = values
+        if w <= 0 or h <= 0:
+            continue
+        visible_w = min(w, x2) - max(0, x1)
+        visible_h = min(h, y2) - max(0, y1)
+        if visible_w > 0 and visible_h > 0:
+            fraction = (visible_w * visible_h) / (w * h)
+            if largest is None or fraction > largest[0]:
+                largest = (fraction, f"face {x1},{y1},{x2},{y2} of {w}x{h}")
+    return largest
+
+
 @tool
-async def photos_by_person(person: str, limit: int = 40, page: int = 1) -> str:
-    """The photos one person is in, newest first: each photo's id and where that person's face is, as `face x1,y1,x2,y2 of WIDTHxHEIGHT` in pixels. `person` is a name or an id from photos_people. For the pictures themselves pass the ids to photos_export; `page` gives the next batch."""
+async def photos_by_person(
+    person: str, limit: int = 40, page: int = 1, *,
+    favorite: bool | None = None, media_type: str = "IMAGE", min_face_size: float | None = None,
+    group_duplicates: bool = False,
+) -> str:
+    """List one person's assets newest first, with ids and face boxes. `person` is a name or an id from photos_people. `media_type` defaults to IMAGE; VIDEO, AUDIO and OTHER are accepted. Set `favorite` to true or false for a server-side filter. `min_face_size` is the visible area of that person's box divided by its frame area (0–1); unknown sizes are omitted only when this filter is set. `group_duplicates` keeps the first eligible asset per Immich duplicate group on this page only. Follow `page` even if no assets are shown."""
+    kind = media_type.upper() if isinstance(media_type, str) else ""
+    if kind not in {"IMAGE", "VIDEO", "AUDIO", "OTHER"}:
+        raise ToolError("media_type must be IMAGE, VIDEO, AUDIO or OTHER")
+    if favorite is not None and type(favorite) is not bool:
+        raise ToolError("favorite must be true or false")
+    if min_face_size is not None and (type(min_face_size) not in (int, float) or not 0 <= min_face_size <= 1):
+        raise ToolError("min_face_size must be a number from 0 to 1")
     person_id, name = await _person(person)
-    data = await ask("photos", "POST", "/search/metadata", json_body={
-        "personIds": [person_id], "type": "IMAGE", "size": max(1, min(int(limit), 200)), "page": max(1, int(page)),
-    })
+    query = {"personIds": [person_id], "type": kind, "size": max(1, min(int(limit), 200)), "page": max(1, int(page))}
+    if favorite is not None:
+        query["isFavorite"] = favorite
+    data = await ask("photos", "POST", "/search/metadata", json_body=query)
     found = data.get("assets") or {}
     items = found.get("items") or []
 
-    async def line(asset: dict[str, Any]) -> str:
-        text = f"{asset.get('originalFileName')}  [id {asset.get('id')}]  {str(asset.get('localDateTime'))[:16].replace('T', ' ')}"
+    async def sized(asset: dict[str, Any]) -> tuple[float, str] | None:
+        asset_id = asset.get("id")
+        if not isinstance(asset_id, str) or not asset_id:
+            return None
         try:
-            face = _face(await _faces(asset["id"]), person_id)
+            return _person_face_box(await _faces(asset_id), person_id)
         except ToolError:
-            face = None
-        if face:
-            text += (f"  face {face['boundingBoxX1']},{face['boundingBoxY1']},{face['boundingBoxX2']},{face['boundingBoxY2']}"
-                     f" of {face['imageWidth']}x{face['imageHeight']}")
-        return text
+            return None
 
-    lines = await _each(items, line, 8)
-    if not lines:
-        return f"No photos of {name or person}."
-    if found.get("nextPage"):
-        lines.append(f"[more: call again with page={found['nextPage']}]")
-    return f"{len(items)} photos of {name or person_id}:\n" + "\n".join(lines)
+    lines = []
+    small = missing = grouped = 0
+    seen_groups = set()
+    for asset, face in zip(items, await _each(items, sized, 8)):
+        if min_face_size is not None:
+            if face is None:
+                missing += 1
+                continue
+            if face[0] < min_face_size:
+                small += 1
+                continue
+        group = asset.get("duplicateId")
+        group = group if isinstance(group, str) and group else None
+        if group_duplicates and group is not None:
+            if group in seen_groups:
+                grouped += 1
+                continue
+            seen_groups.add(group)
+        text = f"{asset.get('originalFileName')}  [id {asset.get('id')}]  {str(asset.get('localDateTime'))[:16].replace('T', ' ')}"
+        if face:
+            text += f"  {face[1]} ({face[0]:.2%} of frame)"
+        else:
+            text += "  [face data unavailable]"
+        if group is not None:
+            text += f"  [duplicate group {group}]"
+        lines.append(text)
+    next_page = found.get("nextPage")
+    noun = "photos" if kind == "IMAGE" else f"{kind} assets"
+    if not items and not next_page:
+        return f"No {noun} of {name or person}."
+    if min_face_size is not None or group_duplicates or not items:
+        heading = f"{len(lines)} of {len(items)} {noun} of {name or person_id} on this page:"
+    else:
+        heading = f"{len(items)} {noun} of {name or person_id}:"
+    omissions = [f"{count} {reason}" for count, reason in (
+        (small, "below minimum face size"), (missing, "without usable face data"), (grouped, "grouped on this page"),
+    ) if count]
+    if omissions:
+        lines.append("[omitted: " + "; ".join(omissions) + "]")
+    if next_page:
+        lines.append(f"[more: call again with page={next_page}]")
+    return "\n".join([heading, *lines])
 
 
 def _crop_face(source: Any, face: dict[str, Any], margin: float) -> bytes:

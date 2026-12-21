@@ -19,6 +19,8 @@ This page is about the code.
 | `lab_mcp/knowledge.py` | the four read-only knowledge tools and their fixed-origin client; registered only with the approved `KNOWLEDGE_URL` and a valid `KNOWLEDGE_TOKEN` |
 | `lab_mcp/models.py` | the model library tools on Manyfold: `models_search`, `models_get`, `models_save`, `models_verify`, `models_preview` |
 | `lab_mcp/packages.py` | `models_package_save` and `models_package_verify`: one design saved to Manyfold as a package that a manifest pins by sha256 ([`packages.md`](packages.md)) |
+| `lab_mcp/package_import.py` | the checks behind importing an existing STL or 3MF with a provenance record through `models_package_save` ([`packages.md`](packages.md#importing-an-existing-stl-or-3mf)) |
+| `lab_mcp/freshness.py` | `warehouse_freshness`'s report: two fixed queries and the judgement of each source's sync and the warehouse build ([`pipelines/freshness.md`](../../pipelines/freshness.md)) |
 | `lab_mcp/metrics.py` | `metrics_query`: one PromQL query to Prometheus, as compact rows |
 | `lab_mcp/wiki.py` | `notes_backlinks` and `notes_archive` on Outline |
 | `lab_mcp/inspection.py` | `files_inspect`: a workspace file's size and SHA-256, and every member of a ZIP or 3MF read in full |
@@ -83,6 +85,90 @@ tables built by JavaScript. Complex spans, nested tables and multiple
 header rows may not retain their original layout or header relationships.
 When the reader view finds no text, the plain-text fallback is returned
 without reconstructed tables.
+
+## 0.5.0
+
+Adds one tool and extends eight, removing nothing: every earlier argument
+keeps its name and default.
+
+| Tool | Takes | Gives |
+|---|---|---|
+| `warehouse_freshness` (new) | `source`: `telegram`, `garmin`, `homeassistant`, `warehouse`, or empty (default) for all | as of the warehouse's clock (UTC), the build's health and each source's: `OK`, `PARTIAL`, `LATE`, `STALE`, `FAILING` or `UNKNOWN`, led by the newest observed try, with the last observed complete success and its age apart, the cadence, the newest event and extraction, Home Assistant's raw and ODS arrival apart, and warnings |
+| `warehouse_query` | new `max_cell` (integer 1–8192, default 300) | an over-budget header now also says how many rows it left out |
+| `notes_read` | new `find` or `section`, and `context` (0–4000, default 200) | one literal passage or one heading's subtree, with its offset in the normal view |
+| `notes_write` | unchanged | after the write, a read-back of the exact document: `[verified at revision N; saved length L characters]`, or why it could not be verified and not to repeat the write |
+| `web_read` | unchanged | at most one retry on HTTP 429 or 503, honouring `Retry-After` up to 5 seconds |
+| `photos_by_person` | new `favorite`, `media_type`, `min_face_size`, `group_duplicates` | Immich filters, a minimum face size and duplicate marks, with omissions counted |
+| `models_package_save` | new last argument `provenance` | imports one existing STL or 3MF with a provenance record instead of source, under the same two switches |
+| `knowledge_search`, `knowledge_retrieve` | new `view` (`hits`, the default, `context` or `timeline`) and `document` (a hit's `source` and `id`) | the same ranked passages, narrowed to one document or grouped by document or by last edit; without the new arguments the reply is unchanged |
+
+The read changes are in [`reading.md`](reading.md), the knowledge views in
+[`knowledge-views.md`](knowledge-views.md), imports in
+[`packages.md`](packages.md#importing-an-existing-stl-or-3mf), and the
+freshness evidence and judgement in
+[`pipelines/freshness.md`](../../pipelines/freshness.md). The knowledge
+tools stay behind the same `KNOWLEDGE_URL` switch and keep their defaults
+and read-only marks, so the tool counts in
+[the cluster README](../../clusters/lab/lab-mcp/README.md) do not change
+with them.
+`warehouse_freshness` sends two fixed queries through the warehouse's own
+client and user; the caller picks a source and never sends SQL. Its
+`source` is logged by length only: the tool takes any string and refuses
+one outside its list itself, after the log line's arguments are taken, so
+free text would otherwise reach the logs. `notes_read`'s `section` is now
+logged by length, like `find` and `text`.
+
+Limits:
+
+- **Unknown until deployed.** The evidence comes from the sync receipts
+  and `ods.source_freshness`, which ship in the same change but outside
+  this image. Until the jobs have sent receipts and the warehouse has built
+  that model, the report says `UNKNOWN`: for a source with no receipts, or
+  for everything while the table does not exist (ClickHouse refuses the
+  query; its reply is not shown). None of this release has been run
+  against the lab: Outline's read-back, the Immich filters and the
+  freshness evidence are checked only against stand-ins and upstream
+  documentation.
+- **No history of its own.** `warehouse_freshness` answers when called. It
+  runs on no schedule, stores nothing and raises no alert; the past tries it
+  reads are in `ods.source_syncs` (35 days).
+- **A note write is checked once.** The read-back cannot see unsaved
+  browser edits, and no write is ever retried.
+- **The gateway lists tools once.** Hermes reads the tool list when its
+  gateway starts. Once the 0.5.0 pod is ready, restart the Hermes gateway,
+  or the agent keeps the 0.4.0 list: no `warehouse_freshness` and none of
+  the new arguments.
+
+Release order: `VERSION` and the Deployment's tag change in one commit, as
+before. After the merge the image workflow tests the image and pushes
+`ghcr.io/baakhoff/lab-mcp:0.5.0` only if the tests pass, while Flux applies
+the new tag. Until the tag exists the new pod cannot pull it, and the
+rollout keeps the 0.4.0 pod serving: the Deployment's default rolling
+update adds the new pod before it removes the old one, the new pod must pass
+its readiness check first, and both volumes are `emptyDir`, so the two pods
+can run side by side.
+
+Rollback never changes only the version numbers:
+
+- **The first build fails its tests.** No tag is pushed, the new pod cannot
+  pull its image, and the 0.4.0 pod keeps serving. Leave it in place and
+  land a fix as a new change. Reverting `VERSION` and the tag without the
+  code is not a rollback: a `VERSION` change on `main` starts the workflow,
+  which builds the current source and, if its tests pass, pushes it as
+  `0.4.0` over the image that is serving.
+- **After 0.5.0 is published.** The CVE scan runs after the push: a red
+  scan fails the run but cannot hold the tag back, so the cluster may
+  already run 0.5.0. Pointing the Deployment's tag back at `0.4.0` alone
+  is not a rollback either: the manifest tests require the tag to equal
+  `VERSION`, so that change fails them. Recovery is a separately approved
+  change that publishes known-good code under a new matching release: the
+  known-good source with `VERSION` and the Deployment's tag set together to
+  a new number (for example `0.5.1`), tested and pushed by the workflow
+  like any release.
+
+The workflow pushes over an existing tag, so never publish changed code
+under a number already released, and 0.5.0 must not be published before
+this merge.
 
 ## 0.4.0
 
@@ -412,6 +498,20 @@ and checks that no line holds a geometry result's name or job prefix.
 `tests/test_knowledge.py` runs the MCP server and a synthetic knowledge API
 on loopback. It checks strict arguments and replies, authentication, fixed
 routing, time and size limits, and content-free server logs.
+
+`tests/test_freshness.py` checks the freshness report on replies shaped like
+ClickHouse's. `tests/test_warehouse_freshness.py` runs `warehouse_freshness`
+against a ClickHouse stand-in on loopback, alone and through both clients on
+the real app: the two fixed queries; failing, partial and missing evidence;
+and a refused, unreadable, unreachable or unconfigured warehouse, each
+UNKNOWN, with none of a refusal's reply shown. The `tests/test_read_*.py`
+files cover the 0.5.0 read changes
+([`reading.md`](reading.md)) against loopback stand-ins, through both
+clients in `tests/test_read_mcp_wire.py`. `tests/test_private_logs.py`
+serves the real app and checks, through both clients, that note selectors,
+written note text, package provenance, a refused `warehouse_freshness`
+source and rejected arguments stay out of lab-mcp's log lines and the SDK's
+log records, while the document id and the error message stay.
 
 `manifest-tests/` reads the geometry worker's manifests, lab-mcp's
 Deployment and NetworkPolicy, the runbook, the decision record and the

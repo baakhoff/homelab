@@ -50,6 +50,7 @@ import sys  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sensitive import mask_record  # noqa: E402
+from sync_receipts import Receipts, try_number  # noqa: E402
 
 KAFKA_BOOTSTRAP = "kafka.data.svc.cluster.local:9092"
 TOPIC = "raw.garmin"
@@ -229,6 +230,80 @@ def _activities(g: _Garmin, raw: _Raw, start: date, end: date) -> None:
         raw.send("activities", str(a["activityId"]), a)
 
 
+def _sync_run(run_id: str, attempt: int | None) -> None:
+    """One run: the recent days, a snapshot, then the history in portions.
+    Its sync receipt (sync_receipts.py) goes out however it ends: `ok` only
+    once everything read was delivered and the tokens were saved."""
+    from garminconnect import GarminConnectTooManyRequestsError
+
+    raw = _Raw(run_id)
+    receipts = Receipts(raw._producer, TOPIC, "garmin", run_id, raw._extracted_at, attempt)
+    began, status, error, g = datetime.now(timezone.utc), "failed", None, None
+    today = began.date()
+    try:
+        # Inside the try, so an unreadable place is a failed receipt too.
+        state = Variable.get(BACKFILL, default=None, deserialize_json=True) or {
+            "next": (today - timedelta(days=DAYS_AGAIN)).isoformat(), "empty": 0,
+        }
+        g = _Garmin()
+        # The recent days, every run.
+        for i in range(DAYS_AGAIN + 1):
+            _day(g, raw, today - timedelta(days=i))
+        _activities(g, raw, today - timedelta(days=DAYS_AGAIN + 3), today)
+        for endpoint, fn in SNAPSHOTS.items():
+            answer = g.call(fn)
+            items = answer if isinstance(answer, list) else [answer] if answer else []
+            for i, item in enumerate(items):
+                rid = str(item.get("id") or item.get("deviceId") or item.get("badgeId")
+                          or item.get("workoutId") or item.get("typeId") or i) \
+                    if isinstance(item, dict) else str(i)
+                raw.send(f"snapshot/{endpoint}", rid, item)
+        raw.flush()
+
+        # The history, newest first, a month of activities at a time.
+        deadline = time.monotonic() + BUDGET
+        while not state.get("done") and time.monotonic() < deadline:
+            d = date.fromisoformat(state["next"])
+            if d < OLDEST or state["empty"] >= EMPTY_DAYS:
+                state["done"] = True
+                print(f"history: read back to {d}; recent days only from now on")
+                break
+            state["empty"] = 0 if _day(g, raw, d) else state["empty"] + 1
+            if d.day == 1:
+                _activities(g, raw, d, (d + timedelta(days=32)).replace(day=1) - timedelta(days=1))
+            state["next"] = (d - timedelta(days=1)).isoformat()
+            # Each week's place is saved once Kafka has the week.
+            if d.weekday() == 0:
+                raw.flush()
+                Variable.set(BACKFILL, state, serialize_json=True)
+        raw.flush()
+        Variable.set(BACKFILL, state, serialize_json=True)
+        if not state.get("done"):
+            print(f"history: at {state['next']}, the next run carries on")
+        status = "ok"
+    except GarminConnectTooManyRequestsError as e:
+        # What is in Kafka stays; the place saved last week-boundary
+        # makes the next run read at most a week again.
+        error = e
+        raw.flush()
+        raise RuntimeError("Garmin says too many requests - the next run carries on")
+    except Exception as e:
+        error = e
+        raise
+    finally:
+        try:
+            if g is not None:
+                g.save()
+        except Exception as e:
+            status, error = "failed", e
+            raise
+        finally:
+            for endpoint, n in sorted(raw.counts.items()):
+                print(f"garmin/{endpoint}: {n} records to {TOPIC}")
+            receipts.send("", status, began, sum(raw.counts.values()), error)
+            receipts.flush()
+
+
 @dag(
     dag_id="ingest_garmin",
     description="Garmin Connect into raw.garmin: recent days, the history in portions, a snapshot",
@@ -247,57 +322,8 @@ def ingest_garmin():
     def sync() -> None:
         from airflow.sdk import get_current_context
 
-        from garminconnect import GarminConnectTooManyRequestsError
-
-        g, raw = _Garmin(), _Raw(get_current_context()["run_id"])
-        today = datetime.now(timezone.utc).date()
-        state = Variable.get(BACKFILL, default=None, deserialize_json=True) or {
-            "next": (today - timedelta(days=DAYS_AGAIN)).isoformat(), "empty": 0,
-        }
-        try:
-            # The recent days, every run.
-            for i in range(DAYS_AGAIN + 1):
-                _day(g, raw, today - timedelta(days=i))
-            _activities(g, raw, today - timedelta(days=DAYS_AGAIN + 3), today)
-            for endpoint, fn in SNAPSHOTS.items():
-                answer = g.call(fn)
-                items = answer if isinstance(answer, list) else [answer] if answer else []
-                for i, item in enumerate(items):
-                    rid = str(item.get("id") or item.get("deviceId") or item.get("badgeId")
-                              or item.get("workoutId") or item.get("typeId") or i) \
-                        if isinstance(item, dict) else str(i)
-                    raw.send(f"snapshot/{endpoint}", rid, item)
-            raw.flush()
-
-            # The history, newest first, a month of activities at a time.
-            deadline = time.monotonic() + BUDGET
-            while not state.get("done") and time.monotonic() < deadline:
-                d = date.fromisoformat(state["next"])
-                if d < OLDEST or state["empty"] >= EMPTY_DAYS:
-                    state["done"] = True
-                    print(f"history: read back to {d}; recent days only from now on")
-                    break
-                state["empty"] = 0 if _day(g, raw, d) else state["empty"] + 1
-                if d.day == 1:
-                    _activities(g, raw, d, (d + timedelta(days=32)).replace(day=1) - timedelta(days=1))
-                state["next"] = (d - timedelta(days=1)).isoformat()
-                # Each week's place is saved once Kafka has the week.
-                if d.weekday() == 0:
-                    raw.flush()
-                    Variable.set(BACKFILL, state, serialize_json=True)
-            raw.flush()
-            Variable.set(BACKFILL, state, serialize_json=True)
-            if not state.get("done"):
-                print(f"history: at {state['next']}, the next run carries on")
-        except GarminConnectTooManyRequestsError:
-            # What is in Kafka stays; the place saved last week-boundary
-            # makes the next run read at most a week again.
-            raw.flush()
-            raise RuntimeError("Garmin says too many requests - the next run carries on")
-        finally:
-            g.save()
-            for endpoint, n in sorted(raw.counts.items()):
-                print(f"garmin/{endpoint}: {n} records to {TOPIC}")
+        context = get_current_context()
+        _sync_run(context["run_id"], try_number(context))
 
     sync()
 

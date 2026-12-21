@@ -26,6 +26,19 @@ list or details are incomplete or disagree stops it too. A raw HEAD that
 answers 404 is never taken as proof that a name is free, because a listed
 file whose bytes are missing answers 404 as well.
 
+An existing .stl or .3mf that has no editable source can be imported as a
+package of its own format (lab-mcp.package-import/1): a provenance record
+takes the place of the source, and the package holds exactly that one file
+as its export. The record states the original address, author and license as
+given and pins the file by sha256; only that sha256 is checked, the address is
+never fetched. Callers must give the already-public address of the published
+original, without credentials: a plain address is checked for form only, and
+nothing asserts authorship, license or that the preview shows the model. The
+file's bytes are kept as they are, so the manifest gives units "as-file" (an
+STL has none, a 3MF declares its own), never mm. The checks are in
+package_import.py. Everything else, from the name checks to the manifest
+written last, is the same path as for a design.
+
 Limit: no check made before writing can exclude another writer adding such
 a name between the check and the attach. The 32 random bits in each revision
 make that unlikely, not impossible, and verification reports what Manyfold
@@ -35,6 +48,7 @@ retried: it is settled by reading back, or reported as UNKNOWN or PENDING.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -50,7 +64,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import core, models, services
+from . import core, models, package_import, services
 from .core import ToolError
 from .sculta import _note, heavy_call
 
@@ -71,6 +85,10 @@ _FIXED = {"source": "source.txt", "params": "params.txt", "qa": "qa.txt", "previ
 _MANIFEST = "manifest.txt"
 _RESERVED = {"source", "params", "qa", "preview", "manifest"}
 _ROLES = ("source", "params", "qa", "preview", "export")
+# An import (package_import.FORMAT): a provenance record instead of the source, and one .stl or .3mf.
+_IMPORT_FIXED = {"provenance": "provenance.txt", "params": "params.txt", "qa": "qa.txt", "preview": "preview.png"}
+_IMPORT_ROLES = ("provenance", "params", "qa", "preview", "export")
+_IMPORT_RESERVED = _RESERVED | {"provenance"}
 _LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
 PACKAGE_FILE = re.compile(
     rf"^(?P<stem>{_LABEL})\.(?P<rev>p\d{{8}}T\d{{6}}Z-[0-9a-f]{{8}})\.(?P<label>{_LABEL})\.(?P<ext>[a-z0-9]{{1,4}})$"
@@ -390,10 +408,11 @@ async def _create(token: str, name: str, files: list[dict[str, str]], tags: list
     return model_id
 
 
-def _manifest(model_id: str, rev: str, name: str, stem: str, parts: list[models._Part]) -> bytes:
+def _manifest(model_id: str, rev: str, name: str, stem: str, parts: list[models._Part], fmt: str = FORMAT) -> bytes:
     files = [{"role": part.role, "name": part.filename, "bytes": len(part.data), "sha256": part.sha} for part in parts]
+    units = package_import.UNITS if fmt == package_import.FORMAT else UNITS  # an import keeps the file's own units
     return _canonical({
-        "format": FORMAT, "model": model_id, "revision": rev, "name": name, "stem": stem, "units": UNITS, "files": files,
+        "format": fmt, "model": model_id, "revision": rev, "name": name, "stem": stem, "units": units, "files": files,
     })
 
 
@@ -406,8 +425,9 @@ async def models_package_save(
     qa: dict[str, Any] | None = None,
     model_id: str = "",
     tags: list[str] | str | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> str:
-    """Save a design into the 3D model library (Manyfold) as one package under new unique names: the editable source (text: Sculta code, a geometry recipe as JSON, ...), params and qa (JSON objects, e.g. the parameters used and inspection results), preview (a workspace PNG) and exports (1 to 8 workspace files: .3mf .stl .step .stp .obj .glb .ply), plus a manifest that pins every file by sha256. Without model_id it makes a new model called `name`; with model_id it adds the package to that model, after checking that none of its files would be replaced. Every file is read back before the manifest is written, and the package counts only once the manifest and every file it lists read back exactly. No check before writing can exclude another writer adding the same names at the same moment. A write whose outcome is unclear is never repeated. Off unless the server has MANYFOLD_PACKAGE_SAVE_ENABLED=true and MANYFOLD_SAVE_ENABLED=true."""
+    """Save a design into the 3D model library (Manyfold) as one package under new unique names: the editable source (text: Sculta code, a geometry recipe as JSON, ...), params and qa (JSON objects, e.g. the parameters used and inspection results), preview (a workspace PNG) and exports (1 to 8 workspace files: .3mf .stl .step .stp .obj .glb .ply), plus a manifest that pins every file by sha256. Without model_id it makes a new model called `name`; with model_id it adds the package to that model, after checking that none of its files would be replaced. Every file is read back before the manifest is written, and the package counts only once the manifest and every file it lists read back exactly. No check before writing can exclude another writer adding the same names at the same moment. A write whose outcome is unclear is never repeated. To import an existing .stl or .3mf that has no editable source, give source="" and provenance={"original_url", "author", "license", "original_sha256"} with exactly one file in exports: the file must be a complete STL or 3MF whose sha256 is original_sha256, and the preview a real picture of at least 64 px a side. The package then keeps a provenance record instead of the source; it says that only the sha256 was checked, the address is never fetched, and author and license are recorded as given. original_url must be the already-public address of the published original, without credentials; nothing asserts authorship, license or that the preview shows the model. The file is kept byte for byte, so the manifest gives units "as-file", never mm. Off unless the server has MANYFOLD_PACKAGE_SAVE_ENABLED=true and MANYFOLD_SAVE_ENABLED=true."""
     if not _enabled():
         _note(failure_kind="disabled")
         raise ToolError(
@@ -415,7 +435,9 @@ async def models_package_save(
             "and MANYFOLD_SAVE_ENABLED=true, and an API app allowed read, write and upload; see "
             f"{models.SETUP}. Nothing was saved."
         )
-    return await _save_package(name, source, preview, exports, params, qa, model_id, tags)
+    if provenance is None or provenance == {}:
+        return await _save_package(name, source, preview, exports, params, qa, model_id, tags)
+    return await _save_import(name, source, preview, exports, params, qa, model_id, tags, provenance)
 
 
 @heavy_call
@@ -447,8 +469,93 @@ async def _save_package(
     ]
     if sum(len(part.data) for part in parts) > MAX_PACKAGE_BYTES:
         raise ToolError(f"the package is larger than {models._size(MAX_PACKAGE_BYTES)}; nothing was saved")
-    manifest_name = prefix + _MANIFEST
+    return await _write(name, model_id, tag_list, rev, stem, parts, FORMAT)
 
+
+def _import_name(exports: Any) -> tuple[str, str, str]:
+    """(workspace name, label, extension) of the one .stl or .3mf an import takes, checked without reading it."""
+    listed = [exports] if isinstance(exports, str) else exports if isinstance(exports, list) else None
+    if not listed or len(listed) != 1 or not isinstance(listed[0], str):
+        raise ToolError(
+            "with provenance, exports must name exactly one file from the workspace: the .stl or .3mf being "
+            "imported; nothing was saved"
+        )
+    name = listed[0]
+    try:
+        plain = core.safe_name(name)
+    except ToolError:
+        plain = ""
+    if plain != name:
+        raise ToolError(f"the export must be the plain name of a file in the workspace, not {name[:120]!r}; nothing was saved")
+    base, dot, ext = name.rpartition(".")
+    ext = ext.lower()
+    if not dot or not base or ext not in package_import.EXTENSIONS:
+        raise ToolError(f"an import takes exactly one .stl or .3mf file, not {name!r}; nothing was saved")
+    label = _label(base)
+    return name, f"export-{label}" if label in _IMPORT_RESERVED else label, ext
+
+
+@heavy_call
+async def _save_import(
+    name: str, source: Any, preview: str, exports: Any, params: Any, qa: Any, model_id: str, tags: Any, provenance: Any,
+) -> str:
+    """An existing .stl or .3mf as a package with a provenance record instead of editable source."""
+    name = _check_name(name)
+    if source != "":
+        raise ToolError(
+            "give either source (a design package) or provenance (an existing .stl or .3mf imported without "
+            "editable source), not both: with provenance, source must be empty; nothing was saved"
+        )
+    given = package_import.check_provenance(provenance)
+    params_data = _metadata(params, "params", MAX_PARAMS_BYTES)
+    qa_data = _metadata(qa, "qa", MAX_QA_BYTES)
+    model_id = models._check_id(model_id) if str(model_id or "").strip() else ""
+    tag_list = models._tag_list(tags)
+    if model_id and tag_list:
+        raise ToolError("tags can only be given for a new model (without model_id); nothing was saved")
+    file, label, ext = _import_name(exports)
+    budget = MAX_PACKAGE_BYTES - len(params_data) - len(qa_data) - package_import.MAX_RECORD_BYTES
+    data = _workspace_bytes(file, budget)  # read once: these very bytes are checked, pinned and uploaded
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != given["original_sha256"]:
+        raise ToolError(
+            f"provenance original_sha256 does not match {file!r} (its sha256 is {digest}); nothing was saved"
+        )
+    try:
+        described = await asyncio.to_thread(package_import.check_model, ext, data)
+    except ToolError as exc:
+        raise ToolError(f"{file!r} is {exc}; nothing was saved")
+    try:
+        shown_preview, _ = await models._incoming_preview(preview)
+        await asyncio.to_thread(package_import.check_preview, shown_preview.data)
+    except ToolError as exc:
+        raise ToolError(f"preview: {exc}; nothing was saved")
+
+    rev, stem = _package_tag(), models._stem(name)
+    prefix = f"{stem}.{rev}."
+    export_name = f"{prefix}{label}.{ext}"
+    parts = [
+        models._Part("provenance", prefix + _IMPORT_FIXED["provenance"], package_import.record(given, export_name, data)),
+        models._Part("params", prefix + _IMPORT_FIXED["params"], params_data),
+        models._Part("qa", prefix + _IMPORT_FIXED["qa"], qa_data),
+        models._Part("preview", prefix + _IMPORT_FIXED["preview"], shown_preview.data),
+        models._Part("export", export_name, data),
+    ]
+    if sum(len(part.data) for part in parts) > MAX_PACKAGE_BYTES:
+        raise ToolError(f"the package is larger than {models._size(MAX_PACKAGE_BYTES)}; nothing was saved")
+    imported = (
+        f"It holds an existing .{ext} file imported with provenance instead of editable source ({described}). "
+        f'Its manifest gives units "{package_import.UNITS}": the file\'s own, never converted or relabeled.'
+    )
+    return await _write(name, model_id, tag_list, rev, stem, parts, package_import.FORMAT, imported)
+
+
+async def _write(
+    name: str, model_id: str, tag_list: list[str], rev: str, stem: str, parts: list[models._Part], fmt: str,
+    imported: str = "",
+) -> str:
+    """Upload, attach and read back the content files; then the manifest, last; then check the whole package."""
+    manifest_name = f"{stem}.{rev}.{_MANIFEST}"
     await services._manyfold_headers()  # reading back must work before anything is written
     shown_name = name
     if model_id:
@@ -499,7 +606,7 @@ async def _save_package(
             "separate package under new names, not a repeat or completion of this one.",
         ]))
 
-    manifest = models._Part("manifest", manifest_name, _manifest(model_id, rev, name, stem, parts))
+    manifest = models._Part("manifest", manifest_name, _manifest(model_id, rev, name, stem, parts, fmt))
     call = _verify_call(model_id, rev, manifest.sha)
     try:
         upload = await models._upload(token, manifest)
@@ -546,7 +653,7 @@ async def _save_package(
             f"read-only check could not read the model ({exc}), so it does not count yet. This save sent no delete "
             f"or replace request, and nothing was sent again. Check with this call, which only reads: {call}"
         )
-    checks = await _package_checks(model_id, model, rev, manifest.sha)
+    checks, found = await _package_checks(model_id, model, rev, manifest.sha)
     ok, report = _report(f"package {rev} of model {shown}", checks, call)
     if not ok:
         raise ToolError(
@@ -556,13 +663,24 @@ async def _save_package(
         )
     source_ref = checks[1].file_id or checks[1].filename
     lines = [f"Saved package {rev} {'as a new model' if new else 'added to the existing model'} {shown}."]
+    lines += [imported] if imported else []
     link = str(model.get("@id") or "")
     if link:
         lines.append(f"Link: {link}")
     lines += notes
     lines.append("The manifest and every file it lists were read back from Manyfold and match:")
     lines += [models._check_line(check) for check in checks]
+    if found:
+        lines.append(package_import.summary(found))
     lines.append(f"Manifest sha256 {manifest.sha}. Check the package again at any time (it only reads): {call}")
+    if found:
+        export = next(check for check in checks if check.label == "export")
+        lines.append(
+            f'models_get(model_id="{model_id}", file="{export.file_id or export.filename}") gives the imported file; '
+            f'it has no editable source. models_package_save with model_id="{model_id}" adds the next package. The '
+            "preview is attached, not selected as the cover; models_preview selects one."
+        )
+        return "\n".join(lines)
     lines.append(
         f'To edit: models_get(model_id="{model_id}", file="{source_ref}") gives the exact source; models_package_save '
         f'with model_id="{model_id}" adds the next package. The preview is attached, not selected as the cover; '
@@ -585,8 +703,16 @@ def _parse_manifest(data: bytes, model_id: str, rev: str, stem: str) -> tuple[li
         return [], "it does not have exactly the manifest's fields"
     if canonical != data:
         return [], "it is not in the manifest's canonical form"
-    if found["format"] != FORMAT or found["units"] != UNITS:
-        return [], f"its format is not {FORMAT} in {UNITS}"
+    if (found["format"], found["units"]) not in ((FORMAT, UNITS), (package_import.FORMAT, package_import.UNITS)):
+        return [], (
+            f"its format is not {FORMAT} in {UNITS} or {package_import.FORMAT} in units {package_import.UNITS!r}"
+        )
+    imported = found["format"] == package_import.FORMAT
+    fixed = _IMPORT_FIXED if imported else _FIXED
+    known_roles = _IMPORT_ROLES if imported else _ROLES
+    reserved = _IMPORT_RESERVED if imported else _RESERVED
+    extensions = package_import.EXTENSIONS if imported else EXPORT_EXTENSIONS
+    most = 1 if imported else MAX_EXPORTS
     if found["model"] != model_id:
         named = found["model"] if isinstance(found["model"], str) and models._ID.fullmatch(found["model"]) else "?"
         return [], f"it names model {named}"
@@ -601,35 +727,46 @@ def _parse_manifest(data: bytes, model_id: str, rev: str, stem: str) -> tuple[li
         role, name, size, digest = entry["role"], entry["name"], entry["bytes"], entry["sha256"]
         match = PACKAGE_FILE.fullmatch(name) if isinstance(name, str) else None
         if (
-            role not in _ROLES or not match or match["stem"] != stem or match["rev"] != rev
+            role not in known_roles or not match or match["stem"] != stem or match["rev"] != rev
             or type(size) is not int or size < 1 or not isinstance(digest, str) or not _SHA256.fullmatch(digest)
         ):
             return [], "a file entry is malformed or names a file outside this package"
         suffix = f"{match['label']}.{match['ext']}"
         if role == "export":
-            if match["label"] in _RESERVED or match["ext"] not in EXPORT_EXTENSIONS:
+            if match["label"] in reserved or match["ext"] not in extensions:
                 return [], f"export {name} is not of a supported type"
-        elif suffix != _FIXED[role]:
+        elif suffix != fixed[role]:
             return [], f"the {role} entry names {name}"
+        if role == "provenance" and size > package_import.MAX_RECORD_BYTES:
+            return [], f"its provenance record is listed as larger than {models._size(package_import.MAX_RECORD_BYTES)}"
         if name.casefold() in seen:
             return [], "it lists a file twice"
         seen.add(name.casefold())
         roles[role] += 1
         total += size
-    if any(roles[role] != 1 for role in _FIXED) or not 1 <= roles["export"] <= MAX_EXPORTS or total > MAX_PACKAGE_BYTES:
+    if any(roles[role] != 1 for role in fixed) or not 1 <= roles["export"] <= most or total > MAX_PACKAGE_BYTES:
+        if imported:
+            return [], "it does not list one provenance record, params, qa, preview and one .stl or .3mf export"
         return [], f"it does not list one source, params, qa and preview and 1 to {MAX_EXPORTS} exports"
     return entries, ""
 
 
 async def _read_manifest(model_id: str, check: models._Check, counts: Counter[str]) -> bytes:
     """The manifest's bytes, read once by exact name; sets the check's state."""
+    return await _read_exact(
+        model_id, check, counts, MAX_MANIFEST_BYTES, f"larger than the {models._size(MAX_MANIFEST_BYTES)} a manifest may be",
+    )
+
+
+async def _read_exact(model_id: str, check: models._Check, counts: Counter[str], limit: int, too_big: str) -> bytes:
+    """A small file's bytes, at most `limit`, read once by exact name; sets the check's state."""
     name = check.filename.casefold()
     if counts[name] != 1 or any(counts[alias] for alias in models._raw_aliases(name)):
         check.state, check.note = "unconfirmed", "the file has an ambiguous raw filename route"
         return b""
     try:
         headers = {**await services._manyfold_headers(), "Accept": "*/*"}
-        status, _, data = await models._request("GET", models._raw_path(model_id, check.filename), headers, limit=MAX_MANIFEST_BYTES)
+        status, _, data = await models._request("GET", models._raw_path(model_id, check.filename), headers, limit=limit)
     except models._NoAnswer as exc:
         check.state, check.note = "unreadable", f"reading it got no answer ({exc})"
         return b""
@@ -640,8 +777,8 @@ async def _read_manifest(model_id: str, check: models._Check, counts: Counter[st
         check.state = "unreadable"
         check.note = "a registered file whose bytes returned HTTP 404" if status == 404 else f"reading it answered HTTP {status}"
         return b""
-    if len(data) > MAX_MANIFEST_BYTES:
-        check.state, check.note = "unreadable", f"larger than the {models._size(MAX_MANIFEST_BYTES)} a manifest may be"
+    if len(data) > limit:
+        check.state, check.note = "unreadable", too_big
         return b""
     check.size, check.sha = len(data), hashlib.sha256(data).hexdigest()
     check.state = "match" if check.sha == check.expected else "MISMATCH"
@@ -665,18 +802,23 @@ async def _hash_listed(model_id: str, check: models._Check, counts: Counter[str]
         check.state, check.note = state, note
 
 
-async def _package_checks(model_id: str, model: dict[str, Any], rev: str, digest: str) -> list[models._Check]:
-    """The manifest first, by exact name and sha256; then each file it lists; then anything else of the revision."""
+async def _package_checks(
+    model_id: str, model: dict[str, Any], rev: str, digest: str,
+) -> tuple[list[models._Check], dict[str, Any] | None]:
+    """The manifest first, by exact name and sha256; then each file it lists; then anything else of the revision.
+
+    For an import, also its provenance record as read back, once it matches and is tied to the export.
+    """
     manifest = models._Check("manifest", expected=digest)
     try:
         listed = models._model_parts(model_id, model)
     except ToolError as exc:
         manifest.state, manifest.note = "unconfirmed", str(exc)
-        return [manifest]
+        return [manifest], None
     names, uncertainty = await models._verification_names(model_id, listed)
     if uncertainty:
         manifest.state, manifest.note = "unconfirmed", uncertainty
-        return [manifest]
+        return [manifest], None
     tagged = {fid: name for fid, name in names.items() if rev.casefold() in name.casefold()}
     manifests = sorted(
         (name, fid, match["stem"]) for fid, name in tagged.items()
@@ -691,33 +833,55 @@ async def _package_checks(model_id: str, model: dict[str, Any], rev: str, digest
 
     if not manifests:
         manifest.state, manifest.note = "absent", f"no manifest of package {rev} in the model's file list"
-        return [manifest, *leftovers(set(), "a file of this package revision, but no manifest lists it")]
+        return [manifest, *leftovers(set(), "a file of this package revision, but no manifest lists it")], None
     if len(manifests) > 1:
         manifest.state = "unconfirmed"
         manifest.note = f"more than one manifest names package {rev}: {', '.join(name for name, _, _ in manifests)[:400]}"
-        return [manifest]
+        return [manifest], None
     manifest.filename, manifest.file_id, stem = manifests[0]
     counts = models._raw_name_counts(names)
     data = await _read_manifest(model_id, manifest, counts)
     if manifest.state != "match":
-        return [manifest]
+        return [manifest], None
     entries, problem = _parse_manifest(data, model_id, rev, stem)
     if problem:
         manifest.state = "unconfirmed"
         manifest.note = f"its bytes match, but it is not a valid package manifest for this model and revision: {problem}"
-        return [manifest]
+        return [manifest], None
     by_name = {name: fid for fid, name in tagged.items()}
-    checks = [manifest]
+    checks, found = [manifest], None
     for entry in entries:
         check = models._Check(entry["role"], filename=entry["name"], expected=entry["sha256"])
         check.file_id = by_name.get(entry["name"], "")
-        if check.file_id:
-            await _hash_listed(model_id, check, counts, entry["bytes"])
-        else:
+        if not check.file_id:
             check.state, check.note = "absent", "the manifest lists it, but the model's file list does not"
+        elif entry["role"] == "provenance":
+            found = await _check_record(model_id, check, counts, entry, entries)
+        else:
+            await _hash_listed(model_id, check, counts, entry["bytes"])
         checks.append(check)
     known = {entry["name"] for entry in entries} | {manifest.filename}
-    return checks + leftovers(known, "a file of this package revision that the manifest does not list")
+    return checks + leftovers(known, "a file of this package revision that the manifest does not list"), found
+
+
+async def _check_record(
+    model_id: str, check: models._Check, counts: Counter[str], entry: dict[str, Any], entries: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """An import's provenance record: read by exact name within its listed size, then tied to the one export."""
+    size = entry["bytes"]
+    data = await _read_exact(
+        model_id, check, counts, size, f"Manyfold has more bytes than the {size} the manifest lists, so it was not read",
+    )
+    if check.state == "match" and check.size != size:
+        check.state = "MISMATCH"  # the listed size counts as much as the sha256, as for every other listed file
+    if check.state != "match":
+        return None
+    export = next(e for e in entries if e["role"] == "export")
+    found, problem = package_import.parse_record(data, export)
+    if problem:
+        check.state = "unconfirmed"
+        check.note = f"its bytes match, but it is not a valid provenance record for this package: {problem}"
+    return found
 
 
 def _report(what: str, checks: list[models._Check], call: str) -> tuple[bool, str]:
@@ -750,14 +914,15 @@ def _report(what: str, checks: list[models._Check], call: str) -> tuple[bool, st
 
 
 async def models_package_verify(model_id: str, revision: str, manifest_sha256: str) -> str:
-    """Check a package saved by models_package_save; it only reads, so it is safe to repeat. Give the model_id, the package revision (like p20261216T120000Z-1a2b3c4d) and the manifest_sha256 the save printed. The manifest is read by its exact name, must match that sha256 and name this very model and revision; then every file it lists is read and compared. Reported as VERIFIED only when all match and no other file carries the revision; otherwise NOT VERIFIED with each file as match, MISMATCH, absent (may still be pending), unreadable or unconfirmed. Use it after a save reported PENDING, NOT SAVED or NOT VERIFIED: a new save is always a separate package, never a completion of an earlier one."""
+    """Check a package saved by models_package_save; it only reads, so it is safe to repeat. Give the model_id, the package revision (like p20261216T120000Z-1a2b3c4d) and the manifest_sha256 the save printed. The manifest is read by its exact name, must match that sha256 and name this very model and revision; then every file it lists is read and compared. Reported as VERIFIED only when all match and no other file carries the revision; otherwise NOT VERIFIED with each file as match, MISMATCH, absent (may still be pending), unreadable or unconfirmed. For an import (provenance instead of source), the provenance record must also be tied to its one .stl or .3mf by sha256 and size; the report repeats what the record states and what was not checked. Use it after a save reported PENDING, NOT SAVED or NOT VERIFIED: a new save is always a separate package, never a completion of an earlier one."""
     model_id = models._check_id(model_id)
     rev = _check_package_revision(revision)
     digest = _check_digest(manifest_sha256)
     model = await models._existing_model(model_id)
-    checks = await _package_checks(model_id, model, rev, digest)
+    checks, found = await _package_checks(model_id, model, rev, digest)
     what = f"package {rev} of model {str(model.get('name') or '(no name)')!r} [id {model_id}]"
-    return _report(what, checks, _verify_call(model_id, rev, digest))[1]
+    ok, report = _report(what, checks, _verify_call(model_id, rev, digest))
+    return f"{report}\n{package_import.summary(found)}" if ok and found else report
 
 
 PACKAGE_TOOLS = [models_package_save, models_package_verify]

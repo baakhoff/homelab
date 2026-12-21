@@ -59,11 +59,11 @@ A service whose required key is not in the Secret is listed to the agent
 as "not set up yet" and its tools answer with that. So the keys can be
 added one at a time.
 
-There are 58 tools with both optional groups off. Geometry adds 25 tools
-(83 total), and knowledge adds four (62 without geometry, 87 with both).
+There are 59 tools with both optional groups off. Geometry adds 25 tools
+(84 total), and knowledge adds four (63 without geometry, 88 with both).
 Named ones cover the daily things (`notes_search`,
 `task_save`, `photos_search`, `documents_search`, `home_call`,
-`money_transactions`, `warehouse_query`, `web_search`, `web_read`,
+`money_transactions`, `warehouse_query`, `warehouse_freshness`, `web_search`, `web_read`,
 `pdf_merge`, `sculta_export`, ...). `api_call` reaches any other endpoint of a listed
 service, and `api_find` tells the model which endpoints there are.
 
@@ -80,6 +80,24 @@ added meanwhile, can still be archived with it.
 [`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md#021). Once the
 new image runs, restart the agent's gateway so that it lists them (see
 "When something fails").
+
+Release 0.5.0 adds `warehouse_freshness`: whether Telegram, Garmin and Home
+Assistant synced and whether the warehouse rebuilt, read from
+`ods.source_freshness` under the `labmcp` user's existing `ods` grant
+([`pipelines/freshness.md`](../../../pipelines/freshness.md)). It answers
+when asked and keeps nothing: no schedule, no alert, no history of its own.
+Until the sync receipts and that model have run in the lab, its lines say
+UNKNOWN. The release also extends `warehouse_query`, `notes_read`,
+`notes_write`, `web_read`, `photos_by_person`, `models_package_save` and
+the knowledge tools `knowledge_search` and `knowledge_retrieve` (new `view`
+and `document` arguments,
+[`knowledge-views.md`](../../../images/lab-mcp/knowledge-views.md)),
+removing nothing
+([`images/lab-mcp/README.md`](../../../images/lab-mcp/README.md#050)). The
+knowledge tools keep their defaults and stay behind the same switch, so the
+tool counts above are unchanged by them. Once
+the new image runs, restart the Hermes gateway so that it lists the new tool
+and arguments.
 
 For building a set of pictures, `photos_people` lists the people Immich
 recognized, `photos_by_person` gives one person's photos with the place of
@@ -297,9 +315,10 @@ carry to `raw.logs` like any other pod's:
 ```
 
 `args` holds what was asked: the query, the path, the address, the SQL.
-Document passages (`find`) and long text being written (`text`, `body`,
-`form`) are logged as lengths only. The collectors mask secrets in the
-line before it leaves the node.
+Document passages and headings (`find`, `section`), long text being
+written (`text`, `body`, `form`) and `warehouse_freshness`'s `source` are
+logged as lengths only. The collectors
+mask secrets in the line before it leaves the node.
 
 The six Sculta tools, the five model tools, the two package tools, the
 geometry tools and `metrics_query`,

@@ -37,7 +37,7 @@ minute, so a merged change is live a minute later.
     steam.md         what Steam sends, its key and the privacy setting it needs
     bambu.md         what Bambu Lab sends, its login and renewal
     sensitive.md     what is masked before data reaches the warehouse, and how
-    tests/           tests for sensitive.py: `uv run --with pytest pytest pipelines/tests`
+    tests/           pipeline tests; see Testing below
     .airflowignore   keeps Airflow's search for DAG files to dags/
     dbt/
       README.md      geometry telemetry contract, retention and offline checks
@@ -46,6 +46,19 @@ minute, so a merged change is live a minute later.
       models/dm/     the tables questions and dashboards read
       macros/        the snapshot, timestamp and OTLP helpers the models share
     google.md        Google: what is copied, setup, renewing
+
+## Testing
+
+Run from the repository root. To include the loopback Immich test (`requests`)
+and the image test (`Pillow`), use the full offline gate with cached dependencies:
+
+```sh
+uv run --offline --no-project --python 3.13 --with pytest --with requests --with pillow \
+  python -B -m pytest -q -p no:cacheprovider -rs pipelines/tests
+```
+
+With `--with pytest` alone, the suite skips those two optional tests. The
+other Telegram deadline tests still run without `requests`.
 
 ## The flow
 

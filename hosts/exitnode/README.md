@@ -17,6 +17,8 @@ the [Pi runbook](../../docs/runbooks/pi-exitnode.md).
 | `prometheus-node-exporter.conf` | `/etc/systemd/system/prometheus-node-exporter.service.d/lab.conf` | node-exporter answers the three cluster nodes, where Prometheus's scrape comes from, and nobody else |
 | `oled/` | the Pi and the Pico | the rack's OLED status screens — [its own README](oled/README.md) |
 
+The optional [Pi-hole history reader](dns-history.md) is a separate, manual CLI; the health checks above do not use it.
+
 ## Install
 
 From a checkout of this directory on the Pi:

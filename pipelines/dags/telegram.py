@@ -75,6 +75,7 @@ import sys  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sensitive import mask_record  # noqa: E402
+from sync_receipts import Receipts, error_kind, try_number  # noqa: E402
 
 KAFKA_BOOTSTRAP = "kafka.data.svc.cluster.local:9092"
 TOPIC = "raw.telegram"
@@ -83,6 +84,9 @@ STATE = "telegram_sync"
 # Reading stops after this long, at the next save, and the next run carries
 # on; the first runs work through the history this way.
 BUDGET = timedelta(minutes=40)
+# Seconds the sync receipts get, between them, once every account was read
+# (sync_receipts.py): never taken from the reading's budget.
+RECEIPT_WAIT = 10.0
 EDIT_DAYS = 3
 # The newest message id sent is saved every this many messages, so a run
 # that fails part-way through a long chat does not start it over.
@@ -272,15 +276,19 @@ def is_private(d) -> bool:
     return d.is_user and not getattr(d.entity, "bot", False)
 
 
-class _Raw:
-    """The Kafka producer, in the envelope every source uses."""
+class _DeliveryUnconfirmed(RuntimeError):
+    """A producer did not confirm all the account's records."""
 
-    def __init__(self, run_id: str):
+
+class _Raw:
+    """One account's Kafka producer, in the envelope every source uses."""
+
+    def __init__(self, run_id: str, extracted_at: str):
         from confluent_kafka import Producer
 
         self.run_id = run_id
-        self.extracted_at = datetime.now(timezone.utc).isoformat()
-        self.errors: list[str] = []
+        self.extracted_at = extracted_at
+        self.delivery_failed = False
         self.counts: dict[str, int] = {}
         self.producer = Producer({
             "bootstrap.servers": KAFKA_BOOTSTRAP,
@@ -312,13 +320,20 @@ class _Raw:
 
     def _delivered(self, err, _msg):
         if err is not None:
-            self.errors.append(str(err))
+            self.delivery_failed = True
 
     def flush(self) -> None:
-        left = self.producer.flush(60)
-        if left or self.errors:
-            raise RuntimeError(f"{left} undelivered, errors: {self.errors[:3]}")
+        try:
+            left = self.producer.flush(60)
+        except Exception:
+            raise _DeliveryUnconfirmed("Kafka delivery not confirmed") from None
+        if left or self.delivery_failed:
+            raise _DeliveryUnconfirmed("Kafka delivery not confirmed")
         print(f"to {TOPIC}: {self.counts or 'nothing new'}")
+
+
+class SessionEnded(RuntimeError):
+    """Telegram no longer accepts an account's session."""
 
 
 def accounts() -> dict[str, str]:
@@ -351,7 +366,9 @@ def _client(session_key: str):
     )
 
 
-async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, started: float) -> None:
+async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, started: float) -> bool:
+    """Reads one account; False when the budget ran out with chats left for
+    the next run."""
     from telethon.errors import AuthKeyUnregisteredError, SessionRevokedError
 
     now = datetime.now(timezone.utc)
@@ -366,7 +383,7 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
         except (AuthKeyUnregisteredError, SessionRevokedError):
             authorized = False
         if not authorized:
-            raise RuntimeError(f"Telegram no longer accepts {session_key} - the session was ended "
+            raise SessionEnded(f"Telegram no longer accepts {session_key} - the session was ended "
                                "under Settings -> Devices, or expired. pipelines/telegram.md, \"Renewing\"")
 
         dialogs = [d async for d in client.iter_dialogs() if is_private(d)]
@@ -379,9 +396,11 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
             return d.message is not None and d.message.id > state.get(str(d.id), 0)
 
         dialogs.sort(key=lambda d: (str(d.id) not in state, not pending(d)))
+        complete = True
         for d in dialogs:
             if time.monotonic() - started > BUDGET.total_seconds():
                 print(f"{account}: budget spent; the next run carries on")
+                complete = False
                 break
             key = str(d.id)
             last = state.get(key, 0)
@@ -395,6 +414,7 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
                         raw.flush()
                         save(state)
                         if time.monotonic() - started > BUDGET.total_seconds():
+                            complete = False
                             break
                 raw.flush()
                 save(state)
@@ -405,6 +425,7 @@ async def _sync(raw: _Raw, account: str, session_key: str, state: dict, save, st
                                                     offset_date=now - timedelta(days=EDIT_DAYS)):
                     if m.edit_date:
                         send("messages", f"{d.id}/{m.id}", message_record(d.id, m))
+    return complete
 
 
 async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, state: dict, save,
@@ -433,7 +454,7 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
                 if key not in state and d.message.date <= since:
                     state[key] = d.message.id  # first seen now, but nothing in it since
                     continue
-                if time.monotonic() - started > PHOTO_BUDGET.total_seconds():
+                if time.monotonic() - started >= PHOTO_BUDGET.total_seconds():
                     print(f"{account}: photo budget spent; the next run carries on")
                     break
                 # A chat first seen after the start gives only what was sent
@@ -444,10 +465,15 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
                     async for m in client.iter_messages(d.entity, reverse=True, **after):
                         k = media_kind(m)
                         if k and not (k == "video" and m.file and (m.file.size or 0) > VIDEO_LIMIT):
-                            if time.monotonic() - started > PHOTO_BUDGET.total_seconds():
+                            if time.monotonic() - started >= PHOTO_BUDGET.total_seconds():
                                 break  # the rest next run
                             name = media_name(owner, d.id, m, k)
                             path = await client.download_media(m, file=os.path.join(tmp, name))
+                            if time.monotonic() - started >= PHOTO_BUDGET.total_seconds():
+                                print(f"{account}: photo budget spent; the next run carries on")
+                                # Flush and save earlier work in finally; the temp
+                                # directory discards this file without moving its cursor.
+                                return
                             asset_id, status = immich.upload(path, name, m.date)
                             os.unlink(path)
                             # Which picture the message's file is: its own,
@@ -461,6 +487,51 @@ async def _photos(immich: _Immich, raw: _Raw, account: str, session_key: str, st
                     raw.flush()
                     save(state)  # what is done stays done, whatever stopped it
             save(state)
+
+
+def _read_accounts(run_id: str, found: dict[str, str], attempt: int | None, started: float) -> list[str]:
+    """Read each account in turn, returning all failures. An unconfirmed
+    batch leaves no receipt, and only acknowledged checkpoints stay saved."""
+    failed, receipts_sent = [], []
+    extracted_at = datetime.now(timezone.utc).isoformat()
+    for account, session_key in found.items():
+        var = STATE if account == "main" else f"{STATE}_{account}"
+
+        def save(s, var=var):
+            Variable.set(var, json.dumps(s, sort_keys=True))
+
+        began = datetime.now(timezone.utc)
+        status, error = "failed", None
+        try:
+            raw = _Raw(run_id, extracted_at)
+            try:
+                state = json.loads(Variable.get(var, default="{}"))
+                complete = asyncio.run(_sync(raw, account, session_key, state, save, started))
+                status = "ok" if complete else "partial"
+            except _DeliveryUnconfirmed:
+                raise  # never turn a failed checkpoint into a confirmed receipt
+            except Exception as e:
+                error = e
+            raw.flush()
+        except Exception:
+            print(f"{account}: Kafka producer or delivery not confirmed")
+            failed.append(account)
+            continue
+        if error is not None:
+            print(f"{account}: sync failed ({error_kind(error)})")
+            failed.append(account)
+        # The receipt follows the account's confirmed records, on that
+        # account's own producer, so a stuck receipt cannot taint another
+        # account's flush. It is only queued here: waiting for it would
+        # spend the next account's budget.
+        receipts = Receipts(raw.producer, TOPIC, "telegram", run_id, extracted_at, attempt)
+        receipts.send(account, status, began, sum(raw.counts.values()), error)
+        receipts_sent.append(receipts)
+    # Every account read, the receipts get one bounded wait between them.
+    until = time.monotonic() + RECEIPT_WAIT
+    for receipts in receipts_sent:
+        receipts.flush(max(0.0, until - time.monotonic()))
+    return failed
 
 
 @dag(
@@ -480,24 +551,10 @@ def ingest_telegram():
         found = accounts()
         if not found:
             raise RuntimeError("no TELEGRAM_SESSION in the Secret - see pipelines/telegram.md")
-        raw = _Raw(get_current_context()["run_id"])
+        context = get_current_context()
         # One budget for the whole run, `main` first: another account's long
         # first import never holds up main's new messages.
-        started = time.monotonic()
-        failed = []
-        for account, session_key in found.items():
-            var = STATE if account == "main" else f"{STATE}_{account}"
-            state = json.loads(Variable.get(var, default="{}"))
-
-            def save(s, var=var):
-                Variable.set(var, json.dumps(s, sort_keys=True))
-
-            try:
-                asyncio.run(_sync(raw, account, session_key, state, save, started))
-            except Exception as e:  # the other accounts are still read
-                print(f"{account}: {e}")
-                failed.append(account)
-            raw.flush()
+        failed = _read_accounts(context["run_id"], found, try_number(context), time.monotonic())
         if failed:
             raise RuntimeError(f"accounts not read: {', '.join(failed)} - see the lines above")
 
@@ -509,20 +566,25 @@ def ingest_telegram():
         from airflow.sdk import get_current_context
 
         immich = _Immich(os.environ["IMMICH_TELEGRAM_API_KEY"])
-        raw = _Raw(get_current_context()["run_id"])
+        run_id = get_current_context()["run_id"]
+        extracted_at = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
         failed, counts = [], {}
         for account, session_key in accounts().items():
             var = PHOTO_STATE if account == "main" else f"{PHOTO_STATE}_{account}"
-            state = json.loads(Variable.get(var, default="{}"))
 
             def save(s, var=var):
                 Variable.set(var, json.dumps(s, sort_keys=True))
 
             try:
+                raw = _Raw(run_id, extracted_at)
+                state = json.loads(Variable.get(var, default="{}"))
                 asyncio.run(_photos(immich, raw, account, session_key, state, save, started, counts))
+            except _DeliveryUnconfirmed:
+                print(f"{account}: photo record delivery not confirmed")
+                failed.append(account)
             except Exception as e:  # the other accounts are still done
-                print(f"{account}: {e}")
+                print(f"{account}: photos failed ({error_kind(e)})")
                 failed.append(account)
         print(f"to Immich: {counts or 'nothing new'}")
         if failed:

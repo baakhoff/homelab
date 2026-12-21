@@ -1,0 +1,57 @@
+version: 2
+
+models:
+  - name: source_freshness
+    description: >-
+      How fresh each source is, one row per source and account, with sync,
+      data, arrival and build evidence kept in separate columns; a `warehouse`
+      row stands for the build itself. lab-mcp's freshness report reads it and
+      judges it against the warehouse's clock. Every read is bounded by time
+      on its table's own order. See pipelines/freshness.md.
+    columns:
+      - name: source
+        description: telegram, garmin, homeassistant or warehouse.
+        tests: [not_null]
+      - name: account
+        description: Telegram's account; empty for the others.
+      - name: built_at
+        description: When this table was built (UTC). It proves this model was rebuilt then; not that the models it reads, or any others, were rebuilt in the same run.
+        tests: [not_null]
+      - name: build_id
+        description: dbt's invocation id of that build.
+      - name: last_attempt_at
+        description: When the newest try with a receipt ended (source_syncs.ended_at). Tries are ordered by run, then by try number.
+      - name: last_status
+        description: That try's status, `conflict` when its receipts disagree.
+      - name: last_error_kind
+        description: That try's error kind, when it failed.
+      - name: in_latest_run
+        description: 1 when the account has a receipt from the source's newest observed try (the highest try with any receipt in the source's newest run), 0 when not - even if an earlier try succeeded. A try that sent no receipt at all is not seen.
+      - name: order_uncertain
+        description: 1 when which run is newest is in doubt - another run ended at most 30 minutes before it by the clocks (inclusive, to the millisecond) and its receipts cannot be shown, by offsets in one partition, to have arrived first - judged for the whole source and for the account's own runs.
+      - name: last_success_at
+        description: When the newest observed `ok` try ended. NULL when none in 35 days.
+      - name: last_success_records
+        description: Records that try delivered, at their full 64-bit width.
+      - name: failures_since_success
+        description: Failed tries after the newest success, or all of them when there is none.
+      - name: attempts_7d
+        description: Tries in the last 7 days.
+      - name: failures_7d
+        description: Failed tries in the last 7 days.
+      - name: conflicts_7d
+        description: Tries in the last 7 days whose receipts disagree.
+      - name: clock_ahead_s
+        description: The most the job's clock was ahead of the warehouse's in the last 7 days, at least 0.
+      - name: data_extracted_at
+        description: The newest extraction of the source's own records (not receipts) that arrived in the last 7 days.
+      - name: data_event_at
+        description: The newest event (message sent, state changed) among those, leaving out those dated over 5 minutes ahead.
+      - name: future_events
+        description: Events dated over 5 minutes ahead of the build.
+      - name: listed_at
+        description: Telegram only - when the account's chats were last listed, in the last 7 days.
+      - name: raw_arrived_at
+        description: Home Assistant only - its newest state's arrival in raw in the last 7 days.
+      - name: model_ingested_at
+        description: Home Assistant only - when the newest state ods.ha_states took in reached raw, among states that changed in the last 7 days.
