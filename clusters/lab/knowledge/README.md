@@ -8,23 +8,25 @@ passages, each checked against the live source first. The code is
 [ADR 0012](../../../docs/decisions/0012-knowledge-base-is-a-gated-derived-index.md).
 
 **Step 7: the lab-mcp tools are on.** The first manual Outline sync completed
-on 2026-12-20 and the index is populated. Both workloads set
-`KNOWLEDGE_SOURCES` to `"outline"` and `KNOWLEDGE_ZDR_VERIFIED` to `"true"`.
-The encrypted runtime Secret holds the dedicated provider key and a scoped,
-read-only Outline key. The API runs at `replicas: 1`; its step 5 checks passed
-on 2026-12-21. A sync run starts every fourth hour from 06:40 to 22:40
-(`Europe/Copenhagen`), reads the enabled source in full and embeds what
-changed; the first scheduled run succeeded on 2026-12-21. lab-mcp holds the
-same bearer and has `KNOWLEDGE_URL` set, so its four knowledge tools reach
-the API. Outline is the only indexed source.
+on 2026-12-20. The API runs at `replicas: 1`; its step 5 checks passed on
+2026-12-21. A sync run starts every fourth hour from 06:40 to 22:40
+(`Europe/Copenhagen`), reads the enabled sources and embeds what changed;
+the first scheduled run succeeded on 2026-12-21. lab-mcp holds the same
+bearer and has `KNOWLEDGE_URL` set, so its four knowledge tools reach the API.
+
+**Step 8: Karakeep configuration.** Both workload manifests set
+`KNOWLEDGE_SOURCES` to `"outline,karakeep"` and `KNOWLEDGE_ZDR_VERIFIED` to
+`"true"`. Karakeep requires its own scoped read-only key in the encrypted
+runtime Secret, alongside the dedicated provider and scoped Outline keys.
+Outline is the only source confirmed indexed. Karakeep's first successful
+scheduled sync from the new CronJob template is not yet verified.
 
 PostgreSQL and Qdrant each request one replica. Only PostgreSQL is enrolled
 in nightly backups; a nonempty snapshot was verified on 2026-12-19 and no
 restore has been tested. The [runbook](../../../docs/runbooks/knowledge.md)
-records two one-time exceptions: provider approval (step 3) and the first
-sync (step 4). The owner authorized indexing, starting the API, scheduling
-the sync and the lab-mcp tools with the step 3 exclusion probes still
-unverified. `tests/knowledge-manifests` checks that each checkout is
+records one-time exceptions for provider approval (Step 3), the first
+Outline sync (Step 4), and Karakeep (Step 8). The Step 3 exclusion probes
+remain unverified. `tests/knowledge-manifests` checks that each checkout is
 compatible with the runbook; it cannot prove the order of merges or
 reconciliation.
 
@@ -69,7 +71,8 @@ These are NetworkPolicy rules, addresses and ports only. They cannot tell
 OpenRouter from any other host on 443, or a source's read endpoints from its
 write ones. What holds those lines: the provider address and models are fixed
 in the image, the OpenRouter key is a dedicated one with its own guardrail,
-and every source key is a separate read-only principal.
+and each source has its own read-only key. Karakeep's key acts as the
+bookmark-owning account.
 
 The wait below opens and closes a connection to the same destinations and
 sends nothing, so it widens none of this.

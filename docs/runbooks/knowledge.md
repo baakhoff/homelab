@@ -431,6 +431,24 @@ successful scheduled Job made from the new template. If an older scheduled
 Job was already running, its completion is not evidence for the new source.
 Verify the new counts and sync time via Step 5 before adding another source.
 
+### One-time Step 8 exception: Karakeep only (2026-12-22)
+
+The owner approved preparing Karakeep without a synthetic-only trial, using
+an attested `bookmarks:read` key on the owning account rather than a separate
+reader account. Use a dedicated `KARAKEEP_API_KEY`: **Limited scopes** →
+**Bookmarks** → **Read**, every other scope **None**. This covers all current
+and future bookmarks owned by that account, without a list filter. Indexing
+sends passages from titles, notes and saved text bookmarks to OpenRouter;
+see the released `SOURCES.md`. Once indexed, those passages are searchable
+by every holder of the lab-mcp token. Step 3 exclusions remain unverified.
+The standard gates still apply to later sources.
+
+Do not launch a manual sync. After Flux reconciles the source and wait-target
+changes, require the next successful scheduled Job created from the new
+template, then verify Karakeep's nonzero document and passage counts and
+sync time via Step 5. Configuration or an old-template Job does not prove
+indexing.
+
 ## Rollback
 
 ### Emergency stop

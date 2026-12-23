@@ -112,6 +112,7 @@ spec:
                 - postgres.knowledge.svc.cluster.local:5432
                 - qdrant.knowledge.svc.cluster.local:6333
                 - outline.notes.svc.cluster.local:80
+                - karakeep.karakeep.svc.cluster.local:80
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -152,7 +153,7 @@ spec:
                 - name: KNOWLEDGE_ZDR_VERIFIED
                   value: "true"
                 - name: KNOWLEDGE_SOURCES
-                  value: "outline"
+                  value: "outline,karakeep"
                 - name: PGPASSWORD
                   valueFrom:
                     secretKeyRef:
