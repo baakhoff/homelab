@@ -191,9 +191,9 @@ affected.
 and saved links with a key named `brand`, made in your own Karakeep account
 (Settings → API Keys). The pod is retired and its door here is closed
 (`networkpolicy.yaml`). Unless you gave that key to something else, delete
-it in Karakeep: its keys are not scoped, so a forgotten one can still read,
-save, tag and delete everything in your account, through the gate's API
-paths.
+it in Karakeep; do not assume the old key was restricted. New keys default
+to **Full access**. For a bookmark read-only key, select **Limited scopes**,
+set **Bookmarks** to **Read**, and leave every other scope at **None**.
 
 ## Things to know
 
